@@ -67,94 +67,244 @@ for _name in ("stdout", "stderr"):
 # ============================================================
 #  다운로드 엔진(yt-dlp) 선택  ※ 반드시 `import yt_dlp` 보다 앞
 # ============================================================
-# 상업 배포본은 서명된 PyInstaller 앱 안에 requirements lock으로 포함된 yt-dlp만
-# 실행한다. 설치 폴더나 LOCALAPPDATA의 Python 코드를 고르면 서명 경계를 우회하므로
-# 과거 external engine 폴더는 로드하지 않는다.
+# 기본은 서명된 PyInstaller 앱 안의 requirements-lock 엔진이다. 사용자가 설정에서
+# 명시적으로 새로 고친 엔진만, publisher 서명 manifest·휠 해시·압축 구조·추출물
+# 해시·별도 프로세스 probe까지 통과한 뒤 다음 실행부터 활성화한다. 폴더가 있기만
+# 한 외부 Python 코드는 절대 로드하지 않는다.
 _ENGINE_APP_ID = "SsakSsakKimchiDownloader"   # APP_ID 와 동일 (아래에서 검증)
 ENGINE_VERSION_FILE = "engine_version.txt"
-EXTERNAL_ENGINE_LOADING_ENABLED = False
+ENGINE_CURRENT_FILE = "current.txt"
+BUNDLED_ENGINE_VERSION = "2026.12.12"
+EXTERNAL_ENGINE_LOADING_ENABLED = True
+SIGNED_ENGINE_LOADING_ONLY = True
+ENGINE_AUTO_UPDATE_ENABLED = False       # 자동·백그라운드 갱신은 계속 금지한다
 
 
-def _engine_roots() -> list[Path]:
-    """엔진 폴더 후보들. 존재 여부는 확인하지 않는다."""
-    roots: list[Path] = []
-    if getattr(sys, "frozen", False):
-        roots.append(Path(sys.executable).resolve().parent / "engine")
-    else:
-        roots.append(Path(__file__).resolve().parent / "engine")
+# ── 유튜브 PO Token 공급자 (SABR 대응) ─────────────────────
+# 유튜브가 SABR 스트리밍을 강제하면서, PO Token 없이는 어떤 재생 클라이언트로도
+# 실제 스트림을 받을 수 없다(포맷 목록이 비거나, 받아도 10MB 즈음 403 Forbidden).
+# bgutil POT 공급자를 로컬 HTTP 서버로 띄우고 yt-dlp 플러그인이 토큰을 받아온다.
+# 번들 구성: potprovider/{node.exe, server/build/ssak_guard.js, server/node_modules,
+#                        plugin/bgutil/yt_dlp_plugins/extractor}
+# 서버 진입점은 pot_guard/ssak_guard.js 하나만 쓴다.
+# 포트는 OS 가 매번 정하고, 인증 토큰은 인스턴스마다 새로 만든다.
+POT_ENTRYPOINT = ("server", "build", "ssak_guard.js")
+POT_HOST = "127.0.0.1"
+# 서버가 없을 때 플러그인에 넘기는 주소. 생략하지 않고 항상 명시하며,
+# 아래 transport 가 연결 전에 반드시 거부하는 주소여야 한다.
+POT_UNAVAILABLE_URL = f"http://{POT_HOST}:0"
+POT_STARTUP_TIMEOUT = 25.0        # 서버 기동 대기 상한(초)
+# yt-dlp 는 등록한 폴더(plugin)의 '각 하위 항목'(bgutil) 아래에서 yt_dlp_plugins 를 찾는다.
+POT_PLUGIN_PACKAGE = ("bgutil", "yt_dlp_plugins", "extractor")
+POT_PLUGIN_VERSION = "1.3.1"
+# 로드를 허용하는 플러그인 전부. prepare_bundle.py 의 PLUGIN_FILES 와 같아야 한다(release_gate 가 검사).
+POT_PLUGIN_FILES = {
+    "getpot_bgutil.py": "9f483b375be590d0e7dbfdf11a702a9324247c39cae072f3cd0ca34913766ce9",
+    "getpot_bgutil_http.py": "af05a9eeb7a96a132fe79083b7e5f292d3115432eb5f557bfb8373a13be09501",
+}
+
+
+def _engine_store_dir() -> Path:
+    """서명 검증을 통과한 갱신 엔진을 보관하는 앱 소유 폴더."""
     local = os.environ.get("LOCALAPPDATA")
-    if local:
-        roots.append(Path(local) / _ENGINE_APP_ID / "engine")
-    return roots
+    return Path(local or Path.home()) / _ENGINE_APP_ID / "engine"
 
 
-def _engine_version(d: Path) -> tuple[int, ...]:
-    """엔진 폴더의 버전 표기를 비교 가능한 튜플로. 없거나 깨졌으면 빈 튜플."""
+def _engine_versions_dir() -> Path:
+    return _engine_store_dir() / "versions"
+
+
+def _read_engine_target() -> str | None:
+    """활성화 포인터를 읽는다. 버전 문자열 외의 경로 입력은 아예 받지 않는다."""
     try:
-        raw = (d / ENGINE_VERSION_FILE).read_text(encoding="utf-8").strip()
+        version = (_engine_store_dir() / ENGINE_CURRENT_FILE).read_text(encoding="utf-8").strip()
     except OSError:
-        return ()
-    out: list[int] = []
-    for part in raw.split("."):
-        try:
-            out.append(int(part))
-        except ValueError:
-            out.append(0)
-    return tuple(out)
-
-
-def _pick_engine() -> Path | None:
-    """외부 Python 엔진은 서명 경계를 우회하므로 상업 배포에서 사용하지 않는다."""
-    if not EXTERNAL_ENGINE_LOADING_ENABLED:
         return None
-    best: Path | None = None
-    best_v: tuple[int, ...] = ()
-    for d in _engine_roots():
-        try:
-            if not (d / "yt_dlp" / "version.py").is_file():
-                continue
-        except OSError:
-            continue
-        v = _engine_version(d)
-        if v > best_v:
-            best, best_v = d, v
-    return best
+    try:
+        publisher_update.version_tuple(version)
+    except ValueError:
+        return None
+    return version
 
 
 class _EngineFinder:
-    """yt_dlp 임포트만 가로채 지정한 엔진 폴더에서 읽게 하는 메타 경로 파인더.
+    """yt_dlp/yt_dlp_ejs 임포트만 검증된 엔진 payload로 돌리는 메타 경로 파인더.
 
-    PyInstaller 배포본에서는 sys.path 를 앞에 끼워 넣어도 소용이 없다
-    (FrozenImporter 가 sys.meta_path 앞쪽에서 번들 모듈을 먼저 집어간다).
-    그래서 meta_path 맨 앞에서 yt_dlp* 만 낚아채 엔진 폴더로 돌린다.
-    엔진 폴더가 없으면 이 파인더를 아예 설치하지 않아 번들본이 그대로 쓰인다."""
+    PyInstaller 배포본에서는 sys.path 를 앞에 끼워 넣어도 FrozenImporter 가
+    번들 모듈을 먼저 집어간다. 그래서 meta_path 맨 앞에서 두 패키지만 낚아챈다.
+    엔진 payload는 활성화 전에 전체 파일 해시를 다시 검증했으며, 실행 중에는
+    바꾸지 않고 다음 실행에서만 교체한다."""
 
     def __init__(self, root: Path):
         self._root = [str(root)]
 
     def find_spec(self, fullname, path=None, target=None):
-        if fullname != "yt_dlp" and not fullname.startswith("yt_dlp."):
+        top = fullname.split(".", 1)[0]
+        if top not in ("yt_dlp", "yt_dlp_ejs"):
             return None
         from importlib.machinery import PathFinder
-        # 최상위는 엔진 폴더에서, 하위 모듈은 부모의 __path__(=엔진 폴더) 에서.
         return PathFinder.find_spec(
-            fullname, self._root if fullname == "yt_dlp" else path, target)
+            fullname, self._root if fullname == top else path, target)
 
 
-def _activate_engine() -> str | None:
-    root = _pick_engine()
-    if root is None:
+def _verified_external_engine() -> tuple[Path, str] | None:
+    """다음 실행용으로 활성화된 엔진만 전수 검증 뒤 반환한다.
+
+    어떤 검증이라도 실패하면 예외를 밖으로 던지지 않고 번들 엔진으로 되돌아간다.
+    포인터를 지우지는 않는다(진단·재시도는 사용자 설정에서). 실행 중인 앱을
+    죽이는 결과만은 피해야 하므로 fallback 이 자동 rollback 역할을 한다."""
+    if not EXTERNAL_ENGINE_LOADING_ENABLED or not SIGNED_ENGINE_LOADING_ONLY:
         return None
-    sys.meta_path.insert(0, _EngineFinder(root))
-    return str(root)
+    version = _read_engine_target()
+    if version is None:
+        return None
+    try:
+        if publisher_update.version_tuple(version) < publisher_update.version_tuple(BUNDLED_ENGINE_VERSION):
+            return None
+        root = _engine_versions_dir() / version
+        verified = publisher_update.verify_installed_engine(
+            root, expected_version=version, minimum=BUNDLED_ENGINE_VERSION,
+            enforce_expiry=False)
+        if verified.requires["bgutil"] != POT_PLUGIN_VERSION:
+            raise ValueError("Engine application compatibility mismatch")
+        return root / "payload", version
+    except Exception as exc:
+        global _ENGINE_BOOT_ERROR
+        _ENGINE_BOOT_ERROR = type(exc).__name__
+        return None
 
 
-_ENGINE_PATH = _activate_engine()
+def _activate_engine() -> tuple[Path, str] | None:
+    selected = _verified_external_engine()
+    if selected is None:
+        return None
+    sys.meta_path.insert(0, _EngineFinder(selected[0]))
+    return selected
+
+
+def _disable_external_engine() -> None:
+    """활성화한 외부 엔진 finder와 부분 import를 제거해 번들 엔진으로 돌아간다."""
+    sys.meta_path[:] = [finder for finder in sys.meta_path
+                        if not isinstance(finder, _EngineFinder)]
+    for name in list(sys.modules):
+        if (name in ("yt_dlp", "yt_dlp_ejs") or name.startswith("yt_dlp.")
+                or name.startswith("yt_dlp_ejs.")):
+            sys.modules.pop(name, None)
+
+
+def _import_ytdlp_with_fallback():
+    """갱신 엔진 import가 시작 단계에서 실패하면 같은 실행에서 번들 엔진을 쓴다."""
+    global _ENGINE_BOOT_ERROR, _ENGINE_SELECTION, _ENGINE_PATH, _ENGINE_SELECTED_VERSION
+    try:
+        return __import__("yt_dlp")
+    except Exception as exc:
+        if _ENGINE_SELECTION is None:
+            raise
+        _ENGINE_BOOT_ERROR = type(exc).__name__
+        _disable_external_engine()
+        _ENGINE_SELECTION = None
+        _ENGINE_PATH = None
+        _ENGINE_SELECTED_VERSION = None
+        return __import__("yt_dlp")
+
+
+def _engine_probe_entry(argv) -> int:
+    """새 엔진 payload만 import 해 보는 격리 프로세스 진입점.
+
+    결과는 파일로만 돌려준다(windowed exe 는 stdout 이 없을 수 있다). 이 진입점은
+    yt_dlp/webview 를 import 하기 전에 처리하며, 성공 여부와 버전·의존성 일치 값만
+    부모가 해석한다."""
+    result = {"ok": False, "version": "", "ejs": "", "node": "", "pot": False, "error": "bad arguments"}
+    output = None
+    try:
+        if len(argv) != 8:
+            return 2
+        output, root, expected, expected_ejs, node, plugin_root = argv[2:8]
+        result["error"] = ""
+        sys.meta_path.insert(0, _EngineFinder(Path(root)))
+        sys.dont_write_bytecode = True
+        import yt_dlp
+        import yt_dlp_ejs
+        import yt_dlp_ejs.yt.solver
+        from yt_dlp import globals as g, plugins
+        g.plugin_dirs.value = [plugin_root]
+        if not g.all_plugins_loaded.value:
+            plugins.load_all_plugins()
+        import yt_dlp.dependencies as dependencies
+        from yt_dlp.extractor.youtube.jsc._builtin import vendor
+        from yt_dlp.extractor.youtube.pot._registry import _pot_providers
+        from yt_dlp.utils._jsruntime import NodeJsRuntime
+
+        errors = []
+        version = str(getattr(yt_dlp.version, "__version__", ""))
+        ejs_version = str(getattr(yt_dlp_ejs, "version", ""))
+        if version != expected:
+            errors.append("yt-dlp version")
+        if ejs_version != expected_ejs:
+            errors.append("ejs version")
+        if getattr(dependencies, "yt_dlp_ejs", None) is None:
+            errors.append("ejs dependency")
+        if tuple(str(vendor.VERSION).split(".")[:2]) != tuple(expected_ejs.split(".")[:2]):
+            errors.append("solver version")
+        try:
+            scripts = {"yt.solver.core.min.js": yt_dlp_ejs.yt.solver.core(),
+                       "yt.solver.lib.min.js": yt_dlp_ejs.yt.solver.lib()}
+            for name, code in scripts.items():
+                if hashlib.sha3_512(code.encode()).hexdigest() != vendor.HASHES.get(name):
+                    errors.append("solver hash")
+        except Exception:
+            errors.append("solver unreadable")
+
+        runtime_info = NodeJsRuntime(path=node).info
+        node_version = runtime_info.version if runtime_info is not None else ""
+        if (runtime_info is None or not runtime_info.supported
+                or os.path.realpath(runtime_info.path) != os.path.realpath(node)):
+            errors.append("node runtime")
+        ydl = yt_dlp.YoutubeDL({
+            "quiet": True, "no_warnings": True,
+            "js_runtimes": {"node": {"path": node}}, "remote_components": []})
+        runtime = ydl._js_runtimes.get("node")
+        configured = runtime.info if runtime is not None else None
+        if configured is None or not configured.supported:
+            errors.append("runtime configuration")
+        providers = {cls.PROVIDER_NAME for cls in _pot_providers.value.values()
+                     if str(getattr(cls, "__module__", "")).startswith("yt_dlp_plugins.")}
+        pot_ok = providers == {"bgutil:http"}
+        if not pot_ok:
+            errors.append("pot provider")
+        result.update({"version": version, "ejs": ejs_version, "node": node_version,
+                       "pot": pot_ok, "error": "; ".join(errors)[:240]})
+        result["ok"] = not errors
+    except Exception as exc:
+        result["error"] = (type(exc).__name__ + ": " + str(exc))[:240]
+    if output:
+        try:
+            target = Path(output)
+            temporary = target.with_name(target.name + ".tmp")
+            temporary.write_text(json.dumps(result, separators=(",", ":")), encoding="ascii")
+            os.replace(temporary, target)
+        except Exception:
+            pass
+    return 0
+
+
+# 격리 probe는 엔진 활성화나 일반 모듈 import보다 먼저 끝낸다.
+if len(sys.argv) > 1 and sys.argv[1] == "--engine-probe":
+    raise SystemExit(_engine_probe_entry(sys.argv))
+
+
+# publisher_update 는 yt_dlp 를 import 하지 않으므로 엔진 선택 전에 올려도 된다.
+import publisher_update
+
+_ENGINE_BOOT_ERROR = ""
+_ENGINE_SELECTION = _activate_engine()
+_ENGINE_PATH = str(_ENGINE_SELECTION[0]) if _ENGINE_SELECTION is not None else None
+_ENGINE_SELECTED_VERSION = _ENGINE_SELECTION[1] if _ENGINE_SELECTION is not None else None
 
 import webview
-import yt_dlp
-import publisher_update
 import window_frame
+
+yt_dlp = _import_ytdlp_with_fallback()
 
 # 단위 테스트나 예외적인 최소 stub이 download()만 제공할 때도 기존 경로를 쓸 수
 # 있게, 모듈 import 시점의 정상 구현을 기억한다. 실제 앱에서는 extract_info()로
@@ -305,28 +455,6 @@ BROWSER_UA = (
 
 # 멈춘 연결에 무한 대기하지 않게 하는 네트워크 타임아웃(초).
 SOCKET_TIMEOUT = 30
-
-# ── 유튜브 PO Token 공급자 (SABR 대응) ─────────────────────
-# 유튜브가 SABR 스트리밍을 강제하면서, PO Token 없이는 어떤 재생 클라이언트로도
-# 실제 스트림을 받을 수 없다(포맷 목록이 비거나, 받아도 10MB 즈음 403 Forbidden).
-# bgutil POT 공급자를 로컬 HTTP 서버로 띄우고 yt-dlp 플러그인이 토큰을 받아온다.
-# 번들 구성: potprovider/{node.exe, server/build/ssak_guard.js, server/node_modules,
-#                        plugin/bgutil/yt_dlp_plugins/extractor}
-# 서버 진입점은 pot_guard/ssak_guard.js 하나만 쓴다.
-# 포트는 OS 가 매번 정하고, 인증 토큰은 인스턴스마다 새로 만든다.
-POT_ENTRYPOINT = ("server", "build", "ssak_guard.js")
-POT_HOST = "127.0.0.1"
-# 서버가 없을 때 플러그인에 넘기는 주소. 생략하지 않고 항상 명시하며,
-# 아래 transport 가 연결 전에 반드시 거부하는 주소여야 한다.
-POT_UNAVAILABLE_URL = f"http://{POT_HOST}:0"
-POT_STARTUP_TIMEOUT = 25.0        # 서버 기동 대기 상한(초)
-# yt-dlp 는 등록한 폴더(plugin)의 '각 하위 항목'(bgutil) 아래에서 yt_dlp_plugins 를 찾는다.
-POT_PLUGIN_PACKAGE = ("bgutil", "yt_dlp_plugins", "extractor")
-# 로드를 허용하는 플러그인 전부. prepare_bundle.py 의 PLUGIN_FILES 와 같아야 한다(release_gate 가 검사).
-POT_PLUGIN_FILES = {
-    "getpot_bgutil.py": "9f483b375be590d0e7dbfdf11a702a9324247c39cae072f3cd0ca34913766ce9",
-    "getpot_bgutil_http.py": "af05a9eeb7a96a132fe79083b7e5f292d3115432eb5f557bfb8373a13be09501",
-}
 
 # 유튜브 재생 클라이언트 재시도 순서. None = yt-dlp 기본 선택(화질 목록이 가장
 # 풍부하지만, 종종 스트림이 10MB 즈음 403 으로 끊긴다). 그다음부터는 실제
@@ -902,6 +1030,17 @@ def _guarded_youtube_dl(opts: dict, cancel: threading.Event | None = None):
         if folder else NO_FFMPEG)
     if folder:
         _YTDLP_EXECUTABLES.add(secured["ffmpeg_location"])
+    # 최신 엔진의 YouTube n-challenge는 JavaScript runtime이 필요하다. PATH 에서
+    # 아무 node/deno 나 찾지 못하게 하고, POT 과 같은 번들 node.exe 하나만 정확히
+    # 지정한다. 외부 EJS 스크립트 다운로드는 끄고 서명된 wheel 안의 스크립트만 쓴다.
+    node = pot_node_path()
+    if node is not None:
+        node_text = str(node)
+        secured["js_runtimes"] = {"node": {"path": node_text}}
+        _YTDLP_EXECUTABLES.add(node_text)
+    else:
+        secured["js_runtimes"] = {}
+    secured["remote_components"] = []
     if hasattr(yt_dlp, "__path__"):
         from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
         FFmpegPostProcessor._ffmpeg_location.set(secured["ffmpeg_location"])
@@ -1260,6 +1399,39 @@ def potprovider_dir() -> Path | None:
     return None
 
 
+def pot_node_path() -> Path | None:
+    """POT 번들과 같은 출처의 Node 실행 파일. 없거나 링크면 신뢰하지 않는다."""
+    root = potprovider_dir()
+    if root is None:
+        return None
+    node = root / "node.exe"
+    try:
+        if node.is_file() and not node.is_symlink():
+            return node.resolve()
+    except OSError:
+        pass
+    return None
+
+
+def pot_node_version() -> tuple[int, ...] | None:
+    """번들 Node의 실제 버전. 엔진이 요구하는 최솟값과 비교할 때만 실행한다."""
+    node = pot_node_path()
+    if node is None:
+        return None
+    try:
+        result = subprocess.run(
+            [str(node), "--version"], stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, encoding="ascii", errors="replace", timeout=5, check=False,
+            shell=False, env=PotProvider._environment(),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.fullmatch(r"v([0-9]+)(?:\.([0-9]+))?(?:\.([0-9]+))?", result.stdout.strip())
+    if result.returncode != 0 or match is None:
+        return None
+    return tuple(int(part or 0) for part in match.groups())
+
+
 def _kill_process_tree(proc: subprocess.Popen) -> None:
     """앱이 직접 띄운 프로세스와 그 자식을 모두 끝낸다."""
     if proc.poll() is not None:
@@ -1294,6 +1466,12 @@ def _track_ytdlp_children() -> None:
         command = args[0] if args else kwargs.get("args")
         if not isinstance(command, (list, tuple)) or command[0] not in _YTDLP_EXECUTABLES:
             raise PermissionError("앱이 확인하지 않은 실행 파일은 실행하지 않습니다")
+        executable = str(command[0])
+        node = pot_node_path()
+        if node is not None and os.path.normcase(executable) == os.path.normcase(str(node)):
+            # yt-dlp 의 NodeJCP 는 env 를 넘기지 않아 사용자 NODE_OPTIONS·비밀·프록시를
+            # 그대로 물려준다. 서명된 solver 는 환경변수가 필요 없으므로 최소 환경만 준다.
+            kwargs["env"] = PotProvider._environment()
         original(self, *args, **kwargs)
         _YTDLP_CHILDREN.add(self)
 
@@ -1649,251 +1827,377 @@ def youtube_extractor_args(client: str | None = None) -> dict:
 
 
 # ============================================================
-#  엔진(yt-dlp) 자동 갱신
+#  엔진(yt-dlp) 수동 새로 고침
 # ============================================================
 
-# 상업 배포본은 릴리스 lock에 검토·고정되어 서명된 앱 내부 엔진만 사용한다.
-# PyPI metadata와 wheel을 같은 채널에서 받아 실행하는 runtime 갱신은 독립된
-# publisher 서명 manifest가 도입되기 전까지 금지한다.
-ENGINE_AUTO_UPDATE_ENABLED = False
-YTDLP_PYPI_URL = "https://pypi.org/pypi/yt-dlp/json"
+# 상업 배포본은 기본적으로 릴리스 lock에 검토·고정되어 서명된 앱 내부 엔진만 사용한다.
+# 수동 새로 고침은 자동 업데이트가 아니다. 사용자가 눌렀을 때만 publisher 서명
+# manifest가 고정한 PyPI wheel 두 개(yt-dlp + yt-dlp-ejs)를 받고, 다음 실행부터
+# 검증된 payload만 로드한다. ENGINE_AUTO_UPDATE_ENABLED 는 파일 앞부분에서 계속 False다.
 PYPI_TRUSTED_HOSTS = frozenset({"pypi.org", "files.pythonhosted.org"})
-ENGINE_CHECK_INTERVAL = 12 * 3600      # 확인 주기(초)
-ENGINE_NET_TIMEOUT = 20                # 갱신 통신 타임아웃(초)
-ENGINE_MAX_WHEEL = 40 * 1024 * 1024    # 휠 다운로드 크기 상한
-ENGINE_MAX_MEMBERS = 4_000             # zip bomb / 비정상 wheel 방어
-ENGINE_MAX_UNCOMPRESSED = 160 * 1024 * 1024
-ENGINE_MAX_MEMBER_BYTES = 32 * 1024 * 1024
+ENGINE_MANIFEST_HOSTS = frozenset({"raw.githubusercontent.com"})
+ENGINE_NET_TIMEOUT = 20
+ENGINE_MAX_WHEEL = publisher_update.ENGINE_MAX_WHEEL
+ENGINE_MAX_MEMBERS = publisher_update.ENGINE_MAX_MEMBERS
+ENGINE_MAX_UNCOMPRESSED = publisher_update.ENGINE_MAX_UNCOMPRESSED
+ENGINE_MAX_MEMBER_BYTES = publisher_update.ENGINE_MAX_MEMBER_BYTES
+ENGINE_PROBE_TIMEOUT = 25
+ENGINE_STALE_DAYS = 90
 
 
-@dataclass(frozen=True)
-class EngineWheelAsset:
-    version: str
-    url: str
-    filename: str
-    size: int
-    sha256: str
+class EngineUpdateError(RuntimeError):
+    """사용자에게 짧은 한국어 원인을 보여 줄 수 있는 엔진 갱신 실패."""
 
 
 def engine_update_dir() -> Path:
-    """앱이 내려받은 엔진을 두는 쓰기 가능 폴더."""
+    """앱이 서명 검증을 거쳐 내려받은 엔진을 두는 앱 소유 폴더."""
     return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / APP_ID / "engine"
 
 
 def engine_state_path() -> Path:
-    """마지막 확인 시각 기록 (매 실행마다 네트워크를 두드리지 않기 위해)."""
+    """수동 새로 고침 상태(마지막 성공 시각 등). 자동 확인 타이머가 아니다."""
     return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / APP_ID / "engine.json"
 
 
-class EngineUpdater:
-    """yt-dlp 를 백그라운드로 최신화한다.
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".atomic-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        with contextlib.suppress(OSError):
+            Path(temporary).unlink()
 
-    받아둔 엔진은 '다음 실행'부터 쓰인다(실행 중인 모듈을 갈아끼우지 않는다).
-    실패해도 조용히 넘어간다 — 갱신은 부가 기능이고, 실패해도 기존 엔진으로
-    계속 동작해야 한다."""
 
-    def __init__(self, current_version: str):
+def _write_bytes_sync(path: Path, data: bytes) -> None:
+    with path.open("xb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _read_engine_state() -> dict:
+    try:
+        data = json.loads(engine_state_path().read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def _write_engine_state(**patch) -> None:
+    data = _read_engine_state()
+    data.update(patch)
+    try:
+        publisher_update.atomic_json(engine_state_path(), data)
+    except OSError:
+        log.warning("engine state 기록 실패", exc_info=True)
+
+
+def _engine_version_age_days(version: str) -> int | None:
+    """yt-dlp 의 날짜형 버전(YYYY.MM.DD[.N])이 얼마나 오래됐는지."""
+    parts = str(version or "").split(".")
+    if len(parts) < 3:
+        return None
+    try:
+        year, month, day = (int(parts[index]) for index in range(3))
+        import datetime as dt
+        built = dt.date(year, month, day)
+        if year < 2020:
+            return None
+        return max(0, (dt.datetime.now(dt.timezone.utc).date() - built).days)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def signed_engine_status() -> dict:
+    """설정 화면과 bootstrap 에 보내는 엔진 상태(비밀·경로 없음)."""
+    active_version = str(getattr(yt_dlp.version, "__version__", ""))
+    active_external = _ENGINE_PATH is not None and _ENGINE_SELECTED_VERSION is not None
+    pointer = _read_engine_target()
+    state = _read_engine_state()
+    refreshed_at = state.get("last_refresh")
+    if type(refreshed_at) not in (int, float):
+        refreshed_at = 0
+    age = _engine_version_age_days(active_version)
+    pending = pointer if pointer and pointer != active_version else None
+    return {
+        "active_version": active_version,
+        "active_source": "refreshed" if active_external else "bundled",
+        "bundled_version": BUNDLED_ENGINE_VERSION,
+        "pending_version": pending or "",
+        "boot_failed": bool(_ENGINE_BOOT_ERROR),
+        "last_refresh": refreshed_at,
+        "age_days": age if age is not None else -1,
+        "stale": age is not None and age >= ENGINE_STALE_DAYS,
+        "can_restore": bool(pointer or active_external),
+    }
+
+
+def _version_at_least(actual: tuple[int, ...], minimum: tuple[int, ...]) -> bool:
+    width = max(len(actual), len(minimum))
+    actual += (0,) * (width - len(actual))
+    minimum += (0,) * (width - len(minimum))
+    return actual >= minimum
+
+
+def _run_engine_probe(root: Path, verified: publisher_update.VerifiedEngine, node: Path) -> None:
+    """활성화 전에 새 payload를 별도 프로세스에서 import/의존성 검사한다.
+
+    probe는 같은 exe/파이썬의 숨겨진 --engine-probe 진입점이다. 이 프로세스가
+    죽거나 output을 쓰지 못해도 현재 앱과 기존 엔진에는 영향이 없다."""
+    payload = root / "payload"
+    provider = potprovider_dir()
+    plugin = provider / "plugin" if provider is not None else None
+    if not payload.is_dir() or plugin is None or not plugin.is_dir():
+        raise EngineUpdateError("앱의 연결 도구가 없어 새 엔진을 검사할 수 없습니다")
+    output_fd, output_name = tempfile.mkstemp(prefix=".engine-probe-out-", dir=str(root.parent))
+    error_fd, error_name = tempfile.mkstemp(prefix=".engine-probe-err-", dir=str(root.parent))
+    os.close(output_fd)
+    output, error_output = Path(output_name), Path(error_name)
+    if getattr(sys, "frozen", False):
+        command = [sys.executable, "--engine-probe"]
+    else:
+        command = [sys.executable, "-I", str(Path(__file__).resolve()), "--engine-probe"]
+    command += [
+        str(output), str(payload), verified.version,
+        verified.components["yt-dlp-ejs"].version, str(node), str(plugin),
+    ]
+    proc = None
+    try:
+        with os.fdopen(error_fd, "wb") as error_stream:
+            proc = subprocess.Popen(
+                command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=error_stream, cwd=str(root.parent),
+                env=PotProvider._environment(),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            _YTDLP_CHILDREN.add(proc)       # 종료 마감에도 남지 않게 한다
+            try:
+                proc.wait(timeout=ENGINE_PROBE_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                _kill_process_tree(proc)
+                raise EngineUpdateError("새 엔진 검사가 시간 안에 끝나지 않았습니다") from None
+        if proc.returncode != 0:
+            log.warning("engine probe exited with %s: %s", proc.returncode,
+                        error_output.read_bytes()[:4096].decode("utf-8", "replace"))
+            raise EngineUpdateError("새 엔진 시작 검사를 통과하지 못했습니다")
+        try:
+            raw = output.read_bytes()
+        except OSError as exc:
+            raise EngineUpdateError("새 엔진 검사 결과를 읽지 못했습니다") from exc
+        if len(raw) > 8192:
+            raise EngineUpdateError("새 엔진 검사 결과가 올바르지 않습니다")
+        try:
+            result = json.loads(raw.decode("utf-8"))
+        except (UnicodeError, ValueError) as exc:
+            raise EngineUpdateError("새 엔진 검사 결과가 올바르지 않습니다") from exc
+        valid = (isinstance(result, dict) and result.get("ok") is True
+                 and result.get("version") == verified.version
+                 and result.get("ejs") == verified.components["yt-dlp-ejs"].version
+                 and result.get("pot") is True)
+        if not valid:
+            log.warning("engine probe rejected payload: %s", result.get("error") if isinstance(result, dict) else type(result).__name__)
+            raise EngineUpdateError("새 엔진이 지금 앱의 연결 도구와 맞지 않습니다")
+    finally:
+        for path in (output, error_output):
+            with contextlib.suppress(OSError):
+                path.unlink()
+
+
+class SignedEngineUpdater:
+    """사용자가 누르는 publisher-signed 엔진 새로 고침.
+
+    이 클래스는 절대 스스로 시작하지 않는다. 활성화는 버전 디렉터리를 통째로 검증하고
+    별도 프로세스 probe가 성공한 뒤 current.txt 하나를 원자적으로 바꾸는 순서다.
+    실행 중인 프로세스의 yt_dlp 모듈은 바꾸지 않으므로 다운로드 목록/대기열은 그대로다."""
+
+    def __init__(self, current_version: str, open_url: Callable, *,
+                 public_key: str = publisher_update.PUBLIC_KEY,
+                 node_path: Callable = pot_node_path,
+                 node_version: Callable = pot_node_version,
+                 probe: Callable | None = None):
         self._current = current_version
-        self._cancel_event = threading.Event()
-        self._thread: threading.Thread | None = None
+        self._open_url = open_url
+        self._public_key = public_key
+        self._node_path = node_path
+        self._node_version = node_version
+        self._probe = probe or _run_engine_probe
 
-    def start_async(self) -> threading.Thread:
-        """독립 서명 runtime manifest가 없으면 network updater를 시작하지 않는다."""
-        if not ENGINE_AUTO_UPDATE_ENABLED:
-            raise RuntimeError("서명되지 않은 yt-dlp runtime 자동 갱신은 비활성화되어 있습니다")
-        thread = threading.Thread(target=self._safe_run, name="engine-updater",
-                                  daemon=True)
-        self._thread = thread
-        thread.start()
-        return thread
+    def _fetch_bytes(self, url: str, hosts: frozenset[str], limit: int, label: str) -> bytes:
+        _require_trusted_https_url(url, hosts, label)
+        with self._open_url(url) as response:
+            _require_trusted_response_url(response, url, hosts, label + " 리디렉션")
+            raw = response.read(limit + 1)
+        if len(raw) > limit:
+            raise RuntimeError(label + " 응답이 너무 큽니다")
+        return raw
 
-    def cancel(self) -> None:
-        self._cancel_event.set()
-
-    def _safe_run(self) -> None:
+    def _fetch_json(self, url: str, hosts: frozenset[str], limit: int, label: str) -> dict:
+        raw = self._fetch_bytes(url, hosts, limit, label)
         try:
-            self.run()
-        except Exception:
-            log.exception("engine update failed")
-
-    def _due(self) -> bool:
-        try:
-            data = json.loads(engine_state_path().read_text(encoding="utf-8"))
-            last = float(data.get("last_check", 0))
-        except (OSError, ValueError, TypeError):
-            return True
-        return (time.time() - last) >= ENGINE_CHECK_INTERVAL
-
-    def _stamp(self) -> None:
-        try:
-            p = engine_state_path()
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(json.dumps({"last_check": time.time()}), encoding="utf-8")
-        except OSError:
-            log.warning("engine state 기록 실패", exc_info=True)
-
-    @staticmethod
-    def _latest_from_pypi() -> EngineWheelAsset | None:
-        """PyPI가 지정한 최신 안정판 wheel의 검증 메타데이터를 반환한다."""
-        api_url = _require_trusted_https_url(
-            YTDLP_PYPI_URL, PYPI_TRUSTED_HOSTS, "PyPI API 주소")
-        req = urllib.request.Request(api_url, headers={"User-Agent": HTTP_UA})
-        with urllib.request.urlopen(req, timeout=ENGINE_NET_TIMEOUT) as resp:
-            _require_trusted_response_url(
-                resp, api_url, PYPI_TRUSTED_HOSTS, "PyPI API 리디렉션")
-            raw = resp.read(4 * 1024 * 1024 + 1)
-        if len(raw) > 4 * 1024 * 1024:
-            raise RuntimeError("PyPI 응답이 비정상적으로 큽니다")
-        data = json.loads(raw.decode("utf-8"))
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeError, ValueError) as exc:
+            raise RuntimeError(label + " 형식이 올바르지 않습니다") from exc
         if not isinstance(data, dict):
-            raise RuntimeError("PyPI 응답 형식이 올바르지 않습니다")
+            raise RuntimeError(label + " 형식이 올바르지 않습니다")
+        return data
 
-        # info.version은 PyPI가 가리키는 최신 안정판이다. releases 전체를 비교해
-        # dev/rc/nightly를 자동 설치하지 않는다.
+    def _check_pypi_metadata(self, component: publisher_update.EngineComponent) -> None:
+        """publisher manifest가 가리키는 파일이 PyPI의 같은 버전 파일과 정확히 같은지 대조."""
+        api_url = f"https://pypi.org/pypi/{component.name}/{component.version}/json"
+        data = self._fetch_json(api_url, PYPI_TRUSTED_HOSTS, 4 * 1024 * 1024, "PyPI 엔진 정보")
         info = data.get("info")
-        version = str(info.get("version") or "") if isinstance(info, dict) else ""
-        if re.fullmatch(r"\d+(?:\.\d+){2,3}", version) is None:
-            raise RuntimeError("PyPI 안정판 버전 형식이 올바르지 않습니다")
-        expected_name = f"yt_dlp-{version}-py3-none-any.whl"
-        releases = data.get("releases")
-        files = releases.get(version) if isinstance(releases, dict) else None
-        matches: list[EngineWheelAsset] = []
+        if not isinstance(info, dict) or info.get("version") != component.version:
+            raise RuntimeError("PyPI 버전 정보가 엔진 정보와 다릅니다")
+        files = data.get("urls")
+        matches = []
         for item in files if isinstance(files, list) else []:
             if not isinstance(item, dict) or item.get("yanked"):
                 continue
-            if item.get("packagetype") != "bdist_wheel":
-                continue
-            filename = str(item.get("filename") or "")
-            if filename != expected_name:
-                continue
-            url = _require_trusted_https_url(
-                item.get("url"), PYPI_TRUSTED_HOSTS, "yt-dlp wheel 주소")
-            try:
-                size = int(item.get("size") or 0)
-            except (TypeError, ValueError):
-                size = 0
-            digests = item.get("digests")
-            sha = str(digests.get("sha256") or "").lower() \
-                if isinstance(digests, dict) else ""
-            if not (0 < size <= ENGINE_MAX_WHEEL) or not _valid_sha256(sha):
-                raise RuntimeError("yt-dlp wheel의 크기 또는 SHA256 정보가 없습니다")
-            matches.append(EngineWheelAsset(version, url, filename, size, sha))
+            if item.get("filename") == component.filename and item.get("packagetype") == "bdist_wheel":
+                matches.append(item)
         if len(matches) != 1:
-            raise RuntimeError("검증 가능한 yt-dlp wheel이 정확히 하나가 아닙니다")
-        return matches[0]
+            raise RuntimeError("PyPI에서 엔진 wheel을 정확히 하나 찾지 못했습니다")
+        item = matches[0]
+        digests = item.get("digests")
+        sha = digests.get("sha256") if isinstance(digests, dict) else None
+        if (item.get("url") != component.url or item.get("size") != component.size
+                or sha != component.sha256):
+            raise RuntimeError("PyPI wheel 정보가 서명된 엔진 정보와 다릅니다")
 
-    def run(self) -> None:
-        if self._cancel_event.is_set() or not self._due():
-            return
-        latest = self._latest_from_pypi()
-        self._stamp()
-        if self._cancel_event.is_set() or latest is None:
-            return
-        if compare_versions(latest.version, self._current) <= 0:
-            log.info("engine up to date (%s)", self._current)
-            return
-
-        log.info("engine update: %s -> %s", self._current, latest.version)
-        req = urllib.request.Request(latest.url, headers={"User-Agent": HTTP_UA})
-        with urllib.request.urlopen(req, timeout=ENGINE_NET_TIMEOUT) as resp:
+    def _download_component(self, component: publisher_update.EngineComponent) -> tuple[bytes, publisher_update.WheelInspection]:
+        with self._open_url(component.url) as response:
             _require_trusted_response_url(
-                resp, latest.url, PYPI_TRUSTED_HOSTS, "yt-dlp wheel 리디렉션")
-            content_length = resp.headers.get("Content-Length") if hasattr(resp, "headers") else None
-            if content_length:
+                response, component.url, PYPI_TRUSTED_HOSTS, "엔진 wheel 리디렉션")
+            length = response.headers.get("Content-Length") if hasattr(response, "headers") else None
+            if length:
                 try:
-                    if int(content_length) != latest.size:
-                        raise RuntimeError("yt-dlp wheel 응답 크기가 메타데이터와 다릅니다")
+                    if int(length) != component.size:
+                        raise RuntimeError("엔진 wheel 응답 크기가 서명 정보와 다릅니다")
                 except ValueError as exc:
-                    raise RuntimeError("yt-dlp wheel 응답 크기가 올바르지 않습니다") from exc
-            blob = resp.read(latest.size + 1)
-        if len(blob) != latest.size:
-            raise RuntimeError("yt-dlp wheel 다운로드 크기가 메타데이터와 다릅니다")
-        if hashlib.sha256(blob).hexdigest() != latest.sha256:
-            raise RuntimeError("yt-dlp wheel SHA256이 일치하지 않습니다")
-        if self._cancel_event.is_set():
-            return
-        self._install(blob, latest.version)
+                    raise RuntimeError("엔진 wheel 응답 크기가 올바르지 않습니다") from exc
+            blob = response.read(component.size + 1)
+        if len(blob) != component.size:
+            raise RuntimeError("엔진 wheel 다운로드 크기가 서명 정보와 다릅니다")
+        return blob, publisher_update.inspect_wheel(blob, component)
 
-    @staticmethod
-    def _install(wheel_bytes: bytes, version: str) -> None:
-        """검증된 wheel에서 yt_dlp/만 안전하게 추출하고 rollback 가능하게 교체한다."""
-        dest = engine_update_dir()
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        staging = Path(tempfile.mkdtemp(prefix="engine-", suffix=".new",
-                                        dir=str(dest.parent)))
-        backup = dest.with_name(dest.name + ".old")
-        moved_old = False
+    def _compatibility_check(self, verified: publisher_update.VerifiedEngine,
+                             yt_inspection: publisher_update.WheelInspection) -> Path:
+        if verified.requires["bgutil"] != POT_PLUGIN_VERSION:
+            raise EngineUpdateError(
+                "이 엔진은 지금 앱의 YouTube 연결 도구와 맞지 않습니다. 앱 업데이트를 먼저 확인해 주세요")
+        node = self._node_path()
+        node_version = self._node_version()
+        if node is None or node_version is None:
+            raise EngineUpdateError("앱의 JavaScript 실행 도구를 확인하지 못해 엔진을 바꾸지 않았습니다")
+        if yt_inspection.node_min is not None and not _version_at_least(node_version, yt_inspection.node_min):
+            raise EngineUpdateError(
+                "이 엔진이 요구하는 Node 버전이 지금 앱보다 높습니다. 앱 업데이트를 먼저 확인해 주세요")
+        return node
+
+    def refresh(self, progress: Callable[[str, int, str], None]) -> dict:
+        """서명 엔진을 받아 다음 실행용으로 활성화한다. 예외는 EngineUpdateError로 통일."""
+        staging: Path | None = None
         try:
-            root = staging.resolve()
-            with zipfile.ZipFile(io.BytesIO(wheel_bytes)) as z:
-                infos = z.infolist()
-                if len(infos) > ENGINE_MAX_MEMBERS:
-                    raise RuntimeError("yt-dlp wheel 항목이 비정상적으로 많습니다")
-                total = 0
-                seen: set[str] = set()
-                package_files = 0
-                for info in infos:
-                    normalized = info.filename.replace("\\", "/")
-                    parts = [p for p in normalized.split("/") if p]
-                    if (not parts or normalized.startswith("/") or ".." in parts
-                            or info.flag_bits & 0x1):
-                        raise RuntimeError("yt-dlp wheel에 안전하지 않은 경로가 있습니다")
-                    key = "/".join(parts).lower()
-                    if key in seen:
-                        raise RuntimeError("yt-dlp wheel에 중복 경로가 있습니다")
-                    seen.add(key)
-                    mode = (info.external_attr >> 16) & 0xFFFF
-                    if stat.S_ISLNK(mode):
-                        raise RuntimeError("yt-dlp wheel에 심볼릭 링크가 있습니다")
-                    if info.file_size > ENGINE_MAX_MEMBER_BYTES:
-                        raise RuntimeError("yt-dlp wheel 항목이 비정상적으로 큽니다")
-                    total += info.file_size
-                    if total > ENGINE_MAX_UNCOMPRESSED:
-                        raise RuntimeError("yt-dlp wheel 압축 해제 크기가 너무 큽니다")
-                    if info.is_dir() or not normalized.startswith("yt_dlp/"):
-                        continue
-                    target = (staging / normalized).resolve()
-                    try:
-                        target.relative_to(root)
-                    except ValueError as exc:
-                        raise RuntimeError("yt-dlp wheel 경로가 작업 폴더를 벗어납니다") from exc
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    with z.open(info) as src, open(target, "wb") as out:
-                        shutil.copyfileobj(src, out)
-                    package_files += 1
+            progress("check", 2, "엔진 정보를 확인하고 있습니다")
+            raw = self._fetch_bytes(
+                publisher_update.ENGINE_CHANNEL_URL, ENGINE_MANIFEST_HOSTS,
+                publisher_update.ENGINE_MANIFEST_LIMIT, "서명된 엔진 정보")
+            verified = publisher_update.verify_engine_manifest(
+                raw, BUNDLED_ENGINE_VERSION, minimum=BUNDLED_ENGINE_VERSION,
+                public_key=self._public_key, enforce_expiry=True)
+            _write_engine_state(last_check=time.time())
+            current_tuple = publisher_update.version_tuple(self._current)
+            latest_tuple = publisher_update.version_tuple(verified.version)
+            if latest_tuple <= current_tuple:
+                return {"ok": True, "state": "unchanged", "version": self._current,
+                        "restart_required": False,
+                        "message": "이미 최신 엔진을 사용하고 있습니다"}
 
-            version_file = staging / "yt_dlp" / "version.py"
-            if package_files == 0 or not version_file.is_file():
-                raise RuntimeError("yt-dlp wheel에 필수 패키지가 없습니다")
-            version_text = version_file.read_text(encoding="utf-8", errors="strict")
-            match = re.search(r"^__version__\s*=\s*['\"]([^'\"]+)['\"]",
-                              version_text, re.MULTILINE)
-            if match is None or match.group(1) != version:
-                raise RuntimeError("yt-dlp wheel 내부 버전이 메타데이터와 다릅니다")
-            (staging / ENGINE_VERSION_FILE).write_text(version, encoding="utf-8")
+            progress("verify", 8, "엔진 출처를 대조하고 있습니다")
+            components = [verified.components["yt-dlp"], verified.components["yt-dlp-ejs"]]
+            for component in components:
+                self._check_pypi_metadata(component)
 
-            shutil.rmtree(backup, ignore_errors=True)
-            if dest.exists():
-                os.replace(dest, backup)
-                moved_old = True
-            try:
-                os.replace(staging, dest)
-            except OSError:
-                if moved_old and backup.exists() and not dest.exists():
-                    os.replace(backup, dest)
-                raise
-            shutil.rmtree(backup, ignore_errors=True)
-            log.info("engine updated to %s (다음 실행부터 적용)", version)
-        except Exception:
-            log.warning("engine 교체 실패 - 기존 엔진 유지", exc_info=True)
-            if moved_old and backup.exists() and not dest.exists():
-                try:
-                    os.replace(backup, dest)
-                except OSError:
-                    log.critical("engine rollback 실패: %s", backup, exc_info=True)
+            blobs, inspections = {}, {}
+            for index, component in enumerate(components):
+                progress("download", 15 + index * 25,
+                         "엔진 파일을 받고 있습니다" if index == 0 else "연결 도구 파일을 받고 있습니다")
+                blob, inspection = self._download_component(component)
+                blobs[component.name] = blob
+                inspections[component.name] = inspection
+            publisher_update.validate_engine_pair(
+                inspections["yt-dlp"], inspections["yt-dlp-ejs"], verified.components)
+            node = self._compatibility_check(verified, inspections["yt-dlp"])
+
+            progress("stage", 68, "엔진을 안전하게 풀고 있습니다")
+            base = engine_update_dir()
+            versions = base / "versions"
+            versions.mkdir(parents=True, exist_ok=True)
+            staging = Path(tempfile.mkdtemp(prefix=".engine-stage-", dir=str(versions)))
+            (staging / "artifacts").mkdir()
+            (staging / "payload").mkdir()
+            for component in components:
+                _write_bytes_sync(staging / "artifacts" / component.filename, blobs[component.name])
+            _write_bytes_sync(staging / "manifest.json", raw)
+            for component in components:
+                publisher_update.extract_wheel(
+                    blobs[component.name], component, inspections[component.name], staging / "payload")
+            publisher_update.verify_installed_engine(
+                staging, expected_version=verified.version, minimum=BUNDLED_ENGINE_VERSION,
+                public_key=self._public_key, enforce_expiry=False)
+
+            progress("probe", 84, "새 엔진이 켜지는지 확인하고 있습니다")
+            self._probe(staging, verified, node)
+
+            progress("activate", 94, "새 엔진을 다음 실행에 연결하고 있습니다")
+            canonical = versions / verified.version
+            if canonical.exists() or canonical.is_symlink():
+                if (canonical.parent != versions or canonical.name != verified.version
+                        or publisher_update._reparse(canonical)):
+                    raise RuntimeError("엔진 설치 경로가 올바르지 않습니다")
+                shutil.rmtree(canonical)
+            os.replace(staging, canonical)
+            staging = None
+            publisher_update.verify_installed_engine(
+                canonical, expected_version=verified.version, minimum=BUNDLED_ENGINE_VERSION,
+                public_key=self._public_key, enforce_expiry=False)
+            _atomic_write_text(base / ENGINE_CURRENT_FILE, verified.version + "\n")
+            _write_engine_state(last_refresh=time.time(), last_version=verified.version)
+            progress("done", 100, "엔진 새로 고침이 끝났습니다")
+            return {"ok": True, "state": "updated", "version": verified.version,
+                    "restart_required": True,
+                    "message": "새 엔진은 앱을 다시 시작하면 적용됩니다"}
+        except EngineUpdateError:
             raise
+        except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError) as exc:
+            raise EngineUpdateError("인터넷 연결 또는 엔진 서버 상태를 확인한 뒤 다시 시도해 주세요") from exc
+        except OSError as exc:
+            raise EngineUpdateError("엔진 파일을 저장하지 못했습니다. 디스크 공간과 권한을 확인해 주세요") from exc
+        except Exception as exc:
+            log.warning("signed engine refresh failed: %s", type(exc).__name__, exc_info=True)
+            raise EngineUpdateError("엔진 정보가 올바르지 않아 안전을 위해 중단했습니다") from exc
         finally:
-            shutil.rmtree(staging, ignore_errors=True)
+            if staging is not None:
+                shutil.rmtree(staging, ignore_errors=True)
+
+    def restore_builtin(self) -> dict:
+        """다음 실행부터 번들 엔진으로 돌아가도록 활성화 포인터만 제거한다."""
+        try:
+            (engine_update_dir() / ENGINE_CURRENT_FILE).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise EngineUpdateError("처음 엔진으로 되돌리지 못했습니다") from exc
+        global _ENGINE_BOOT_ERROR
+        _ENGINE_BOOT_ERROR = ""
+        _write_engine_state(restored_builtin_at=time.time())
+        return {"ok": True, "state": "restored", "version": BUNDLED_ENGINE_VERSION,
+                "restart_required": True,
+                "message": "앱을 다시 시작하면 처음 엔진으로 돌아갑니다"}
 
 
 def looks_like_bot_check(err: str) -> bool:
@@ -4911,6 +5215,41 @@ def _publisher_open(url: str):
     return response
 
 
+class _PyPIRedirectHandler(_PublicRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        absolute = urllib.parse.urljoin(req.full_url, newurl)
+        _require_trusted_https_url(absolute, PYPI_TRUSTED_HOSTS, "엔진 다운로드 리디렉션")
+        return super().redirect_request(req, fp, code, msg, headers, absolute)
+
+
+def _pypi_open(url: str):
+    """PyPI API/파일만 프록시 없이 pinned TLS로 연다."""
+    _require_trusted_https_url(url, PYPI_TRUSTED_HOSTS, "엔진 다운로드 주소")
+    request = urllib.request.Request(url, headers={"User-Agent": HTTP_UA})
+    validate_public_http_url(url)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _PinnedHTTPSHandler(), _PyPIRedirectHandler())
+    response = opener.open(request, timeout=ENGINE_NET_TIMEOUT)
+    try:
+        _require_trusted_response_url(response, url, PYPI_TRUSTED_HOSTS, "엔진 다운로드 리디렉션")
+    except Exception:
+        response.close()
+        raise
+    return response
+
+
+def _engine_update_open(url: str):
+    """엔진 manifest는 GitHub 채널에서, wheel/metadata는 PyPI에서만 연다."""
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    except ValueError as exc:
+        raise RuntimeError("엔진 주소가 올바르지 않습니다") from exc
+    if host == "raw.githubusercontent.com":
+        return _publisher_open(url)
+    if host in PYPI_TRUSTED_HOSTS:
+        return _pypi_open(url)
+    raise RuntimeError("엔진 주소의 출처를 신뢰할 수 없습니다")
+
+
 def _reveal_in_explorer(path: Path) -> bool:
     """Windows 탐색기를 열어 지정한 파일을 선택 상태로 표시한다."""
     if sys.platform != "win32":
@@ -5027,6 +5366,8 @@ class Api:
         #   pywebview 가 건너뛰게 한다. (JS 에 노출할 것은 메서드뿐.)
         self._window = None
         self._publisher = publisher_update.PublisherUpdater(APP_VERSION, app_update_dir()/"publisher", _publisher_open)
+        self._engine_updater = SignedEngineUpdater(yt_dlp.version.__version__, _engine_update_open)
+        self._engine_refreshing = False
         self._stop_updates = threading.Event()
         self._settings = Settings()
         self._cfg = self._settings.load()
@@ -5619,6 +5960,7 @@ class Api:
             "update_auto_check": update_prefs["auto_check_enabled"],
             "update_snooze_until": update_prefs["snooze_until"] or 0,
             "update_skipped_version": update_prefs["skipped_version"] or "",
+            "engine": signed_engine_status(),
             "history": [self._public_history_item(item) for item in ordered],
             "qualities": [lbl for lbl, _ in QUALITY_TABLE],
             "formats": [lbl for lbl, _ in FORMAT_TABLE],
@@ -5641,6 +5983,60 @@ class Api:
         if not self._write_update_alert_pref(auto_check_enabled=enabled):
             return {"ok": False, "error": "설정을 저장하지 못했습니다"}
         return {"ok": True, "enabled": enabled}
+
+    def engine_refresh(self) -> dict:
+        """설정/실패 안내에서 사용자가 직접 누르는 수동 엔진 새로 고침."""
+        with self._state_lock:
+            if self._closing:
+                return {"ok": False, "error": "앱을 종료하는 중입니다"}
+            if self._engine_refreshing:
+                return {"ok": True, "busy": True, "message": "이미 엔진을 새로 고치고 있습니다"}
+            self._engine_refreshing = True
+        try:
+            started = self._start_background("engine-refresh", self._run_engine_refresh)
+        except RuntimeError:
+            started = False
+        if not started:
+            with self._state_lock:
+                self._engine_refreshing = False
+            return {"ok": False, "error": "엔진 새로 고침을 시작하지 못했습니다"}
+        return {"ok": True, "started": True}
+
+    def _run_engine_refresh(self) -> None:
+        def progress(stage: str, pct: int, message: str) -> None:
+            self._js_call("engineUpdate", stage, pct, message, signed_engine_status())
+
+        try:
+            result = self._engine_updater.refresh(progress)
+        except EngineUpdateError as exc:
+            _write_engine_state(last_error_at=time.time())
+            self._js_call("engineUpdate", "error", 100, str(exc), signed_engine_status())
+        except Exception:
+            log.exception("engine refresh worker failed")
+            _write_engine_state(last_error_at=time.time())
+            self._js_call("engineUpdate", "error", 100,
+                          "엔진을 새로 고치지 못했습니다", signed_engine_status())
+        else:
+            stage = "uptodate" if result.get("state") == "unchanged" else "done"
+            self._js_call("engineUpdate", stage, 100,
+                          str(result.get("message") or "엔진 새로 고침이 끝났습니다"),
+                          signed_engine_status())
+        finally:
+            with self._state_lock:
+                self._engine_refreshing = False
+
+    def engine_restore_builtin(self) -> dict:
+        """다음 실행부터 처음(번들) 엔진으로 돌아간다."""
+        with self._state_lock:
+            if self._engine_refreshing:
+                return {"ok": False, "error": "엔진을 새로 고치는 중에는 바꿀 수 없습니다"}
+        try:
+            result = self._engine_updater.restore_builtin()
+        except EngineUpdateError as exc:
+            return {"ok": False, "error": str(exc)}
+        result["engine"] = signed_engine_status()
+        self._js_call("engineState", result["engine"])
+        return result
 
     def snooze_update(self) -> dict:
         until = time.time() + UPDATE_SNOOZE_DAYS * 86400.0
@@ -6649,6 +7045,9 @@ def main() -> None:
         with _guarded_youtube_dl({"quiet": True}):
             pass                            # 번들 플러그인을 실제로 로드하고 출처를 확인한다
         health = {"version": APP_VERSION, "engine": yt_dlp.version.__version__, "publisher_key": publisher_update.PUBLIC_KEY,
+                  "engine_source": "refreshed" if _ENGINE_PATH else "bundled",
+                  "engine_boot_failed": bool(_ENGINE_BOOT_ERROR),
+                  "node_runtime": pot_node_version() is not None,
                   "pot_provider": POT.available, "pot_server": POT.ensure_running()}
         POT.stop()
         if len(sys.argv) == 3:
@@ -6669,15 +7068,9 @@ def main() -> None:
     # 유튜브가 안 될 때 제일 먼저 볼 정보라 여기서 한 번 더 남긴다.
     log.info("POT 공급자: %s",
              potprovider_dir() or "없음 — 유튜브 다운로드가 막힐 수 있음")
-    # 릴리스 lock으로 번들된 엔진만 사용한다. 독립 publisher 서명 manifest가
-    # 생기기 전에는 PyPI runtime 자동 갱신을 시작하지 않는다.
-    engine_updater: EngineUpdater | None = None
-    engine_thread: threading.Thread | None = None
-    if ENGINE_AUTO_UPDATE_ENABLED:
-        engine_updater = EngineUpdater(yt_dlp.version.__version__)
-        engine_thread = engine_updater.start_async()
-    else:
-        log.info("engine runtime auto-update disabled; using locked bundled yt-dlp")
+    # 엔진 자동 갱신은 없다. 사용자가 설정에서 누르는 수동 새로 고침만
+    # publisher 서명 엔진을 다음 실행용으로 준비한다.
+    log.info("engine runtime auto-update disabled; manual signed refresh only")
     api = Api()
     window = webview.create_window(
         f"{APP_TITLE}",
@@ -6703,15 +7096,8 @@ def main() -> None:
         log.exception("webview start failed")
         raise
     finally:
-        if engine_updater is not None:
-            engine_updater.cancel()
         api._shutdown()
         api._save_window()
-        if (engine_thread is not None and engine_thread.is_alive()
-                and engine_thread is not threading.current_thread()):
-            engine_thread.join(timeout=5)
-        if engine_thread is not None and engine_thread.is_alive():
-            log.warning("engine updater did not stop before shutdown deadline")
         POT.stop()
 
 

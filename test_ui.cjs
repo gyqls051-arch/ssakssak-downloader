@@ -507,3 +507,54 @@ test('a file saved in another format is named by its real format',async()=>{
  assert.match(ui.toast(),/MP4로 바꾸지 못해 WEBM 파일로 저장했습니다/);
  assert.match(ui.ctx.metaFor(ui.S.jobs.x).meta,/원본 형식\(WEBM\)으로 저장/);assert.equal(ui.S.jobs.x.sub,'WEBM 1080p');
 });
+
+// ---------------- 서명 엔진 수동 새로 고침 ----------------
+const engineInit=(extra={})=>({engine:{active_version:'2026.12.12',bundled_version:'2026.12.12',active_source:'bundled',stale:false,age_days:3,can_restore:false,boot_failed:false,...extra}});
+test('a stale engine is explained and the note opens its settings section',async()=>{
+ const ui=await open({},engineInit({stale:true,age_days:100}));
+ assert.equal(ui.ids.engineNote.classList.has('on'),true);
+ assert.match(ui.ids.engineNoteText.textContent,/100일/);
+ ui.ctx.openEngineSettings();await flush();
+ assert.ok(ui.open('ovSettings'));
+ assert.match(ui.ids.engineLine.textContent,/처음 엔진 2026\.12\.12/);
+ assert.equal(ui.ids.engineRestore.style.display,'none');
+});
+test('manual engine refresh is explicit, shows progress and finishes without restarting downloads',async()=>{
+ const ui=await open({engine_refresh:async()=>({ok:true,started:true})},engineInit());
+ await ui.ctx.startEngineRefresh();
+ assert.equal(ui.count('engine_refresh'),1);
+ assert.equal(ui.ids.engineRefresh.disabled,true);
+ ui.ctx.engineUpdate('download',42,'엔진 파일을 받고 있습니다');
+ assert.equal(ui.ids.engineTrack.classList.contains('on'),true);
+ assert.equal(ui.ids.engineFill.style.width,'42%');
+ assert.equal(ui.S.engineBusy,true);
+ ui.ctx.engineUpdate('done',100,'엔진 새로 고침이 끝났습니다',{active_version:'2027.1.1',active_source:'refreshed',can_restore:true});
+ assert.equal(ui.S.engineBusy,false);
+ assert.equal(ui.ids.engineRefresh.disabled,false);
+ assert.equal(ui.ids.engineRestore.style.display,'');
+ assert.match(ui.toast(),/엔진 새로 고침이 끝났습니다/);
+});
+test('extractor-like failures offer the engine refresh action',async()=>{
+ const ui=await open({engine_refresh:async()=>({ok:true,started:true})},engineInit());
+ ui.ctx.addJob('x','작업','','MP4','https://e.com/1');
+ ui.ctx.dlError('x','HTTP Error 403: Forbidden','forbidden');
+ ui.ctx.showJobError('x');
+ assert.notEqual(ui.ids.mErrEngine.style.display,'none');
+ ui.ctx.refreshEngineFromError();await flush();
+ assert.equal(ui.count('engine_refresh'),1);
+ assert.equal(ui.open('ovPaste'),false);
+ assert.ok(ui.open('ovSettings'));
+ ui.ctx.dlError('x','저장 폴더에 파일을 쓸 수 없습니다','output');
+ ui.ctx.showJobError('x');
+ assert.equal(ui.ids.mErrEngine.style.display,'none');
+});
+test('a failed refreshed engine falls back visibly and can be restored explicitly',async()=>{
+ const engine={active_version:'2026.12.12',active_source:'bundled',can_restore:true,boot_failed:true,stale:false,age_days:0};
+ const ui=await open({engine_restore_builtin:async()=>({ok:true,message:'처음 엔진으로 되돌렸습니다. 앱을 다시 시작해 주세요',engine:{...engine,boot_failed:false}})},engineInit(engine));
+ assert.equal(ui.ids.engineNote.classList.has('on'),true);
+ assert.match(ui.ids.engineNoteText.textContent,/처음 엔진으로 시작했습니다/);
+ await ui.ctx.restoreBuiltinEngine();
+ assert.equal(ui.count('engine_restore_builtin'),1);
+ assert.match(ui.toast(),/다시 시작/);
+ assert.equal(ui.S.engine.boot_failed,false);
+});
