@@ -57,9 +57,12 @@ from typing import Callable
 tempfile.TMP_MAX = 100
 
 # 한글 Windows 의 출력은 cp949 라 '—' 같은 글자를 못 쓴다. 로그 한 줄 때문에 앱이 켜지다 꺼지지 않게 한다.
-for _stream in (sys.stdout, sys.stderr):
-    if hasattr(_stream, "reconfigure"):
-        _stream.reconfigure(errors="backslashreplace")
+# 창만 있는 exe 는 출력이 None 인데, 그대로 두면 pywebview 가 빈 출력을 cp949 로 연다.
+for _name in ("stdout", "stderr"):
+    if getattr(sys, _name) is None:
+        setattr(sys, _name, open(os.devnull, "w", encoding="utf-8"))
+    elif hasattr(getattr(sys, _name), "reconfigure"):
+        getattr(sys, _name).reconfigure(errors="backslashreplace")
 
 # ============================================================
 #  다운로드 엔진(yt-dlp) 선택  ※ 반드시 `import yt_dlp` 보다 앞

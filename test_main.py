@@ -3128,6 +3128,12 @@ def test_a_log_line_the_console_cannot_write_does_not_stop_the_start():
     result = main.subprocess.run([main.sys.executable, "-c", code], capture_output=True,
                                  cwd=os.path.dirname(os.path.abspath(main.__file__)), timeout=60)
     assert result.returncode == 0 and b"a \\u2014 b" in result.stderr, result.stderr[-500:]
+    # 창만 있는 exe 처럼 출력이 아예 없을 때. 실패하면 종료 코드로만 알 수 있다.
+    code = ("import sys; sys.stdout = sys.stderr = None; import main;"
+            "main.log.warning('a \\u2014 b'); main.sys.exit(0 if sys.stderr.encoding == 'utf-8' else 3)")
+    result = main.subprocess.run([main.sys.executable, "-X", "utf8=0", "-c", code], capture_output=True,
+                                 cwd=os.path.dirname(os.path.abspath(main.__file__)), timeout=60)
+    assert result.returncode == 0
 
 
 # 2. 주소 안의 비밀 값
