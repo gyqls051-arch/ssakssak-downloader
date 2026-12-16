@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg-red-grad" x1="0" y1="0" x2="0" y2="1024" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FE6460" />
+      <stop offset="52%" stop-color="#F2404D" />
+      <stop offset="100%" stop-color="#E1203C" />
+    </linearGradient>
+
+    <linearGradient id="hole-rim-grad" x1="0" y1="734" x2="0" y2="902" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#841827" />
+      <stop offset="100%" stop-color="#5B0D19" />
+    </linearGradient>
+
+    <linearGradient id="arrow-cream-grad" x1="0" y1="0" x2="0" y2="1024" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF7EC" stop-opacity="0.24" />
+      <stop offset="16%" stop-color="#FFF7EC" stop-opacity="0.78" />
+      <stop offset="32%" stop-color="#FFF7EC" stop-opacity="1" />
+      <stop offset="100%" stop-color="#FFF4E3" stop-opacity="1" />
+    </linearGradient>
+
+    <clipPath id="hole-clip" clipPathUnits="userSpaceOnUse">
+      <ellipse cx="512" cy="818" rx="382" ry="82" />
+    </clipPath>
+  <clipPath id="kit-mask"><path d="M512.0 256.0L511.8 342.0L511.1 369.4L510.0 389.1L508.5 405.1L506.5 418.6L504.0 430.3L501.1 440.7L497.7 450.0L493.8 458.4L489.4 465.9L484.4 472.7L478.9 478.9L472.7 484.4L465.9 489.4L458.4 493.8L450.0 497.7L440.7 501.1L430.3 504.0L418.6 506.5L405.1 508.5L389.1 510.0L369.4 511.1L342.0 511.8L256.0 512.0L170.0 511.8L142.6 511.1L122.9 510.0L106.9 508.5L93.4 506.5L81.7 504.0L71.3 501.1L62.0 497.7L53.6 493.8L46.1 489.4L39.3 484.4L33.1 478.9L27.6 472.7L22.6 465.9L18.2 458.4L14.3 450.0L10.9 440.7L8.0 430.3L5.5 418.6L3.5 405.1L2.0 389.1L0.9 369.4L0.2 342.0L0.0 256.0L0.2 170.0L0.9 142.6L2.0 122.9L3.5 106.9L5.5 93.4L8.0 81.7L10.9 71.3L14.3 62.0L18.2 53.6L22.6 46.1L27.6 39.3L33.1 33.1L39.3 27.6L46.1 22.6L53.6 18.2L62.0 14.3L71.3 10.9L81.7 8.0L93.4 5.5L106.9 3.5L122.9 2.0L142.6 0.9L170.0 0.2L256.0 0.0L342.0 0.2L369.4 0.9L389.1 2.0L405.1 3.5L418.6 5.5L430.3 8.0L440.7 10.9L450.0 14.3L458.4 18.2L465.9 22.6L472.7 27.6L478.9 33.1L484.4 39.3L489.4 46.1L493.8 53.6L497.7 62.0L501.1 71.3L504.0 81.7L506.5 93.4L508.5 106.9L510.0 122.9L511.1 142.6L511.8 170.0Z" transform="scale(2)" /></clipPath></defs>
+
+  <g clip-path="url(#kit-mask)"><g id="layer-background">
+    <rect x="0" y="0" width="1024" height="1024" fill="url(#bg-red-grad)" />
+  </g>
+
+  <g id="layer-hole">
+    <ellipse cx="512" cy="818" rx="382" ry="82" fill="url(#hole-rim-grad)" />
+    <ellipse cx="512" cy="842" rx="362" ry="72" fill="#37050C" clip-path="url(#hole-clip)" />
+  </g>
+
+  <g id="layer-arrow">
+    <path d="M 342 0 L 342 312 Q 342 322 332 322 L 176 322 Q 130 322 157.8 358.8 L 484.2 791.2 Q 512 828 539.8 791.2 L 866.2 358.8 Q 894 322 848 322 L 692 322 Q 682 322 682 312 L 682 0 Z" fill="url(#arrow-cream-grad)" />
+  </g>
+
+  <g id="layer-eyes">
+    <ellipse cx="432" cy="456" rx="45" ry="59" fill="#171115" />
+    <ellipse cx="592" cy="456" rx="45" ry="59" fill="#171115" />
+  </g>
+</g></svg>

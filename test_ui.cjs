@@ -32,12 +32,12 @@ async function open(backend={},init={}){
   querySelector:sel=>sel==='.overlay.on'?Object.values(ids).find(e=>/^ov/.test(e.id||'')&&e.classList.has('on'))||null:sel==='.app'?app:null,
   querySelectorAll:sel=>sel==='.js-start'?[ids.pasteBtn,ids.mConfirm]:sel==='[data-act]'?ids.list.querySelectorAll(sel):[]};
  const app=new El(document);app.contains=()=>true;document.body=new El(document);document.activeElement=document.body;
- for(const id of ['pasteBtn','mConfirm','list','ovPaste','ovStop','ovExit','ovTos','ovSettings','ovUpdate'])document.getElementById(id).id=id;
+ for(const id of ['pasteBtn','mConfirm','list','ovPaste','ovStop','ovExit','ovTos','ovSettings','ovUpdate','ovClear'])document.getElementById(id).id=id;
  const answers={get_init:async()=>({tos_accepted:true,ffmpeg_ok:true,save_dir:'C:\\v',quality:'1080p (FHD)',format:'MP4',formats:['MP4','MKV'],qualities:['1080p (FHD)'],smart_mode:!!init.smart,...init}),
   analyze:async url=>({ok:true,url,analysis_id:'a',title:'영상 '+url.at(-1),meta:'',thumbnail:'',qualities:['1080p (FHD)'],quality:'1080p (FHD)'}),
   start_download:async()=>({ok:true}),forget_item:async()=>({ok:true,finished:false}),read_clipboard:async()=>'https://e.com/1',...backend};
  const api=new Proxy({},{get:(_,name)=>(...args)=>{calls.push([name,...args]);return answers[name]?answers[name](...args):Promise.resolve(null);}});
- const window={pywebview:{api},crypto:{randomUUID:()=>`0000-${calls.length}-${Math.random().toString(16).slice(2,10)}`},addEventListener(){}};
+ const window={pywebview:{api},crypto:{randomUUID:()=>`0000-${calls.length}-${Math.random().toString(16).slice(2,10)}`},addEventListener(){},innerWidth:1120,innerHeight:740};
  const ctx=vm.createContext({window,document,URL,Uint8Array,console,setTimeout:()=>0,clearTimeout(){},
   localStorage:{getItem:k=>k==='ssk_smart'&&init.smart?'1':null,setItem(){}}});
  vm.runInContext(script+`;Object.assign(globalThis,{S,overlays,ERROR_GUIDE,isStarting:()=>starting})`,ctx);
@@ -51,6 +51,9 @@ async function open(backend={},init={}){
 }
 /** 스마트 모드로 작업 n개를 시작해 id 를 시작한 순서대로 준다. */
 async function startJobs(ui,n){for(let i=0;i<n;i++){ui.paste('https://e.com/'+i);await flush();}return [...ui.S.order].reverse();}
+
+/** 그 줄에 보이는 버튼들 */
+const acts=(ui,id)=>Array.from(ui.ids.list.querySelectorAll('[data-act]')).filter(b=>b.dataset.id===id&&b.tagName==='BUTTON').map(b=>b.dataset.act);
 
 // ---------------- M5 분석 취소 ----------------
 for(const [how,close] of [['닫기 버튼',ui=>ui.ctx.closePaste()],['Esc',ui=>ui.key({key:'Escape'})]])
@@ -263,7 +266,7 @@ test('error kinds are the same in main.py and the guidance table',async()=>{
 // ---------------- M8 접근성 ----------------
 test('every dialog has a name that exists',()=>{
  const dialogs=[...html.matchAll(/<div class="modal"[^>]*>/g)].map(m=>m[0]);
- assert.equal(dialogs.length,6);
+ assert.equal(dialogs.length,7);
  for(const tag of dialogs){
   assert.match(tag,/role="dialog" aria-modal="true"/);
   const id=/aria-labelledby="(\w+)"/.exec(tag)?.[1];
@@ -295,14 +298,16 @@ test('text colours reach 4.5:1 on every background they are used on',()=>{
  const lum=c=>{const [r,g,b]=hex(c).map(v=>v<=.04045?v/12.92:((v+.055)/1.055)**2.4);return .2126*r+.7152*g+.0722*b;};
  const ratio=(a,b)=>{const [x,y]=[lum(a),lum(b)].sort((p,q)=>q-p);return (x+.05)/(y+.05);};
  assert.equal(ratio('#000','#fff').toFixed(1),'21.0');
- const surfaces=['#fff','#FAFAFB','#FBFBFC','#F5F5F7'];
- for(const ink of ['--ink','--ink3','--muted','--muted2','--muted3','--green','--warn','--danger','--accent-strong'])
+ const surfaces=['--card','--paper','--area','--soft','--foot'];
+ for(const ink of ['--ink','--muted','--warn','--danger','--success','--point-ink','#5A5960'])
   for(const surface of surfaces)assert.ok(ratio(ink,surface)>=4.5,`${ink} on ${surface}: ${ratio(ink,surface).toFixed(2)}`);
- assert.ok(ratio('#fff','--accent-strong')>=4.5);assert.ok(ratio('--accent-strong','--accent-soft')>=4.5);
- assert.ok(ratio('#6B6B6F','#fff')>=4.5);
- // 밝은 주황(흰색과 2.6:1)은 글자색이나 흰 글자의 바탕으로 쓰지 않는다.
- assert.doesNotMatch(html,/[;{"\s]color:\s*var\(--accent\)/);
- assert.doesNotMatch(html,/background:\s*var\(--accent\);\s*color:/);
+ for(const [ink,surface] of [['#fff','--point'],['#fff','--point-2'],['#fff','--ink'],['--point-ink','--point-soft'],['--success','--success-soft'],['--danger','#FBE4E2'],['#fff','#A91D1C']])
+  assert.ok(ratio(ink,surface)>=4.5,`${ink} on ${surface}: ${ratio(ink,surface).toFixed(2)}`);
+ // 초점 테두리와 입력 칸 테두리는 바탕과 3:1 이상.
+ for(const surface of surfaces)assert.ok(ratio('--focus',surface)>=3,surface);
+ assert.ok(ratio('--edge','--card')>=3);
+ // 포인트 빨강은 글자색으로 쓰지 않는다(글자는 더 짙은 --point-ink).
+ assert.doesNotMatch(html,/[;{"\s]color:\s*var\(--point\)/);
  assert.doesNotMatch(html,/(?<![-\w])color:\s*'?#(?:7C7C80|8A8A8E|9298A0|B0B0B4|A6A6AA|A8A8AC|9A9A9E|85898F|B7791F|1F9E55)/i);
 });
 test('toast sits above the banner and the status bar',()=>{
@@ -322,13 +327,13 @@ test('a damaged download says so instead of looking finished',async()=>{
 // ---------------- FFmpeg 준비 ----------------
 test('a failed FFmpeg install shows why and can be retried without a restart',async()=>{
  const ui=await open({},{ffmpeg_ok:false,ffmpeg_status:['인터넷 연결이 끊겼습니다',false,true]});   // 화면보다 먼저 실패한 경우
- assert.equal(ui.ids.stPath.textContent,'인터넷 연결이 끊겼습니다');assert.equal(ui.ids.stRetry.style.display,'');
+ assert.equal(ui.ids.ffText.textContent,'인터넷 연결이 끊겼습니다');assert.ok(ui.ids.ffNote.classList.has('on'));assert.equal(ui.ids.stRetry.style.display,'');
  ui.ctx.retryFfmpeg();
  assert.equal(ui.count('retry_ffmpeg'),1);assert.equal(ui.ids.stRetry.style.display,'none');
  ui.ctx.ffmpegStatus('디스크 공간이 부족합니다',false,true);
- assert.equal(ui.ids.stRetry.style.display,'');assert.equal(ui.ids.stLeft.title,'디스크 공간이 부족합니다');
+ assert.equal(ui.ids.stRetry.style.display,'');assert.equal(ui.ids.ffText.title,'디스크 공간이 부족합니다');
  ui.ctx.ffmpegStatus('준비 완료',true,false);
- assert.equal(ui.ids.stRetry.style.display,'none');assert.equal(ui.ids.stPath.textContent,'C:\\v');
+ assert.equal(ui.ids.stRetry.style.display,'none');assert.ok(!ui.ids.ffNote.classList.has('on'));
 });
 test('a video saved without FFmpeg says what is missing',async()=>{
  const ui=await open({},{smart:true});const [id]=await startJobs(ui,1);
@@ -344,9 +349,9 @@ test('restored history keeps interrupted and missing-file states with retry meta
  const ui=await open({analyze:async url=>({ok:true,url,analysis_id:'a',title:'중단 영상',qualities:['1080p (FHD)','720p (HD)'],quality:'1080p (FHD)',playlist_mixed:true})}, {history:[old,missing]});
  assert.deepEqual(Array.from(ui.S.order),['old1','old2']);
  assert.equal(ui.S.jobs.old1.status,'interrupted');
- assert.equal(ui.ctx.metaFor(ui.S.jobs.old1).meta,'■ 중단됨 · 다시 받기');
+ assert.equal(ui.ctx.metaFor(ui.S.jobs.old1).meta,'중단됨 · 앱이 꺼져 끝까지 받지 못했습니다');assert.deepEqual(acts(ui,'old1'),['retry','remove']);
  assert.equal(ui.S.jobs.old2.fileMissing,true);
- assert.match(ui.ctx.metaFor(ui.S.jobs.old2).meta,/파일 없음 · 다시 받기/);
+ assert.match(ui.ctx.metaFor(ui.S.jobs.old2).meta,/^파일 없음/);assert.deepEqual(acts(ui,'old2'),['retry','folder','remove']);
  ui.ctx.retryJob('old1');await flush();
  assert.equal(ui.calls.find(c=>c[0]==='analyze')[1],'https://e.com/old');
  assert.equal(ui.S.modalQuality,'720p (HD)');assert.equal(ui.S.modalFormat,'MKV');
@@ -358,7 +363,8 @@ test('damage and FFmpeg warnings look the same after a restart',async()=>{
   {...base,id:'d3',without_ffmpeg:true},{...base,id:'d4',damaged:true,fileExists:false},{...base,id:'d5',damaged:true,statusText:'3개 중 2개 저장, 1개 실패'},{...base,id:'d6'}]});
  const meta=id=>ui.ctx.metaFor(ui.S.jobs[id]).meta;
  assert.match(meta('d1'),/손상됐을 수 있음/);assert.match(meta('d2'),/호환 MP4 변환 실패/);
- assert.match(meta('d3'),/^완료 · 표지·제목 정보 없이 저장/);assert.match(meta('d4'),/^파일 없음 · 다시 받기/);
+ assert.match(meta('d3'),/^완료 · 표지·제목 정보 없이 저장/);assert.match(meta('d4'),/^파일 없음/);
+ assert.ok(acts(ui,'d1').includes('retry'));assert.ok(acts(ui,'d4').includes('retry'));assert.ok(!acts(ui,'d6').includes('retry'));
  assert.match(meta('d5'),/손상됐을 수 있음.*3개 중 2개 저장/);assert.equal(meta('d6'),'완료 · 1.0 MB');
  ui.paste('https://e.com/9');await flush();const id=ui.S.order[0];           // 방금 끝난 항목도 같은 문구
  ui.ctx.dlDone(id,{size:'1.0 MB',file:'a.mp4',damaged:true,summary:''});assert.equal(meta(id),meta('d1'));
@@ -416,4 +422,44 @@ test('update auto-check setting uses backend value and persists user choice',asy
  ui.ctx.openSettings();assert.equal(ui.ids.setUpdateAuto.checked,false);
  ui.ids.setUpdateAuto.checked=true;await ui.ctx.setUpdateAutoCheck();await flush();
  assert.deepEqual(seen,[true]);assert.equal(ui.S.init.update_auto_check,true);
+});
+// ---------------- 새 화면 (2026-12-16) ----------------
+test('clearing finished items asks first and keeps everything else',async()=>{
+ const ui=await open({},{smart:true});
+ ui.ctx.askClear();assert.equal(ui.open('ovClear'),false);assert.match(ui.toast(),/지울 완료 항목이 없습니다/);
+ const [a,b]=await startJobs(ui,2);ui.ctx.dlDone(a,{file:'a.mp4'});ui.ctx.dlError(b,'HTTP Error 429','rate_limit');
+ ui.ctx.askClear();assert.ok(ui.open('ovClear'));assert.match(ui.ids.clearText.textContent,/1개/);
+ assert.equal(ui.count('forget_item'),0);ui.key({key:'Escape'});await flush();
+ assert.equal(ui.open('ovClear'),false);assert.equal(ui.S.order.length,2);
+ ui.ctx.askClear();await ui.ctx.confirmClear();assert.deepEqual(Array.from(ui.S.order),[b]);
+});
+test('a typed link starts without reading the clipboard; an empty box uses the clipboard',async()=>{
+ const ui=await open();ui.ctx.document.getElementById('linkInput').value=' https://e.com/7 ';ui.ctx.renderPasteLabel();
+ assert.equal(ui.ids.pasteLbl.textContent,'영상 받기');
+ await ui.ctx.pasteAnalyze();await flush();
+ assert.equal(ui.count('read_clipboard'),0);assert.equal(ui.calls.find(c=>c[0]==='analyze')[1],'https://e.com/7');
+ assert.equal(ui.ids.linkInput.value,'');ui.ctx.closePaste();
+ await ui.ctx.pasteAnalyze();await flush();assert.equal(ui.count('read_clipboard'),1);
+ const bad=await open();bad.ctx.document.getElementById('linkInput').value='e.com';await bad.ctx.pasteAnalyze();
+ assert.equal(bad.count('analyze'),0);assert.equal(bad.ids.linkInput.value,'e.com');assert.match(bad.toast(),/http/);   // 고칠 수 있게 남긴다
+});
+test('the big area folds from the fourth item or in a small window',async()=>{
+ const ui=await open({},{smart:true});const has=c=>ui.ctx.document.body.classList.has(c);
+ assert.ok(has('is-empty'));assert.ok(!has('compact'));
+ await startJobs(ui,3);assert.ok(!has('is-empty'));assert.ok(!has('compact'));
+ ui.paste('https://e.com/4');await flush();assert.ok(has('compact'));assert.ok(!has('narrow'));
+ const small=await open({},{smart:true});await startJobs(small,1);small.ctx.window.innerWidth=720;small.ctx.layout();
+ const body=small.ctx.document.body.classList;assert.ok(body.has('compact'));assert.ok(body.has('narrow'));
+});
+test('the maximize button follows the real window state',async()=>{
+ const ui=await open();ui.ctx.windowState(true);
+ assert.equal(ui.ids.capMax.attrs['aria-label'],'이전 크기로');assert.ok(ui.ctx.document.body.classList.has('maxed'));
+ ui.ctx.windowState(false);assert.equal(ui.ids.capMax.attrs['aria-label'],'최대화');
+});
+test('nothing is loaded from outside and no emoji stands in for an icon',()=>{
+ const urls=[...html.matchAll(/(?:src|href)="([^"]+)"|(?<!\w)url\((assets[^)]*|http[^)]*|\/\/[^)]*)\)/g)].map(m=>m[1]||m[2]);
+ assert.ok(urls.length>10);for(const u of urls)assert.match(u,/^(assets\/[\w.-]+|banner\.png|#i-[\w-]+|#i-\$\{name\})$/,u);
+ for(const u of new Set(urls.filter(u=>u.startsWith('assets/'))))assert.ok(fs.existsSync(`${__dirname}/web_ui/${u}`),u);
+ for(const [,name] of html.matchAll(/#i-([a-z]+)"/g))assert.ok(html.includes(`id="i-${name}"`),name);
+ assert.doesNotMatch(html,/\p{Extended_Pictographic}/u);
 });

@@ -142,6 +142,7 @@ _ENGINE_PATH = _activate_engine()
 import webview
 import yt_dlp
 import publisher_update
+import window_frame
 
 # 단위 테스트나 예외적인 최소 stub이 download()만 제공할 때도 기존 경로를 쓸 수
 # 있게, 모듈 import 시점의 정상 구현을 기억한다. 실제 앱에서는 extract_info()로
@@ -4820,6 +4821,7 @@ class Api:
         self._cfg["cookie_opt_in"] = self._cfg.get("cookie_opt_in") is True
         self._maxed = False
         self._window_state: dict | None = None        # 닫을 때의 창 위치 (UI 스레드가 채운다)
+        self._cover = None                            # 화면이 준비될 때까지 덮어 두는 그림
         self._restore_history_runtime()
         temp_cleanup_cutoff = time.time_ns()
         self._start_background(
@@ -5339,6 +5341,7 @@ class Api:
             update_prefs = self._update_alert_prefs()
         return {
             "app_title": APP_TITLE,
+            "maximized": self._maxed,
             "version": APP_VERSION,
             "ffmpeg_ok": self._ffmpeg_dir is not None,
             "ffmpeg_status": list(self._ffmpeg_status),
@@ -5784,14 +5787,34 @@ class Api:
             pass
 
     def win_maximize(self) -> None:
+        # 제목줄 두 번 누르기나 창 나누기로도 바뀌므로 기억한 값이 아니라 지금 창 상태를 본다.
         try:
-            if self._maxed:
+            if str(self._window.native.WindowState) == "Maximized":
                 self._window.restore()
             else:
                 self._window.maximize()
-            self._maxed = not self._maxed
         except Exception:
             pass
+
+    def win_move(self) -> None:
+        self._begin_move(window_frame.HTCAPTION)
+
+    def win_resize_top(self) -> None:
+        self._begin_move(window_frame.HTTOP)
+
+    def _begin_move(self, edge: int) -> None:
+        try:
+            self._on_ui_thread(lambda: window_frame.begin_move(self._window.native.Handle.ToInt64(), edge))
+        except Exception:
+            log.warning("window move was not started")
+
+    def _on_ui_thread(self, action) -> None:
+        import System  # type: ignore[import-not-found]
+        self._window.native.BeginInvoke(System.Action(action))
+
+    def _on_maximized(self, maxed: bool) -> None:
+        self._maxed = maxed
+        self._js_call("windowState", maxed)
 
     def win_close(self) -> None:
         # 유휴 상태는 즉시 종료, 진행 중 다운로드는 JS 확인 후 종료
@@ -5828,7 +5851,7 @@ class Api:
         """창을 보이기 직전(UI 스레드)에 지난번 크기와 위치로 맞춘다."""
         saved = self._cfg.get("window")
         if not isinstance(saved, dict):
-            return
+            saved = {}
         from System.Drawing import Rectangle  # type: ignore[import-not-found]
         from System.Windows import Forms  # type: ignore[import-not-found]
         form = self._window.native
@@ -5836,13 +5859,53 @@ class Api:
                  for a in (screen.WorkingArea for screen in Forms.Screen.AllScreens)]
         bounds = fit_window_bounds(saved.get("bounds"), areas,
                                    (form.MinimumSize.Width, form.MinimumSize.Height))
-        if bounds is None:
-            return
+        if bounds is None:                   # 처음 켰거나 그 모니터가 없다 → 주 모니터 가운데
+            x, y, width, height = next((a.X, a.Y, a.Width, a.Height) for a in [Forms.Screen.PrimaryScreen.WorkingArea])
+            fit = min(form.Width, width), min(form.Height, height)
+            bounds = (x + (width - fit[0]) // 2, y + (height - fit[1]) // 2, *fit)
         form.StartPosition = Forms.FormStartPosition.Manual
         form.Bounds = Rectangle(*bounds)
         if saved.get("maximized") is True:
             form.WindowState = Forms.FormWindowState.Maximized
             self._maxed = True
+
+    def _dress_window(self) -> None:
+        """창을 보이기 직전(UI 스레드). 제목줄을 화면에 맡기고, 화면이 준비될 때까지 앱 아이콘을 보여 준다."""
+        form = self._window.native
+        try:
+            window_frame.extend_into_title_bar(form.Handle.ToInt64())
+            form.webview.CoreWebView2InitializationCompleted += self._allow_title_drag
+        except Exception:
+            log.exception("custom title bar is unavailable")
+        try:
+            from System.Drawing import Bitmap  # type: ignore[import-not-found]
+            from System.Windows import Forms  # type: ignore[import-not-found]
+            cover = Forms.PictureBox()
+            cover.Image = Bitmap(str(Path(_ui_html_path()).parent / "assets" / "icon-128.png"))
+            cover.SizeMode = Forms.PictureBoxSizeMode.CenterImage
+            cover.BackColor = form.BackColor
+            cover.Bounds = form.ClientRectangle
+            cover.Anchor = (Forms.AnchorStyles.Top | Forms.AnchorStyles.Bottom
+                            | Forms.AnchorStyles.Left | Forms.AnchorStyles.Right)
+            form.Controls.Add(cover)
+            cover.BringToFront()
+            self._cover = cover
+        except Exception:
+            log.exception("start cover is unavailable")
+
+    @staticmethod
+    def _allow_title_drag(sender, _args) -> None:
+        """제목줄(app-region: drag)을 윈도우가 직접 끌게 한다. 옛 WebView2 는 win_move 로 끈다."""
+        try:
+            sender.CoreWebView2.Settings.IsNonClientRegionSupportEnabled = True
+        except Exception:
+            log.info("title bar region is not supported by this WebView2")
+
+    def _uncover(self) -> None:
+        cover, self._cover = self._cover, None
+        if cover is not None:
+            with contextlib.suppress(Exception):
+                self._on_ui_thread(cover.Dispose)
 
     def _bring_to_front(self) -> None:
         if self._closing or self._window is None:
@@ -6286,6 +6349,7 @@ def main() -> None:
     if instance is None:
         ask_running_app_to_show()
         return
+    window_frame.set_app_id()
     log_file = setup_logging()
     log.info("starting %s v%s (pywebview), log=%s", APP_TITLE, APP_VERSION, log_file)
     log.info("engine: yt-dlp %s (%s)", yt_dlp.version.__version__,
@@ -6308,15 +6372,19 @@ def main() -> None:
         f"{APP_TITLE}",
         _ui_html_path(),
         js_api=api,
-        width=860, height=600, min_size=(720, 520),
-        frameless=True, easy_drag=False,
-        background_color="#ffffff",
+        width=1136, height=748, min_size=(720, 520),
+        easy_drag=False,
+        background_color="#F0EEE8",
     )
     api._set_window(window)
+    window.events.before_show += api._dress_window
     window.events.before_show += api._restore_window
     window.events.closing += api._on_window_closing
+    window.events.maximized += lambda: api._on_maximized(True)
+    window.events.restored += lambda: api._on_maximized(False)
     watch_show_requests(api._bring_to_front)
     window.events.loaded += lambda: log.info("WebView UI ready")
+    window.events.loaded += api._uncover
     try:
         icon_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
         webview.start(api._post_init, gui="edgechromium", icon=str(icon_root / "app.ico"))

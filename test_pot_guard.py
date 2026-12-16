@@ -738,7 +738,7 @@ def app(bundle, tmp_path):
     root = folder / "potprovider"
     shutil.copytree(bundle, root, copy_function=lambda a, b: (
         os.link(a, b) if Path(a).name == "node.exe" else shutil.copy2(a, b)))
-    for name in ("main.py", "publisher_update.py"):
+    for name in ("main.py", "publisher_update.py", "window_frame.py"):
         shutil.copy2(ROOT / name, folder)
     appdata, on_path = tmp_path / "appdata", tmp_path / "site"
     for index, package in enumerate((
