@@ -344,6 +344,7 @@
         <details id="mErrMore"><summary>자세한 오류 내용</summary><pre id="mErrDetail"></pre></details>
       </div>
       <div class="mfoot">
+        <button class="mid" id="mErrReport" style="margin-right:auto">문제 보내기</button>
         <button class="mid" id="mErrUpdate" onclick="checkUpdatesFromError()" style="display:none">앱 업데이트 확인</button>
         <button class="mid" onclick="closePaste()">닫기</button>
         <button class="mid main" id="mErrRetry"><svg class="ico"><use href="#i-retry"/></svg><span id="mErrRetryLbl">다시 시도</span></button>
@@ -411,7 +412,7 @@
         <p class="small muted">끄면 시작할 때 업데이트 서버에 접속하지 않습니다. 지금 확인은 언제든 쓸 수 있습니다.</p>
       </div>
     </div>
-    <div class="mfoot"><small class="grow">현재 버전 <b id="setVer"></b></small><button class="mid main" id="setDone" onclick="closeSettings()">완료</button></div>
+    <div class="mfoot"><small class="grow">현재 버전 <b id="setVer"></b></small><button class="line" id="setReport" onclick="reportProblem()">문제 보내기</button><button class="mid main" id="setDone" onclick="closeSettings()">완료</button></div>
   </div>
 </div>
 
@@ -873,6 +874,7 @@ function showModalError(title, failure, retry){    // failure = {error, error_ki
   $('mErrUpdate').style.display = APP_UPDATE_ERROR_KINDS.has(guide.kind) ? '' : 'none';
   $('mErrRetryLbl').textContent = '다시 시도';
   $('mErrRetry').onclick = retry;
+  $('mErrReport').onclick = () => reportProblem(guide.kind, raw);
   focusOverlay('ovPaste', 'mErrRetry');
 }
 function retryJob(id){
@@ -1025,6 +1027,19 @@ function subBadge(quality, fmt){
   if((quality||'').includes('음성만')) return 'MP3';
   const cont = (fmt && fmt.includes('MKV')) ? 'MKV' : 'MP4';
   return cont + ' ' + (quality||'').split(' (')[0];
+}
+
+/* ── 문제 보내기 ── 페이지만 연다. 보내는 것은 사용자가 페이지에서 한다. */
+async function reportProblem(kind, detail){
+  let result = null;
+  try { result = await api().report_problem(kind || '', String(detail || '')); } catch(e) { /* 아래 안내 */ }
+  if(result && result.ok) return;
+  let copied = false;
+  if(result && result.copy){
+    try { await navigator.clipboard.writeText(result.copy); copied = true; } catch(e) { /* 직접 적기 안내 */ }
+  }
+  toast(copied ? '브라우저를 열지 못했습니다. 내용을 복사했으니 브라우저를 열고 붙여 넣어 주세요'
+               : '브라우저를 열지 못했습니다. www.ssakkimchi.com/report.html 에서 직접 적어 주세요', 9000);
 }
 
 /* ── 설정 ── */
