@@ -1,6 +1,6 @@
 # 제3자 소프트웨어 고지
 
-싹싹김치 비디오 다운로더의 고유 코드는 GPL-3.0-only이며 전문은 LICENSE에 있습니다. 싹싹김치 이름 · 로고와 OFFCUT 배너 이미지는 BRAND-ASSETS.md에 따로 표시합니다.
+싹싹다운로더의 고유 코드는 GPL-3.0-only이며 전문은 LICENSE에 있습니다. 싹싹김치 이름 · 로고와 OFFCUT 배너 이미지는 BRAND-ASSETS.md에 따로 표시합니다.
 
 2026-10-24 Windows/Python 3.13 수동 배포 빌드. 실제 고정 의존성 및 원본 라이선스는 docs/licenses와 설치된 python-packages.json에 포함합니다. 각 제3자 구성요소에는 자체 라이선스가 우선 적용됩니다.
 
