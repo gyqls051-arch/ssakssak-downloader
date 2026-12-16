@@ -2968,6 +2968,8 @@ def test_packaging_shows_one_korean_name_and_keeps_the_install_identity():
     # 이름만 보고 지우는 줄이 없어야 한다.
     assert not [line for line in iss.splitlines()
                 if line.startswith("Type: files;") and ".lnk" in line and "Check: PointsToApp(" not in line]
+    # 사용자가 인수나 단축키를 넣은 바로가기는 남긴다.
+    assert "(Shortcut.Arguments = '') and (Shortcut.Hotkey = 0)" in iss
     # 작업 표시줄 이름은 바로가기와 실행 중인 앱이 같아야 한 칸으로 묶인다.
     assert f'#define MyAppUserModelID "{window_frame.APP_USER_MODEL_ID}"' in iss
     assert iss.count('AppUserModelID: "{#MyAppUserModelID}"') == 2
