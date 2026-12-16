@@ -125,11 +125,12 @@ begin
   Result := ExpandConstant('{param:AUTORUN|0}') = '1';
 end;
 
-// 바로가기의 대상이 이번에 설치하는 실행 파일일 때만 True. 읽지 못하면 남긴다.
+// 대상이 이번에 설치하는 실행 파일이고 실행 인수와 단축키가 없을 때만 True.
+// 사용자가 손본 바로가기와 읽지 못한 바로가기는 남긴다.
 // Shell.Application 은 한글 파일 이름을 시스템 언어와 상관없이 읽는다.
 function PointsToApp(Link: String): Boolean;
 var
-  Shell, Folder, Item: Variant;
+  Shell, Folder, Item, Shortcut: Variant;
   Path: String;
 begin
   Result := False;
@@ -140,9 +141,11 @@ begin
     Shell := CreateOleObject('Shell.Application');
     Folder := Shell.NameSpace(ExtractFileDir(Path));
     Item := Folder.ParseName(ExtractFileName(Path));
-    Result := CompareText(Item.GetLink.Path, ExpandConstant('{app}\{#MyAppExeName}')) = 0;
+    Shortcut := Item.GetLink;
+    Result := (CompareText(Shortcut.Path, ExpandConstant('{app}\{#MyAppExeName}')) = 0)
+      and (Shortcut.Arguments = '') and (Shortcut.Hotkey = 0);
   except
-    Log('바로가기 대상을 읽지 못해 남깁니다: ' + Path);
+    Log('바로가기를 읽지 못해 남깁니다: ' + Path);
   end;
 end;
 
