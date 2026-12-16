@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; connect-src 'none'; media-src 'none'; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>싹싹김치 비디오 다운로더</title>
+<title>싹싹다운로더</title>
 <style>
   /* ===== 싹싹김치 시리즈 화면 규칙 (2026-12-16 오너가 고른 디자인) =====
      글꼴과 캐릭터는 web_ui/assets 안에 있고 외부에서 불러오지 않는다. */
@@ -263,7 +263,7 @@
     <!-- 끌기는 app-region 이 맡는다. 지원하지 않는 WebView2 에서만 아래 두 이벤트가 온다 -->
     <header class="titlebar" onmousedown="dragWindow(event)" ondblclick="if(!event.target.closest('button')) api().win_maximize()">
       <img src="assets/icon.svg" alt="">
-      <span class="tb-name" id="appTitle">싹싹김치 비디오 다운로더</span>
+      <span class="tb-name" id="appTitle">싹싹다운로더</span>
       <span class="grow"></span>
       <button class="bare set" id="setBtn" onclick="openSettings()"><svg class="ico"><use href="#i-gear"/></svg>설정</button>
       <span style="flex:none"><button class="cap" aria-label="최소화" title="최소화" onclick="api().win_minimize()"><svg class="ico"><use href="#i-min"/></svg></button><button class="cap" id="capMax" aria-label="최대화" title="최대화" onclick="api().win_maximize()"><svg class="ico"><use id="capMaxIcon" href="#i-max"/></svg></button><button class="cap close" aria-label="닫기" title="닫기" onclick="api().win_close()"><svg class="ico"><use href="#i-x"/></svg></button></span>
@@ -385,7 +385,7 @@
 <!-- 설정 -->
 <div class="overlay" id="ovSettings" onclick="if(event.target===this)closeSettings()">
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle" style="width:520px">
-    <div class="band"><img src="assets/icon-large.svg" alt=""><b>싹싹김치 비디오 다운로더</b><h2 id="settingsTitle">설정</h2><button class="icon" aria-label="닫기" onclick="closeSettings()"><svg class="ico"><use href="#i-x"/></svg></button></div>
+    <div class="band"><img src="assets/icon-large.svg" alt=""><b>싹싹다운로더</b><h2 id="settingsTitle">설정</h2><button class="icon" aria-label="닫기" onclick="closeSettings()"><svg class="ico"><use href="#i-x"/></svg></button></div>
     <div class="mscroll">
       <div class="sect">
         <h3>저장 폴더</h3>
@@ -445,7 +445,7 @@
 <!-- 업데이트 안내 -->
 <div class="overlay" id="ovUpdate" style="z-index:65" onclick="if(event.target===this)closeUpdateModal()">
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="updHead">
-    <div class="band"><img src="assets/icon-large.svg" alt=""><b>비디오 다운로더 <span id="updModalVer"></span></b><h2 id="updHead">새 버전이 나왔어요</h2></div>
+    <div class="band"><img src="assets/icon-large.svg" alt=""><b>싹싹다운로더 <span id="updModalVer"></span></b><h2 id="updHead">새 버전이 나왔어요</h2></div>
     <div class="mscroll">
       <h3 id="updNotesHead" style="margin-bottom:10px">바뀐 점</h3>
       <p id="updModalDesc"></p>
@@ -470,7 +470,7 @@
 <!-- 이용 안내 -->
 <div class="overlay" id="ovTos" style="z-index:70">
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="tosHead" style="width:560px">
-    <div class="band"><img src="assets/icon-large.svg" alt=""><b>싹싹김치 비디오 다운로더</b><h2 id="tosHead">이용 안내</h2></div>
+    <div class="band"><img src="assets/icon-large.svg" alt=""><b>싹싹다운로더</b><h2 id="tosHead">이용 안내</h2></div>
     <div class="mscroll">
       <p style="margin-bottom:18px">본 프로그램은 사용자가 접근 권한을 가진 영상을 저장하기 위한 도구입니다. 아래 내용은 안내이며 사용 조건에 대한 동의가 아닙니다.</p>
       <ol class="tos">
@@ -551,8 +551,8 @@ const S = {
 /* ── 부팅 ── */
 async function boot(){
   S.init = await api().get_init();
-  $('appTitle').textContent = S.init.app_title || '싹싹김치 비디오 다운로더';
-  document.title = S.init.app_title || '싹싹김치 비디오 다운로더';
+  $('appTitle').textContent = S.init.app_title || '싹싹다운로더';
+  document.title = S.init.app_title || '싹싹다운로더';
   $('setVer').textContent = 'v' + (S.init.version || '');
   S.saveDir = S.init.save_dir || '';
   S.smart = S.init.smart_mode === true;

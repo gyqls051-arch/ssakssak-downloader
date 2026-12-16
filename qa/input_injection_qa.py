@@ -33,7 +33,7 @@ DEFAULT_EXE = Path(r"G:\ssak-downloader-qa\app\SsakSsakKimchiDownloader.exe")
 DEFAULT_QA_ROOT = Path(r"G:\ssak-downloader-qa")
 DEFAULT_FFMPEG_SEED = DEFAULT_QA_ROOT / "ffmpeg.exe"
 CHECKLIST_PATH = DEFAULT_QA_ROOT / "feature-checklist.md"
-APP_TITLE = "싹싹김치 비디오 다운로더"
+APP_TITLE = "싹싹다운로더"
 APP_ID = "SsakSsakKimchiDownloader"
 FFMPEG_TAG = "ffmpeg-mirror-n9.1-20261215"
 
@@ -97,7 +97,7 @@ class Checklist:
         (self.run_root / "results.json").write_text(
             json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         lines = [
-            "# 싹싹김치 비디오 다운로더 기능표",
+            "# 싹싹다운로더 기능표",
             "",
             f"- 실행 시작: {self.started}",
             f"- QA 산출물: `{self.run_root}`",

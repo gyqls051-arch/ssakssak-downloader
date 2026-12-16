@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""싹싹김치 다운로더 서비스/순수 로직 테스트 (네트워크·GUI 불필요).
+"""싹싹다운로더 서비스/순수 로직 테스트 (네트워크·GUI 불필요).
 
 실행:  python -m pytest -q
 UI 계층(pywebview/web_ui)은 제외하고, UI 비의존 서비스 계층과 순수 함수만
@@ -2953,13 +2953,21 @@ def test_packaging_shows_one_korean_name_and_keeps_the_install_identity():
     assert "DefaultDirName={autopf}\\SsakSsakKimchiDownloader" in iss
     assert '#define MyAppExeName "SsakSsakKimchiDownloader.exe"' in iss
     assert "OutputBaseFilename=SsakSsakKimchiDownloader-Setup-v{#MyAppVersion}" in iss
-    # 보이는 이름은 앱 · 설치 · 파일 속성이 같고, 옛 이름의 바로가기는 지운다.
+    # 보이는 이름은 앱 · 설치 · 파일 속성이 같고, 옛 이름의 바로가기는 우리 것만 지운다.
+    assert main.APP_TITLE == "싹싹다운로더"
     assert f'#define MyAppName "{main.APP_TITLE}"' in iss
+    # 공개한 1.11.9 설치본이 만든 바로가기 이름.
+    assert '#define MyOldAppName "싹싹김치 다운로더"' in iss
     version = (root / "version_info.txt").read_text(encoding="utf-8")
     for field in ("FileDescription", "ProductName"):
         assert f"StringStruct('{field}', '{main.APP_TITLE}')" in version
     for place in ("autoprograms", "autodesktop"):
-        assert f'Type: files; Name: "{{{place}}}\\{{#MyOldAppName}}.lnk"' in iss
+        for name in ("MyOldAppName", "MyDevAppName"):
+            link = f"{{{place}}}\\{{#{name}}}.lnk"
+            assert f"Type: files; Name: \"{link}\"; Check: PointsToApp('{link}')" in iss
+    # 이름만 보고 지우는 줄이 없어야 한다.
+    assert not [line for line in iss.splitlines()
+                if line.startswith("Type: files;") and ".lnk" in line and "Check: PointsToApp(" not in line]
     # 작업 표시줄 이름은 바로가기와 실행 중인 앱이 같아야 한 칸으로 묶인다.
     assert f'#define MyAppUserModelID "{window_frame.APP_USER_MODEL_ID}"' in iss
     assert iss.count('AppUserModelID: "{#MyAppUserModelID}"') == 2

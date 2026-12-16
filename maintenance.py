@@ -291,7 +291,7 @@ def publish():
     if current is None:
         request=ROOT/'release-request.json'
         request.write_text(json.dumps({'tag_name':tag,'target_commitish':source,'draft':True,
-            'name':'싹싹김치 다운로더 '+version,
+            'name':'싹싹다운로더 '+version,
             'body':'무료 Windows 설치판. 앱 내 고정 공개키로 업데이트 전자서명을 검증합니다. Windows Authenticode 인증서는 사용하지 않습니다. 실제 다운로드·설치 전환 검사 통과.\n\n'
                    f'이 버전은 GPL-3.0-only로 배포합니다. 소스: https://github.com/{REPO}/tree/{tag} (commit {source})\n'
                    '싹싹김치 이름·로고와 광고 이미지는 BRAND-ASSETS.md를 따릅니다. 제3자 구성요소의 소스는 third-party-corresponding-sources.zip에 있습니다.\n'

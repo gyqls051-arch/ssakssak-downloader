@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 # SPDX-License-Identifier: GPL-3.0-only
-"""싹싹김치 비디오 다운로더 - 유튜브·인스타·비메오·틱톡 등 1800+ 사이트 지원 GUI
+"""싹싹다운로더 - 유튜브·인스타·비메오·틱톡 등 1800+ 사이트 지원 GUI
 
 구조
 ----
@@ -118,7 +118,7 @@ _YTDLP_STOCK_DOWNLOAD = getattr(yt_dlp.YoutubeDL, "download", None)
 #  메타데이터 / 설정
 # ============================================================
 
-APP_TITLE = "싹싹김치 비디오 다운로더"
+APP_TITLE = "싹싹다운로더"
 APP_VERSION = "1.11.9"
 # APP_ID 는 로그/ffmpeg 캐시/config.json 폴더 경로(%LOCALAPPDATA%\<APP_ID>)에
 # 쓰인다. 브랜드 식별자라 한 번 정하면 유지한다(바꾸면 기존 사용자 데이터 고아).

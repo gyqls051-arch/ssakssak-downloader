@@ -1,5 +1,5 @@
 ﻿; ============================================================
-;  싹싹김치 비디오 다운로더 - canonical signed Inno Setup script
+;  싹싹다운로더 - canonical signed Inno Setup script
 ;  build_installer.bat만 공식 릴리스 진입점으로 사용한다.
 ;  내부 앱 EXE는 build\app에 생성되며 공개 배포하면 안 된다.
 ;  ※ 이 파일은 반드시 UTF-8(BOM) 인코딩으로 저장해야 한글이 안 깨짐.
@@ -16,9 +16,12 @@
 #define PotBundleDir "potprovider"
 #endif
 
-#define MyAppName "싹싹김치 비디오 다운로더"
-; 2026-12-16 전 설치본이 만든 바로가기 이름. 이름이 두 개로 남지 않게 지운다.
+#define MyAppName "싹싹다운로더"
+; 옛 바로가기 이름. 우리 실행 파일을 가리키는 것만 지워 두 개로 남지 않게 한다.
+; 공개한 1.11.9 까지의 설치본
 #define MyOldAppName "싹싹김치 다운로더"
+; 2026-12-16 ~ 12-17 에 만든 미공개 설치본
+#define MyDevAppName "싹싹김치 비디오 다운로더"
 ; 작업 표시줄이 앱을 알아보는 이름. window_frame.py 의 APP_USER_MODEL_ID 와 같아야 한다.
 #define MyAppUserModelID "SsakKimchi.VideoDownloader"
 #define MyAppPublisher "싹싹김치"
@@ -81,8 +84,10 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 ; 설치된 파일은 번들과 정확히 같아야 한다.
 Type: filesandordirs; Name: "{app}\potprovider\server"
 Type: filesandordirs; Name: "{app}\potprovider\plugin"
-Type: files; Name: "{autoprograms}\{#MyOldAppName}.lnk"
-Type: files; Name: "{autodesktop}\{#MyOldAppName}.lnk"
+Type: files; Name: "{autoprograms}\{#MyOldAppName}.lnk"; Check: PointsToApp('{autoprograms}\{#MyOldAppName}.lnk')
+Type: files; Name: "{autodesktop}\{#MyOldAppName}.lnk"; Check: PointsToApp('{autodesktop}\{#MyOldAppName}.lnk')
+Type: files; Name: "{autoprograms}\{#MyDevAppName}.lnk"; Check: PointsToApp('{autoprograms}\{#MyDevAppName}.lnk')
+Type: files; Name: "{autodesktop}\{#MyDevAppName}.lnk"; Check: PointsToApp('{autodesktop}\{#MyDevAppName}.lnk')
 
 [Files]
 ; 서명·버전 검증을 마친 내부 앱. 이 raw EXE 자체는 배포 금지.
@@ -118,6 +123,27 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChang
 function WantsAutoRun(): Boolean;
 begin
   Result := ExpandConstant('{param:AUTORUN|0}') = '1';
+end;
+
+// 바로가기의 대상이 이번에 설치하는 실행 파일일 때만 True. 읽지 못하면 남긴다.
+// Shell.Application 은 한글 파일 이름을 시스템 언어와 상관없이 읽는다.
+function PointsToApp(Link: String): Boolean;
+var
+  Shell, Folder, Item: Variant;
+  Path: String;
+begin
+  Result := False;
+  Path := ExpandConstant(Link);
+  if not FileExists(Path) then
+    Exit;
+  try
+    Shell := CreateOleObject('Shell.Application');
+    Folder := Shell.NameSpace(ExtractFileDir(Path));
+    Item := Folder.ParseName(ExtractFileName(Path));
+    Result := CompareText(Item.GetLink.Path, ExpandConstant('{app}\{#MyAppExeName}')) = 0;
+  except
+    Log('바로가기 대상을 읽지 못해 남깁니다: ' + Path);
+  end;
 end;
 
 // 수동/자동 재설치 전 {app} 내부 실행 프로세스(구버전 앱·내장 PO Token 서버)만 정리해
