@@ -2974,3 +2974,304 @@ def test_every_bundled_picture_and_font_exists_with_its_licence():
     for build in ("build.bat", "build_unsigned.py"):
         text = (root / build).read_text(encoding="utf-8")
         assert "pretendard" in text and "APP-ICON-LICENSE" not in text
+
+
+# ------------------- 16ddb7b 독립 검토에서 나온 5건 -------------------
+
+def _history(tmp_path, items, raw=None):
+    path = tmp_path / "local" / main.APP_ID / "history.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(raw or json.dumps({"schema_version": 1, "items": items}), encoding="utf-8")
+    return path
+
+
+def _entry(number, **more):
+    return {"id": _job(number), "url": f"https://example.com/watch?v={number}", "title": f"영상 {number}",
+            "status": "done", "created_at": 1.0, **more}
+
+
+def _block_saves(monkeypatch):
+    monkeypatch.setattr(main.DownloadHistory._Store, "save", lambda self, data: False)
+
+
+# 1. 저장하지 못한 완성본
+
+@pytest.mark.parametrize("names, kept", [
+    (["clip.final.mp4"], True), (["clip.full.mp4"], True), (["clip.mp4"], True),
+    (["clip.f137.mp4", "clip.f251-drc.webm"], False), (["clip.fhls-1080.mp4"], False),
+    (["clip.temp.mp4"], False), (["clip.mp4.part"], False),
+])
+def test_cleanup_keeps_finished_files_whatever_their_title(monkeypatch, tmp_path, names, kept):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    folder = main.download_temp_root() / "dl-x"
+    folder.mkdir(parents=True)
+    for name in names:
+        (folder / name).write_bytes(b"x")
+    main.cleanup_download_workdirs([], main.time.time_ns() + 10 ** 9)
+    assert folder.exists() is kept
+
+
+class _OneFileYDL:
+    """작업 폴더에 파일 하나를 만드는 yt-dlp 대역."""
+    name, data = "race.f1.mp4", b"video"
+
+    def __init__(self, opts): self.opts = opts
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def download(self, urls):
+        (main.Path(self.opts["paths"]["home"]) / self.name).write_bytes(self.data)
+
+
+def test_a_file_that_could_not_be_saved_survives_restart_and_is_saved_again(api, monkeypatch, tmp_path):
+    """제목이 조각 이름과 똑같아도(race.f1) 적어 둔 목록 덕분에 남고, 다시 받지 않고 저장된다."""
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", _OneFileYDL)
+    publish = Downloader._publish_completed_file
+
+    def denied(self, src, out):
+        raise PermissionError("액세스가 거부되었습니다")
+    monkeypatch.setattr(Downloader, "_publish_completed_file", denied)
+    job = _start(api, 1)
+    _wait(lambda: not api._active)
+    name, args = next(c for c in api._window.calls if c[0] == "dlError")
+    folder = main.Path(args[3])
+    assert args[0] == job and (folder / "race.f1.mp4").read_bytes() == b"video"
+    api._shutdown(timeout=1)
+
+    again = main.Api()
+    again._window = _Window()
+    main.cleanup_download_workdirs([str(tmp_path / "out")], main.time.time_ns() + 10 ** 9)
+    item = again.get_init()["history"][0]
+    assert (item["id"], item["status"], item["recovery"]) == (job, "error", str(folder))
+
+    assert again.save_recovered(job)["ok"] is True              # 아직도 막혀 있다
+    _wait(lambda: not again._active)
+    assert again.get_init()["history"][0]["recovery"] == str(folder)
+    assert (folder / "race.f1.mp4").exists()
+
+    monkeypatch.setattr(Downloader, "_publish_completed_file", publish)
+    again._cfg["save_dir"] = str(tmp_path / "other")            # 다른 폴더를 골라도 된다
+    assert again.save_recovered(job)["ok"] is True
+    _wait(lambda: not again._active)
+    item = again.get_init()["history"][0]
+    assert (item["status"], item["recovery"], item["fileExists"]) == ("done", "", True)
+    assert (tmp_path / "other" / "race.f1.mp4").read_bytes() == b"video"
+    assert not folder.exists()
+    assert again.save_recovered(job) == {"ok": False, "missing": True, "error": main.RECOVERY_MISSING}
+    again._shutdown(timeout=1)
+
+
+def test_an_unavailable_save_folder_also_leaves_a_recovery_list(tmp_path):
+    work = tmp_path / "dl-a"
+    work.mkdir()
+    (work / "clip.f1.mp4").write_bytes(b"x")
+    (tmp_path / "file").write_bytes(b"")
+    dl = _dl()
+    dl._tmpdir = str(work)
+    with pytest.raises(main.HarvestError):
+        dl._harvest(str(tmp_path / "file" / "out"))             # 폴더를 만들 수 없는 자리
+    assert dl.recovery_dir == str(work) and [p.name for p in main.finished_media(work)] == ["clip.f1.mp4"]
+
+
+def test_removing_the_row_keeps_the_recovered_file_and_says_where(api):
+    folder = main.download_temp_root() / "dl-kept"
+    folder.mkdir(parents=True)
+    (folder / "clip.mp4").write_bytes(b"x")
+    with api._state_lock:
+        api._history_items[_job(1)] = _entry(1, status="error", recovery_dir=str(folder))
+        api._history_order.append(_job(1))
+    assert api.forget_item(_job(1)) == {"ok": True, "finished": False, "kept": str(folder)}
+    assert (folder / "clip.mp4").exists()
+
+
+def test_only_our_own_work_folders_are_recovery_folders(monkeypatch, tmp_path):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    for folder in (tmp_path / "dl-x", main.download_temp_root() / "other"):
+        folder.mkdir(parents=True)
+        (folder / "a.mp4").write_bytes(b"x")
+        assert main.recovery_folder(str(folder)) is None
+    for raw in (None, 3, "", "a\0b", str(tmp_path / "gone")):
+        assert main.recovery_folder(raw) is None
+
+
+# 2. 주소 안의 비밀 값
+
+@pytest.mark.parametrize("raw, saved", [
+    ("https://e.com/cb?code=SECRET&state=SECRET&v=abc", "https://e.com/cb?v=abc"),
+    ("https://e.com/login?next=https%3A%2F%2Fe.com%2Fwatch%3Fv%3Dabc%26token%3DSECRET%23SECRET&id=7",
+     "https://e.com/login?next=https%3A%2F%2Fe.com%2Fwatch%3Fv%3Dabc&id=7"),
+    ("https://e.com/login?next=%2Fwatch%3Fv%3Dabc%26access_token%3DSECRET",
+     "https://e.com/login?next=%2Fwatch%3Fv%3Dabc"),
+    ("https://e.com/login?next=%2Fwatch%23access_token%3DSECRET", "https://e.com/login?next=%2Fwatch"),
+    # 두 번 감싼 주소, 주소 안의 주소 안의 주소
+    ("https://e.com/l?u=https%253A%252F%252Fe.com%252F%253Fv%253Da%2526code%253DSECRET",
+     "https://e.com/l?u=https%253A%252F%252Fe.com%252F%253Fv%253Da"),
+    ("https://e.com/l?u=https%3A%2F%2Fa.com%2F%3Fv%3Da%26u%3Dhttps%253A%252F%252Fb.com%252F%253Fsig%253DSECRET",
+     "https://e.com/l?u=https%3A%2F%2Fa.com%2F%3Fv%3Da%26u%3Dhttps%253A%252F%252Fb.com%252F"),
+    ("https://e.com/p/https%3A%2F%2Fb.com%2Fv%3Fid%3D7%26token%3DSECRET",
+     "https://e.com/p/https%3A%2F%2Fb.com%2Fv%3Fid%3D7"),
+    ("https://e.com/watch;jsessionid=SECRET?v=abc", "https://e.com/watch?v=abc"),
+    ("https://e.com/w?v=abc&data=%7B%22token%22%3A%22SECRET%22%7D", "https://e.com/w?v=abc"),
+    # 지울 것이 없으면 그대로
+    ("https://www.youtube.com/watch?v=a-B_c&list=PL1&index=3&t=90s",
+     "https://www.youtube.com/watch?v=a-B_c&list=PL1&index=3&t=90s"),
+    ("https://e.com/search?q=100%25+C%23&page=2", "https://e.com/search?q=100%25+C%23&page=2"),
+    ("https://e.com/%EC%98%81%EC%83%81/7?ref=a%2Fb", "https://e.com/%EC%98%81%EC%83%81/7?ref=a%2Fb"),
+])
+def test_history_urls_lose_nested_secrets_but_keep_video_ids(raw, saved):
+    assert main.sanitize_url_for_history(raw) == saved
+    assert main.sanitize_url_for_history(saved) == saved
+
+
+def test_secrets_already_in_the_file_are_removed_at_the_next_start(api, tmp_path):
+    path = _history(tmp_path, [_entry(1, url="https://e.com/w?v=1&next=%2Fa%3Ftoken%3DSECRET&code=SECRET")])
+    again = main.Api()
+    assert "SECRET" not in path.read_text(encoding="utf-8")
+    assert again._history_items[_job(1)]["url"] == "https://e.com/w?v=1&next=%2Fa"
+    before = path.stat().st_mtime_ns
+    main.Api()                                                  # 깨끗한 파일은 다시 쓰지 않는다
+    assert path.stat().st_mtime_ns == before
+
+
+# 3. 깨진 숫자
+
+@pytest.mark.parametrize("number", ["1e400", "-1e400", "NaN", "Infinity", "1" + "0" * 400, "9" * 5000, "-5", '"7"', "null"])
+@pytest.mark.parametrize("field", ["height", "width", "size_bytes", "created_at", "finished_at"])
+def test_a_broken_number_never_stops_the_app_or_loses_other_items(api, tmp_path, field, number):
+    bad = json.dumps(_entry(1))[:-1] + f', "{field}": {number}}}'
+    _history(tmp_path, None, f'{{"schema_version": 1, "items": [{bad}, 5, {json.dumps(_entry(2))}]}}')
+    shown = main.Api().get_init()["history"]
+    assert [item["id"] for item in shown] == [_job(1), _job(2)]
+    json.dumps(shown, allow_nan=False)
+
+
+def test_an_item_that_cannot_be_read_is_skipped_alone(api, monkeypatch, tmp_path):
+    _history(tmp_path, [_entry(1), _entry(2, title="half \ud83d emoji")])
+    clean = main.DownloadHistory._clean_item
+
+    def crash(self, raw, restore=False):
+        if raw["id"] == _job(1):
+            raise TypeError("unexpected")
+        return clean(self, raw, restore)
+    monkeypatch.setattr(main.DownloadHistory, "_clean_item", crash)
+    again = main.Api()
+    assert again._history_order == [_job(2)] and again._history_unsaved is False
+
+
+def test_a_huge_snooze_time_is_ignored():
+    for value in (10 ** 400, float("inf"), float("nan"), -1):
+        assert main.Api._clean_snooze_until(value) is None
+
+
+# 4. 저장이 막힌 목록
+
+def test_removal_is_reported_only_after_it_was_saved(api, monkeypatch, tmp_path):
+    path = _history(tmp_path, [_entry(1, files=[str(tmp_path / "a.mp4")]), _entry(2)])
+    again = main.Api()
+    with monkeypatch.context() as blocked:
+        _block_saves(blocked)
+        result = again.forget_item(_job(1))
+        assert (result["ok"], result["error"]) == (False, main.HISTORY_REMOVE_FAILED)
+        assert again._history_order == [_job(1), _job(2)] and _job(1) in again._job_files
+    assert again.forget_item(_job(1))["ok"] is True
+    assert [item["id"] for item in json.loads(path.read_text(encoding="utf-8"))["items"]] == [_job(2)]
+
+
+def test_a_waiting_download_that_cannot_be_removed_is_shown_as_cancelled(api, monkeypatch):
+    monkeypatch.setattr(Downloader, "run", lambda self, cfg: self._cancel_event.wait(5))
+    for n in range(main.MAX_ACTIVE_DOWNLOADS + 1):
+        job = _start(api, n + 1)
+    assert api._queued[0][0] == job
+    _block_saves(monkeypatch)
+    assert api.forget_item(job)["ok"] is False
+    assert not api._queued and api._history_items[job]["status"] == "cancelled"
+    assert ["dlCancelled", [job]] in [list(c) for c in api._window.calls]
+    api._shutdown(timeout=1)
+
+
+def test_the_screen_hears_when_the_list_cannot_be_saved(api, monkeypatch):
+    def notices():
+        return [args[0] for name, args in api._window.calls if name == "historyUnsaved"]
+    with monkeypatch.context() as blocked:
+        _block_saves(blocked)
+        assert api.save_history() == {"ok": False} == api.save_history()
+        _wait(lambda: notices() == [True])
+        assert api.get_init()["history_unsaved"] is True
+    assert api.save_history() == {"ok": True}
+    _wait(lambda: notices() == [True, False])
+
+
+# 5. MP4 를 골랐는데 다른 형식으로 온 파일
+
+def _webm_job(monkeypatch, tmp_path, made, name="demo.webm", audio="opus", seconds=2.0):
+    (tmp_path / "ffmpeg.exe").write_bytes(b"MZ")
+    monkeypatch.setattr(main.sys, "platform", "win32")
+    monkeypatch.setattr(Downloader, "_inspect_mp4_streams", staticmethod(lambda *a: ("vp9", audio, "", False)))
+    monkeypatch.setattr(Downloader, "_media_seconds", staticmethod(lambda *a: seconds))
+
+    class Proc:
+        returncode, stderr = 0, None
+        def __init__(self, cmd, **kw): main.Path(cmd[-1]).write_bytes(made)
+        def poll(self): return 0
+    monkeypatch.setattr(main.subprocess, "Popen", Proc)
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / name).write_bytes(b"webm")
+    dl = _dl()
+    dl._tmpdir = str(work)
+    cfg = _cfg(out_dir=str(tmp_path / "out"))
+    cfg.ffmpeg_dir = str(tmp_path)
+    return dl, cfg, work
+
+
+def test_a_single_webm_is_saved_as_the_chosen_mp4(monkeypatch, tmp_path):
+    dl, cfg, work = _webm_job(monkeypatch, tmp_path, _mp4())
+    dl._finish_files(cfg)
+    assert [p.name for p in work.iterdir()] == ["demo.mp4"]
+    assert (dl.compat_failed, dl.damaged) == (False, False)
+    assert [main.Path(p).name for p in dl._harvest(cfg.out_dir)] == ["demo.mp4"]
+
+
+@pytest.mark.parametrize("made", [b"", b"junk", _mp4(seconds=1), _mp4(cut=50)])
+def test_a_webm_that_cannot_become_mp4_is_kept_and_reported(monkeypatch, tmp_path, made):
+    dl, cfg, work = _webm_job(monkeypatch, tmp_path, made, seconds=5.0)
+    dl._finish_files(cfg)
+    assert [(p.name, p.read_bytes()) for p in work.iterdir()] == [("demo.webm", b"webm")]
+    assert dl.compat_failed is True
+
+
+def test_without_a_usable_ffmpeg_a_webm_is_reported_not_hidden(tmp_path):
+    (tmp_path / "demo.webm").write_bytes(b"webm")
+    dl = _dl()
+    dl._tmpdir = str(tmp_path)
+    dl._ensure_mp4_compatible(_cfg())
+    assert dl.compat_failed is True and (tmp_path / "demo.webm").exists()
+
+
+def test_a_converted_playlist_item_is_published_under_its_new_name(monkeypatch, tmp_path):
+    dl, cfg, work = _webm_job(monkeypatch, tmp_path, _mp4())
+    info = {"filepath": str(work / "demo.webm"), "playlist_index": 1, "width": 640, "height": 360}
+    dl._playlist_item_complete(info, cfg)
+    (work / "demo.webm").write_bytes(b"second, same title")
+    dl._playlist_item_complete(info, cfg)
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["demo (2).mp4", "demo.mp4"]
+    assert list(work.iterdir()) == []
+
+
+@pytest.mark.parametrize("sub, files, shown", [
+    ("MP4 · 1080p", ["a.webm"], "WEBM · 1080p"), ("MP4 · 1080p", ["a.mp4"], "MP4 · 1080p"),
+    ("MP3 음성만", ["a.mp3"], "MP3 음성만"), ("MP4 · 1080p", ["a.mp4", "b.mkv"], "MKV/MP4 · 1080p"),
+    ("MP4 · 1080p", [], "MP4 · 1080p"),
+])
+def test_the_badge_names_the_real_format(sub, files, shown):
+    assert main.actual_sub_badge(sub, files) == shown
+
+
+def test_ffmpeg_install_is_defined_once_and_survives_a_thread_failure(api, monkeypatch):
+    source = main.Path(main.__file__).read_text(encoding="utf-8")
+    assert source.count("def _start_ffmpeg_install(") == 1
+
+    def no_thread(*a):
+        raise RuntimeError("can't start new thread")
+    api._ffmpeg_dir = None
+    monkeypatch.setattr(api, "_start_background", no_thread)
+    assert api.retry_ffmpeg() == {"ok": False} and api._ffmpeg_installing is False

@@ -463,3 +463,47 @@ test('nothing is loaded from outside and no emoji stands in for an icon',()=>{
  for(const [,name] of html.matchAll(/#i-([a-z]+)"/g))assert.ok(html.includes(`id="i-${name}"`),name);
  assert.doesNotMatch(html,/\p{Extended_Pictographic}/u);
 });
+
+// ---------------- 저장하지 못한 영상 · 저장이 막힌 목록 · 다른 형식으로 저장 ----------------
+const KEPT='C:\\out\\.ssakssak-tmp\\dl-x';
+test('a video that could not be saved offers saving again instead of downloading again',async()=>{
+ let answer={ok:true};const ui=await open({save_recovered:async()=>answer});
+ ui.ctx.addJob('x','영상','','MP4 · 1080p','https://e.com/9');ui.ctx.dlError('x','완성 파일을 옮기지 못했습니다','output',KEPT);
+ assert.deepEqual(acts(ui,'x'),['save','recovery','remove']);
+ assert.match(ui.ctx.metaFor(ui.S.jobs.x).meta,/저장하지 못함.*보관/);
+ ui.ctx.showJobError('x');assert.ok(ui.ids.mErrFix.textContent.includes(KEPT));assert.equal(ui.ids.mErrRetryLbl.textContent,'다시 저장');
+ await ui.ids.mErrRetry.onclick();
+ assert.equal(ui.open('ovPaste'),false);assert.equal(ui.count('save_recovered'),1);assert.equal(ui.count('analyze'),0);
+ assert.equal(ui.S.jobs.x.status,'retry');await ui.ctx.saveAgain('x');assert.equal(ui.count('save_recovered'),1);
+ ui.ctx.dlError('x','또 실패','output');assert.deepEqual(acts(ui,'x'),['save','recovery','remove']);      // 보관한 곳을 잊지 않는다
+ answer={ok:false,error:'잠깐 실패'};await ui.ctx.saveAgain('x');assert.equal(ui.S.jobs.x.status,'error');assert.equal(ui.toast(),'잠깐 실패');
+ answer={ok:false,missing:true,error:'없음'};await ui.ctx.saveAgain('x');assert.deepEqual(acts(ui,'x'),['retry','remove']);
+ ui.ctx.dlError('x','실패','output',KEPT);ui.ctx.dlDone('x',{file:'a.mp4',files:['a.mp4'],fileCount:1});
+ assert.equal(ui.S.jobs.x.recovery,'');
+ // 일반 실패 안내는 그대로다.
+ ui.ctx.dlError('x','429','rate_limit');ui.ctx.showJobError('x');assert.equal(ui.ids.mErrRetryLbl.textContent,'다시 시도');
+});
+test('a restored row still offers saving again, and removing it says where the file is',async()=>{
+ const ui=await open({forget_item:async()=>({ok:true,finished:false,kept:KEPT})},{history:[{id:'x',title:'영상',status:'interrupted',recovery:KEPT}]});
+ assert.deepEqual(acts(ui,'x'),['save','recovery','remove']);
+ await ui.ctx.removeJob('x');assert.equal(ui.S.order.length,0);assert.ok(ui.toast().includes(KEPT));
+});
+test('rows stay when the list cannot be saved, and clearing stops at the first failure',async()=>{
+ const ui=await open({forget_item:async()=>({ok:false,unsaved:true,error:'저장하지 못해 지우지 못했습니다'})},
+  {history:['a','b'].map(id=>({id,title:id,status:'done',file:'a.mp4',files:['a.mp4']}))});
+ await ui.ctx.clearDone();
+ assert.equal(ui.S.order.length,2);assert.equal(ui.count('forget_item'),1);assert.equal(ui.toast(),'저장하지 못해 지우지 못했습니다');
+});
+test('the notice about an unsaved list stays until a retry succeeds',async()=>{
+ let ok=false;const ui=await open({save_history:async()=>({ok})},{history_unsaved:true}),on=()=>ui.ids.saveNote.classList.has('on');
+ assert.ok(on());await ui.ctx.retrySaveHistory();assert.ok(on());assert.match(ui.toast(),/아직 저장하지 못했습니다/);
+ ok=true;await ui.ctx.retrySaveHistory();assert.equal(on(),false);
+ ui.ctx.historyUnsaved(true);assert.ok(on());
+ assert.equal((await open()).ids.saveNote?.classList.has('on')??false,false);
+});
+test('a file saved in another format is named by its real format',async()=>{
+ const ui=await open();ui.ctx.addJob('x','demo','','MP4 · 1080p','https://e.com/9');
+ ui.ctx.dlDone('x',{file:'demo.webm',files:['demo.webm'],fileCount:1,compat_failed:true,sub:'WEBM · 1080p'});
+ assert.match(ui.toast(),/MP4로 바꾸지 못해 WEBM 파일로 저장했습니다/);
+ assert.match(ui.ctx.metaFor(ui.S.jobs.x).meta,/원본 형식\(WEBM\)으로 저장/);assert.equal(ui.S.jobs.x.sub,'WEBM · 1080p');
+});

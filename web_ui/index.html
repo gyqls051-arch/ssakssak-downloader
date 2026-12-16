@@ -291,6 +291,12 @@
     <button class="line" id="stRetry" style="display:none" onclick="retryFfmpeg()"><svg class="ico"><use href="#i-retry"/></svg>다시 받기</button>
   </div>
 
+  <!-- 다운로드 목록을 파일에 저장하지 못하는 상태 -->
+  <div class="note" id="saveNote" role="alert">
+    <span class="t" id="saveText" title="이대로 앱을 끄면 바뀐 목록이 사라질 수 있습니다. 디스크 여유 공간을 확인해 주세요">목록을 저장하지 못하고 있습니다. 디스크 여유 공간을 확인해 주세요</span>
+    <button class="line" id="saveRetry" onclick="retrySaveHistory()"><svg class="ico"><use href="#i-retry"/></svg>다시 시도</button>
+  </div>
+
   <!-- 새 버전 알림 -->
   <div class="note updbar" id="updBar">
     <span class="t" id="updText"></span>
@@ -339,7 +345,7 @@
       </div>
       <div class="mfoot">
         <button class="mid" onclick="closePaste()">닫기</button>
-        <button class="mid main" id="mErrRetry"><svg class="ico"><use href="#i-retry"/></svg>다시 시도</button>
+        <button class="mid main" id="mErrRetry"><svg class="ico"><use href="#i-retry"/></svg><span id="mErrRetryLbl">다시 시도</span></button>
       </div>
     </div>
 
@@ -549,6 +555,7 @@ async function boot(){
   if(!S.init.ffmpeg_ok || ffRetry){ S.ffmpegMsg = ffText || '필요한 파일 준비 중…'; S.ffmpegRetry = !!ffRetry; }
   (Array.isArray(S.init.history) ? S.init.history : []).forEach(restoreJob);
   if(S.init.maximized) windowState(true);
+  if(S.init.history_unsaved) historyUnsaved(true);
   renderSmart(); renderFilters(); renderList(); renderStatus();
   if(!S.init.tos_accepted) openOverlay('ovTos', 'tosOk');
 }
@@ -659,9 +666,9 @@ document.addEventListener('keydown', e => {
 
 /* ── 토스트 ── */
 let toastTimer = null;
-function toast(msg){
+function toast(msg, ms){
   const t = $('toast'); t.textContent = msg; t.classList.add('on');
-  clearTimeout(toastTimer); toastTimer = setTimeout(()=>t.classList.remove('on'), 2600);
+  clearTimeout(toastTimer); toastTimer = setTimeout(()=>t.classList.remove('on'), ms || 2600);
 }
 
 /* ── 스마트 모드 ── */
@@ -856,6 +863,7 @@ function showModalError(title, failure, retry){    // failure = {error, error_ki
   $('mErrDetail').textContent = raw || '';
   $('mErrMore').style.display = raw ? '' : 'none';
   $('mErrMore').open = false;
+  $('mErrRetryLbl').textContent = '다시 시도';
   $('mErrRetry').onclick = retry;
   focusOverlay('ovPaste', 'mErrRetry');
 }
@@ -874,6 +882,12 @@ function retryJob(id){
 function showJobError(id){
   const j = S.jobs[id]; if(!j) return;
   openPaste();
+  if(j.recovery){
+    showModalError('저장하지 못했습니다 · ' + j.title, { error: j.statusText, error_kind: 'output' }, () => { closePaste(); return saveAgain(id); });
+    $('mErrFix').textContent = `받은 영상은 지우지 않고 보관했습니다. 폴더 권한과 남은 공간을 확인하거나 다른 저장 폴더를 고른 뒤 다시 저장해 주세요. 보관한 곳: ${j.recovery}`;
+    $('mErrRetryLbl').textContent = '다시 저장';
+    return;
+  }
   showModalError('다운로드하지 못했습니다 · ' + j.title, { error: j.statusText, error_kind: j.errorKind }, () => retryJob(id));
 }
 
@@ -1097,7 +1111,7 @@ function restoreJob(raw){
     fileCount: raw.fileCount || 0,
     res: raw.res || '', warn: raw.warn === true, damaged: raw.damaged === true,
     compatFailed: raw.compat_failed === true, withoutFfmpeg: raw.without_ffmpeg === true,
-    statusText: raw.statusText || '', errorKind: raw.errorKind || '',
+    statusText: raw.statusText || '', errorKind: raw.errorKind || '', recovery: raw.recovery || '',
     fileExists: raw.fileExists !== false,
     fileMissing: raw.fileExists === false,
   };
@@ -1128,10 +1142,14 @@ async function removeJob(id){
     res = await api().forget_item(id);
   } catch(e) {}
   if(!S.jobs[id]) return false;
-  if(res && res.ok && !res.finished){ dropJob(id); return true; }
+  if(res && res.ok && !res.finished){
+    dropJob(id);
+    if(res.kept) toast('목록에서만 뺐습니다. 받은 영상은 여기에 있습니다: ' + res.kept, 9000);
+    return true;
+  }
   j.stopping = false; renderList();
   toast(res && res.ok ? '중단하기 전에 저장이 끝났습니다 · ' + j.title
-                      : '중단하지 못했습니다. 다시 시도해 주세요');
+    : res && res.unsaved ? res.error : (isActive(j) ? '중단하지 못했습니다. 다시 시도해 주세요' : '목록에서 지우지 못했습니다. 다시 시도해 주세요'));
   return false;
 }
 /* ── 다운로드 중단 확인 ── */
@@ -1159,7 +1177,41 @@ function confirmClear(){ closeOverlay('ovClear'); return clearDone(); }
 async function clearDone(){     // 성공한 항목만. 실패·취소는 원인을 보고 하나씩 지운다.
   const rm = S.order.filter(id => S.jobs[id].status === 'done');
   if(!rm.length){ toast('지울 완료 항목이 없습니다'); return; }
-  for(const id of rm) await removeJob(id);
+  for(const id of rm) if(!await removeJob(id) && S.jobs[id]) return;      // 저장이 막혔으면 이유를 보이고 멈춘다
+}
+/* ── 저장하지 못해 보관한 영상 ── */
+async function saveAgain(id){
+  const j = S.jobs[id]; if(!j || isActive(j)) return;
+  const before = [j.status, j.statusText];
+  j.status = 'retry'; j.statusText = '저장하는 중…';          // 응답보다 결과가 먼저 올 수 있어 앞서 바꾼다
+  renderList(); renderFilters(); renderStatus();
+  let res = null;
+  try { res = await api().save_recovered(id); } catch(e) {}
+  if(res && res.ok) return;
+  if(S.jobs[id] !== j) return;
+  [j.status, j.statusText] = before;
+  if(res && res.missing) j.recovery = '';                     // 보관한 파일이 없으면 '다시 받기'로 돌아간다
+  renderList(); renderFilters(); renderStatus();
+  toast((res && res.error) || '저장을 시작하지 못했습니다. 다시 시도해 주세요');
+}
+async function openRecovery(id){
+  let res = null;
+  try { res = await api().open_recovery(id); } catch(e) {}
+  if(res && res.ok) return;
+  const j = S.jobs[id];
+  if(j && res && res.missing){ j.recovery = ''; renderList(); }
+  toast((res && res.error) || '폴더를 열지 못했습니다');
+}
+/* ── 목록을 파일에 저장하지 못하는 상태 ── */
+function historyUnsaved(on){ $('saveNote').classList.toggle('on', on); }      // Python → JS
+async function retrySaveHistory(){
+  $('saveRetry').disabled = true;
+  let res = null;
+  try { res = await api().save_history(); } catch(e) {}
+  $('saveRetry').disabled = false;
+  const ok = !!(res && res.ok);
+  historyUnsaved(!ok);
+  toast(ok ? '목록을 저장했습니다' : '아직 저장하지 못했습니다. 디스크 여유 공간을 확인해 주세요');
 }
 function setFilter(f){ S.filter = f; renderFilters(); renderList(); }
 
@@ -1245,19 +1297,26 @@ function left(j){             // 남은 시간
   const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
   return h ? `${h}시간 ${m}분 남음` : m ? `${m}분 ${s % 60}초 남음` : `${s}초 남음`;
 }
+/** 실제로 저장된 파일의 형식. 예: WEBM */
+function fileKind(j){
+  const kinds = new Set((j.files && j.files.length ? j.files : [j.file || '']).map(f => (/\.(\w+)$/.exec(f) || ['', 'MP4'])[1].toUpperCase()));
+  return [...kinds].sort().join('/');
+}
 /** 항목의 상태 글. label=굵게 보일 상태, note=이유와 안내, meta=한 줄로 이은 글, tone=글자색, pill=완료 표시 */
 function metaFor(j){
   const size = [j.res, j.size].filter(Boolean).join(' · ');
   const say = (tone, label, note, more) => ({ tone, label, note: note || '', size, pill: false,
     meta: [label, note, size].filter(Boolean).join(' · '), ...more });
   if(j.stopping && isActive(j)) return say('muted', '중단하는 중…');
+  if(j.recovery && ['error','cancelled','interrupted'].includes(j.status))
+    return say('danger', '저장하지 못함', '받은 영상은 보관했습니다. 폴더를 확인하고 다시 저장해 주세요');
   switch(j.status){
     case 'done': {
       const part = j.statusText && j.statusText !== '완료' ? j.statusText : '';      // 재생목록 일부 실패
       const note = (...parts) => parts.filter(Boolean).join(' · ');
       if(j.fileMissing || j.fileExists === false) return say('warn', '파일 없음', '옮기거나 지운 파일입니다');
       if(j.damaged) return say('warn', '파일이 손상됐을 수 있음', note('재생해 보고 다시 받아 주세요', part));
-      if(j.compatFailed) return say('warn', '호환 MP4 변환 실패', note('원본 형식으로 저장', j.warn && '요청 화질보다 낮음', part));
+      if(j.compatFailed) return say('warn', '호환 MP4 변환 실패', note(`원본 형식(${fileKind(j)})으로 저장`, j.warn && '요청 화질보다 낮음', part));
       if(j.warn) return say('warn', '요청 화질보다 낮음', part);
       return say('muted', part || (j.fileCount > 1 ? `${j.fileCount}개 파일 저장` : '완료'),
         j.withoutFfmpeg ? '표지·제목 정보 없이 저장' : '', { pill: true });
@@ -1312,7 +1371,7 @@ async function openJob(id){
 /** 목록의 버튼. 좁은 창에서는 글자를 접고 아이콘만 남긴다(이름은 aria-label 로 남는다). */
 function actionButton(action, id, title, label, name, look){
   const button = document.createElement('button');
-  button.className = `act ${look || ''} ${label && action !== 'retry' ? 'folds' : ''}`;
+  button.className = `act ${look || ''} ${label && action !== 'retry' && action !== 'save' ? 'folds' : ''}`;
   button.dataset.act = action;
   button.dataset.id = String(id);
   button.title = title;
@@ -1327,6 +1386,8 @@ function actionButton(action, id, title, label, name, look){
   if(action === 'remove') button.onclick = () => askStop(id);
   else if(action === 'retry') button.onclick = () => retryJob(id);
   else if(action === 'folder') button.onclick = () => openJob(id);
+  else if(action === 'save') button.onclick = () => saveAgain(id);
+  else if(action === 'recovery') button.onclick = () => openRecovery(id);
   else if(action === 'play') button.onclick = () => playJob(id);
   return button;
 }
@@ -1384,14 +1445,17 @@ function rowElement(j){
     if(!missing) actions.append(actionButton('play', j.id, '재생', '재생', 'play'));
   }
   if(j.status === 'error' || j.status === 'cancelled' || j.status === 'interrupted'){
-    if(j.status === 'error'){
+    if(j.status === 'error' || j.recovery){
       const guide = explainError(j.statusText, j.errorKind);
-      meta.title = guide.cause + ' ' + guide.fix + ' (누르면 자세히 보기)';
+      meta.title = (j.recovery ? info.note + '. 보관한 곳: ' + j.recovery : guide.cause + ' ' + guide.fix) + ' (누르면 자세히 보기)';
       meta.setAttribute('role', 'button');
       meta.tabIndex = 0;
       meta.onclick = () => showJobError(j.id);
     }
-    actions.append(actionButton('retry', j.id, '다시 받기', '다시 받기', 'retry', 'line'));
+    if(j.recovery) actions.append(
+      actionButton('save', j.id, '보관한 영상을 저장 폴더에 다시 저장', '다시 저장', 'retry', 'line'),
+      actionButton('recovery', j.id, '보관한 영상이 있는 폴더 열기', '폴더 열기', 'folder'));
+    else actions.append(actionButton('retry', j.id, '다시 받기', '다시 받기', 'retry', 'line'));
   }
   const remove = active ? actionButton('remove', j.id, '다운로드 중단', '중단', 'stop')
     : actionButton('remove', j.id, '목록에서 제거', '', 'x', 'remove');
@@ -1435,14 +1499,16 @@ function dlDone(id, info){
   j.res=(info&&info.res)||''; j.warn=!!(info&&info.warn); j.compatFailed=!!(info&&info.compat_failed);
   j.damaged=!!(info&&info.damaged); j.withoutFfmpeg=!!(info&&info.without_ffmpeg);
   j.statusText=(info&&info.summary)||''; j.errorKind='';
-  j.fileExists=true; j.fileMissing=false;
+  if(info&&info.sub) j.sub=info.sub;                          // 고른 형식과 다르게 저장됐으면 실제 형식
+  j.fileExists=true; j.fileMissing=false; j.recovery='';
   renderList(); renderFilters(); renderStatus();
+  const kind = fileKind(j);
   const part = j.statusText && j.statusText !== '완료' ? j.statusText : '';
   toast(j.damaged ? '영상은 저장했지만 파일이 손상됐을 수 있습니다. 재생해 보고 다시 받아 주세요' + (part ? ' · ' + part : '')
-    : j.compatFailed ? '영상은 저장했지만 호환 MP4 변환에 실패했습니다. 재생이 안 되면 다른 플레이어로 열어 주세요' + (part ? ' · ' + part : '')
+    : j.compatFailed ? (kind === 'MP4' ? '영상은 저장했지만 호환 MP4 변환에 실패했습니다.' : `MP4로 바꾸지 못해 ${kind} 파일로 저장했습니다.`) + ' 재생이 안 되면 다른 플레이어로 열어 주세요' + (part ? ' · ' + part : '')
     : (part || '다운로드 완료') + ' · ' + j.title);
 }
-function dlError(id, msg, kind){ const j = S.jobs[id]; if(!j) return; j.status='error'; j.statusText=msg; j.errorKind=kind||''; renderList(); renderFilters(); renderStatus(); }
+function dlError(id, msg, kind, recovery){ const j = S.jobs[id]; if(!j) return; j.status='error'; j.statusText=msg; j.errorKind=kind||''; j.recovery=recovery||j.recovery||''; renderList(); renderFilters(); renderStatus(); }
 function dlCancelled(id){ const j = S.jobs[id]; if(!j) return; j.status='cancelled'; renderList(); renderFilters(); renderStatus(); }
 function ffmpegStatus(text, ok, retry){
   if(ok){ S.init.ffmpeg_ok = true; S.ffmpegMsg = ''; }
