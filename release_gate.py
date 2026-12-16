@@ -26,8 +26,9 @@ APP_EXE_NAME = "SsakSsakKimchiDownloader.exe"
 CANONICAL_SETUP_NAME_FMT = "SsakSsakKimchiDownloader-Setup-v{version}.exe"
 RELEASE_LOCK = ROOT / "requirements-release-win.lock"
 BUNDLE_LOCK = ROOT / "bundle-release-lock.json"
-# Pin of the source archive that must sit next to the FFmpeg binary on the mirror release:
-# {"asset", "size", "sha256", "binary_sha256"}. The file is absent until the owner uploads it.
+# Pin of the source archives that must sit next to the FFmpeg binary on the mirror release:
+# {"binary_sha256", "assets": [{"asset", "size", "sha256"}, ...]}. The file is absent until the
+# owner uploads every archive.
 FFMPEG_SOURCES = ROOT / "ffmpeg-corresponding-sources.json"
 # Scheduled runs use the workflow file of the default branch. Raise this value together with
 # maintenance.yml whenever that file gains a check the release depends on.
@@ -362,10 +363,37 @@ def _pot_guard_failures() -> list[str]:
     return failures
 
 
-def is_ffmpeg_binary(sources: Mapping[str, object], name: str, sha256: str) -> bool:
-    """True when the "source" pin names the FFmpeg binary ZIP itself (same file name or bytes)."""
-    return (str(sources["asset"]).casefold() == name.casefold()
-            or str(sources["sha256"]).lower() == sha256)
+def ffmpeg_source_assets(name: str, sha256: str) -> list[dict]:
+    """Every pinned source archive of the FFmpeg binary ZIP ``name``/``sha256``.
+
+    Raises GateError unless the whole list is usable: one bad, repeated or missing part is enough.
+    """
+    try:
+        pin = json.loads(_read(FFMPEG_SOURCES))
+        if pin["binary_sha256"] != sha256:
+            raise GateError("FFmpeg corresponding source pin belongs to another binary")
+        assets = pin["assets"]
+        if type(assets) is not list or not assets:
+            raise GateError("FFmpeg corresponding source pin lists no archive")
+        for item in assets:
+            if not (type(item["asset"]) is str and item["asset"]
+                    and Path(item["asset"]).name == item["asset"]
+                    and type(item["size"]) is int and item["size"] > 0
+                    and SHA256_RE.fullmatch(item["sha256"])):
+                raise GateError("FFmpeg corresponding source pin has an invalid archive entry")
+            if item["asset"].casefold() == name.casefold() or item["sha256"] == sha256:
+                raise GateError("FFmpeg corresponding source pin points to the FFmpeg binary itself")
+    except (ValueError, KeyError, TypeError) as exc:
+        raise GateError("FFmpeg corresponding source pin is malformed") from exc
+    for key in ("asset", "sha256"):
+        if len({item[key].casefold() for item in assets}) != len(assets):
+            raise GateError("FFmpeg corresponding source pin repeats an archive")
+    # Split archives are named ...-1of2.tar, ...-2of2.tar: the pin must list every part.
+    parts = [tuple(map(int, match.groups())) for item in assets
+             if (match := re.search(r"-(\d+)of(\d+)\.", item["asset"]))]
+    if parts and set(parts) != {(part, len(assets)) for part in range(1, len(assets) + 1)}:
+        raise GateError("FFmpeg corresponding source pin does not list every part of the archive")
+    return assets
 
 
 def publication_failures(environment: Mapping[str, str] = os.environ) -> list[str]:
@@ -373,7 +401,7 @@ def publication_failures(environment: Mapping[str, str] = os.environ) -> list[st
 
     maintenance.py calls this before it creates a candidate, before it writes to the mirror and
     again before it publishes. It only reads the local pin; maintenance.require_mirrored_sources()
-    checks the uploaded file.
+    checks the uploaded files.
     """
     failures: list[str] = []
     app = _read(ROOT / "main.py")
@@ -381,21 +409,13 @@ def publication_failures(environment: Mapping[str, str] = os.environ) -> list[st
         r'^FFMPEG_ARCHIVE_SHA256 = "([0-9a-f]{64})"', app, re.MULTILINE)
     archive_name = re.search(r'^FFMPEG_ASSET_NAME = "([^"]+)"', app, re.MULTILINE)
     try:
-        sources = json.loads(_read(FFMPEG_SOURCES))
-        complete = (
-            archive_hash is not None and archive_name is not None
-            and sources["binary_sha256"] == archive_hash.group(1)
-            and sources["asset"] and Path(sources["asset"]).name == sources["asset"]
-            and type(sources["size"]) is int and sources["size"] > 0
-            and SHA256_RE.fullmatch(sources["sha256"]) is not None
-            and not is_ffmpeg_binary(sources, archive_name.group(1), archive_hash.group(1))
-        )
-    except (GateError, ValueError, KeyError, TypeError):
-        complete = False
-    if not complete:
+        if archive_hash is None or archive_name is None:
+            raise GateError("main.py has no FFmpeg pin")
+        ffmpeg_source_assets(archive_name.group(1), archive_hash.group(1))
+    except GateError as exc:
         failures.append(
-            f"B2: {FFMPEG_SOURCES.name} does not pin the corresponding source archive of the "
-            "mirrored FFmpeg build (docs/LICENSE_COMPLIANCE_NOTES.md, section 1)")
+            f"B2: {FFMPEG_SOURCES.name} does not pin the corresponding source archives of the "
+            f"mirrored FFmpeg build: {exc} (docs/LICENSE_COMPLIANCE_NOTES.md, section 1)")
     if (environment.get("GITHUB_ACTIONS") == "true"
             and environment.get("SSAK_WORKFLOW_CONTRACT") != WORKFLOW_CONTRACT):
         failures.append(
@@ -486,12 +506,15 @@ def static_failures(*, unsigned: bool = False) -> tuple[ReleaseMetadata | None, 
         "SignTool=release",
         "SignedUninstaller=yes",
         'Source:"build\\app\\{#MyAppExeName}"',
-        "LicenseFile=docs\\EULA.txt",
+        "InfoBeforeFile=docs\\EULA.txt",
         'Source:"LICENSE";DestDir:"{app}\\docs"',
+        'Source:"BRAND-ASSETS.md";DestDir:"{app}\\docs"',
     )
     for fragment in required_installer_fragments:
         if fragment not in compact_installer:
             failures.append(f"installer.iss is missing release contract: {fragment}")
+    if re.search(r"^\s*LicenseFile\s*=", installer, re.MULTILINE | re.IGNORECASE):
+        failures.append("installer.iss must not require accepting terms before installing")
     if re.search(r"^\s*#define\s+MyAppVersion\b", installer, re.MULTILINE):
         failures.append("installer.iss must receive MyAppVersion from the validated build command")
     if re.search(r"^\s*#define\s+MyFileVersion\b", installer, re.MULTILINE):

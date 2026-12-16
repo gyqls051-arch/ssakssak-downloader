@@ -42,7 +42,8 @@ VersionInfoProductTextVersion={#MyAppVersion}
 PrivilegesRequired=lowest
 DefaultDirName={autopf}\SsakSsakKimchiDownloader
 DisableProgramGroupPage=yes
-LicenseFile=docs\EULA.txt
+; 안내만 보여 주고 동의를 요구하지 않는다. GPL 프로그램은 받아서 실행하는 데 동의가 필요 없다.
+InfoBeforeFile=docs\EULA.txt
 OutputDir=dist
 ; updater와 GitHub release가 공유하는 유일한 공개 실행 자산 이름.
 OutputBaseFilename=SsakSsakKimchiDownloader-Setup-v{#MyAppVersion}
@@ -86,8 +87,9 @@ Source: "{#PotBundleDir}\*"; DestDir: "{app}\potprovider"; Flags: ignoreversion 
 Source: "docs\licenses\*"; DestDir: "{app}\docs\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "docs\AUTOMATIC-UPDATES.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "docs\EULA.txt"; DestDir: "{app}\docs"; Flags: ignoreversion
-; EULA 제2조가 가리키는 싹싹김치 프리웨어 라이선스 원문.
+; 앱 라이선스(GPL-3.0-only) 원문과, 따로 표시하는 이름·로고·광고 이미지 안내.
 Source: "LICENSE"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "BRAND-ASSETS.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "docs\PRIVACY.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "docs\THIRD-PARTY-NOTICES.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "build\release-metadata\python-packages.json"; DestDir: "{app}\docs"; Flags: ignoreversion
