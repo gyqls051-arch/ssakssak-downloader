@@ -341,7 +341,7 @@ def test_ffmpeg_replace_with_retry_handles_transient_av_lock(tmp_path, monkeypat
 
 def test_ffmpeg_static_pins_resolve_without_api(monkeypatch):
     tag = "autobuild-2026-08-30-12-34"
-    name = "ffmpeg-pinned-win64-gpl.zip"
+    name = "ffmpeg-pinned-win64-lgpl.zip"
     url = f"https://github.com/{FfmpegInstaller.GITHUB_REPO}/releases/download/{tag}/{name}"
     monkeypatch.setattr(FfmpegInstaller, "RELEASE_TAG", tag)
     monkeypatch.setattr(FfmpegInstaller, "ASSET_NAME", name)
@@ -958,7 +958,7 @@ def test_ensure_mp4_compatible_converts_vp9_and_skips_clean_h264(monkeypatch, tm
     assert popen_calls == []
     assert clip.read_bytes() == b"vp9-raw"
 
-    # 2) VP9 / HE-AAC 스트림이면 libx264 + aac + +faststart 변환으로 교체한다.
+    # 2) VP9 / HE-AAC 스트림이면 h264_mf + aac + +faststart 변환으로 교체한다.
     monkeypatch.setattr(
         Downloader, "_inspect_mp4_streams",
         staticmethod(lambda exe, m: ("vp9", "aac", "Stream #0:1: Audio: aac (HE-AAC)", True)),
@@ -975,8 +975,88 @@ def test_ensure_mp4_compatible_converts_vp9_and_skips_clean_h264(monkeypatch, tm
     monkeypatch.setattr(main.subprocess, "Popen", lambda cmd, **kw: _FakeProc(cmd))
     dl._ensure_mp4_compatible(cfg)
     assert len(popen_calls) == 1
-    assert "libx264" in popen_calls[0] and "+faststart" in popen_calls[0]
-    assert clip.read_bytes() == b"h264-converted"
+    assert "h264_mf" in popen_calls[0] and "+faststart" in popen_calls[0]
+    # LGPL 빌드에 없는 인코더를 부르거나 품질값을 빼먹으면 변환이 실패하거나 화질이 무너진다.
+    assert not {"libx264", "libx265"} & set(popen_calls[0])
+    assert popen_calls[0][popen_calls[0].index("-quality") + 1] == "70"
+    assert clip.read_bytes() == b"h264-converted" and dl.compat_failed is False
+
+
+@pytest.mark.parametrize("working, tried, failed", [
+    ("libopenh264", ["h264_mf", "libopenh264"], False),
+    (None, ["h264_mf", "libopenh264"], True),
+    ("spawn-error", ["h264_mf"], True),
+])
+def test_mp4_conversion_falls_back_then_keeps_the_original(monkeypatch, tmp_path, working, tried, failed):
+    """첫 인코더가 실패하면 다음 것을 쓰고, 모두 실패하면 원본을 남긴 채 실패를 표시한다."""
+    (tmp_path / "ffmpeg.exe").write_bytes(b"MZ")
+    work = tmp_path / "work"
+    work.mkdir()
+    clips = [work / "a.mp4", work / "b.mp4"]
+    for clip in clips:
+        clip.write_bytes(b"vp9-raw")
+    used = []
+
+    class Proc:
+        def __init__(self, cmd, **kw):
+            used.append((main.Path(cmd[cmd.index("-i") + 1]).name, cmd[cmd.index("-c:v") + 1]))
+            if working == "spawn-error":
+                raise OSError("blocked")
+            main.Path(cmd[-1]).write_bytes(b"partial")
+            self.returncode = 0 if used[-1][1] == working else 1
+            self.stderr = main.io.BytesIO(b"encoder failed")
+
+        def poll(self): return self.returncode
+
+    monkeypatch.setattr(main.sys, "platform", "win32")
+    monkeypatch.setattr(Downloader, "_inspect_mp4_streams",
+                        staticmethod(lambda exe, m: ("vp9", "opus", "", False)))
+    monkeypatch.setattr(main.subprocess, "Popen", Proc)
+    dl = _dl()
+    dl._tmpdir = str(work)
+    dl._ensure_mp4_compatible(DownloadConfig(
+        url="https://s.com/v", out_dir=str(tmp_path / "out"), format_str="FMT",
+        is_audio_only=False, container="mp4", ffmpeg_dir=str(tmp_path)))
+    for clip in clips:
+        assert [encoder for name, encoder in used if name == clip.name] == tried
+        assert clip.read_bytes() == (b"vp9-raw" if failed else b"partial")
+    assert dl.compat_failed is failed
+    assert sorted(p.name for p in work.iterdir()) == ["a.mp4", "b.mp4"]
+
+
+@pytest.mark.parametrize("online", [True, False])
+def test_ffmpeg_of_an_older_release_is_replaced_and_never_reused(monkeypatch, tmp_path, online):
+    """예전 앱이 받아 둔 FFmpeg 는 새 핀과 다르므로 실행하지 않고 새로 받는다. 못 받으면 준비 안 됨이다."""
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    old, new = b"MZ" + b"o" * 100, b"MZ" + b"n" * 120
+    archive = tmp_path / "new.zip"
+    _make_zip(archive, "ffmpeg-n/bin/ffmpeg.exe", new)
+    for name, value in {"MIN_ZIP_BYTES": 0, "MIN_EXE_BYTES": 0,
+                        "EXPECTED_SIZE": archive.stat().st_size,
+                        "EXPECTED_SHA256": FfmpegInstaller._sha256(archive),
+                        "EXPECTED_EXE_SIZE": len(new),
+                        "EXPECTED_EXE_SHA256": main.hashlib.sha256(new).hexdigest()}.items():
+        monkeypatch.setattr(FfmpegInstaller, name, value)
+    target = main.ffmpeg_cache_dir() / "ffmpeg.exe"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(old)
+    ran = []
+    monkeypatch.setattr(FfmpegInstaller, "_smoke_test",
+                        staticmethod(lambda path: ran.append(path.read_bytes()) or True))
+
+    def download(self, asset, dest, on_progress):
+        if not online:
+            raise OSError("offline")
+        dest.write_bytes(archive.read_bytes())
+
+    monkeypatch.setattr(FfmpegInstaller, "_download", download)
+    assert main.find_ffmpeg() is None
+    stages = []
+    assert FfmpegInstaller().install(lambda p: stages.append(p.stage)) is online
+    assert target.read_bytes() == (new if online else old) and old not in ran
+    assert (main.find_ffmpeg() is not None) is online
+    assert stages[-1] == ("done" if online else "error")
+    assert [p.name for p in target.parent.iterdir()] == ["ffmpeg.exe"]
 
 
 def test_open_item_falls_back_to_parent_folder_when_reveal_fails(monkeypatch, tmp_path):
@@ -1227,6 +1307,7 @@ def test_mixed_results_reach_the_ui_with_their_kind(api, monkeypatch, tmp_path):
         if cfg.url.endswith("v1"):
             media = main.Path(cfg.out_dir) / "v1.mp4"
             media.write_bytes(b"mp4")
+            self.compat_failed = True
             self._on_item_done("", str(media), (1920, 1080))
             self._on_done(True, None)
         elif cfg.url.endswith("v3"):
@@ -1246,6 +1327,7 @@ def test_mixed_results_reach_the_ui_with_their_kind(api, monkeypatch, tmp_path):
     ended = {args[0]: (name, args[1:]) for name, args in api._window.calls
              if name in ("dlDone", "dlError", "dlCancelled")}
     assert ended[ok][0] == "dlDone" and ended[ok][1][0]["file"] == "v1.mp4"
+    assert ended[ok][1][0]["compat_failed"] is True
     assert ended[failed][0] == "dlError" and ended[failed][1][1] == "rate_limit"
     assert ended[cancelled] == ("dlCancelled", [])
 

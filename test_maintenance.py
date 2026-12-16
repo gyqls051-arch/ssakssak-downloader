@@ -25,11 +25,15 @@ class PublishRecoveryTests(unittest.TestCase):
                 calls.append(args)
                 if any('/releases?' in a for a in args):return json.dumps([record] if existing else []).encode()
                 return json.dumps(record).encode()
-            with patch.object(m,'ROOT',root),patch.object(m.subprocess,'check_output',side_effect=api),patch.object(m,'run') as mutate,patch.object(m,'update_channel') as channel,patch.object(trust,'verify_manifest',return_value=release),patch.object(trust,'verify_file'),patch.object(release_gate,'publication_failures',return_value=[]),patch.object(m,'require_mirrored_sources') as sources:
+            with patch.object(m,'ROOT',root),patch.object(m.subprocess,'check_output',side_effect=api),patch.object(m,'run') as mutate,patch.object(m,'update_channel') as channel,patch.object(trust,'verify_manifest',return_value=release),patch.object(trust,'verify_file'),patch.object(release_gate,'publication_failures',return_value=[]),patch.object(m,'require_mirrored_sources') as sources,patch.object(m,'ffmpeg_pins',return_value={'tag':'ffmpeg-mirror-x'}):
                 m.publish()
             sources.assert_called_once_with()               # 공개된 미러만 인정한다
             posts=[c for c in calls if 'POST' in c]
             self.assertEqual(len(posts),0 if existing else 1)
+            request=root/'release-request.json'
+            if posts:                                       # 릴리스 본문에 라이선스와 그 버전의 소스 위치가 있다
+                body=json.loads(request.read_text(encoding='utf-8'))['body']
+                for text in ('GPL-3.0-only','/tree/v1.11.0','a'*40,'/releases/tag/ffmpeg-mirror-x','BRAND-ASSETS.md'):self.assertIn(text,body)
             self.assertEqual(mutate.call_args.args[0:5],('gh','api','-X','PATCH','repos/'+m.REPO+'/releases/423150362'))
             channel.assert_called_once()
 
@@ -63,11 +67,12 @@ class OpenReleaseItemsTests(unittest.TestCase):
 
     def test_mirror_must_serve_the_pinned_source(self):
         with TemporaryDirectory() as temporary:
-            pin=Path(temporary)/'sources.json';good={'name':'src.tar.xz','size':5,'digest':'sha256:'+'a'*64}
-            pin.write_text(json.dumps({'asset':'src.tar.xz','size':5,'sha256':'a'*64}))
-            other={'id':1,'tag_name':'v1.0','draft':False,'assets':[good]}
-            for assets,draft,ok in (([good],False,True),([],False,False),([{**good,'size':6}],False,False),([{**good,'digest':None}],False,False),([good],True,False)):
-                listing='\n'.join(map(json.dumps,[other,{'id':2,'tag_name':'ffmpeg-mirror','draft':draft,'assets':assets}]))
+            ff=m.ffmpeg_pins();pin=Path(temporary)/'sources.json'
+            good,more=[{'name':f'src-{n}of2.tar','size':5,'digest':'sha256:'+c*64} for n,c in ((1,'a'),(2,'b'))]
+            pin.write_text(json.dumps({'binary_sha256':ff['sha256'],'assets':[{'asset':a['name'],'size':5,'sha256':a['digest'][7:]} for a in (good,more)]}))
+            other={'id':1,'tag_name':'v1.0','draft':False,'assets':[good,more]}
+            for assets,draft,ok in (([good,more],False,True),([],False,False),([good],False,False),([more],False,False),([good,{**more,'size':6}],False,False),([{**good,'digest':None},more],False,False),([good,more],True,False)):
+                listing='\n'.join(map(json.dumps,[other,{'id':2,'tag_name':ff['tag'],'draft':draft,'assets':assets}]))
                 with patch.object(release_gate,'FFMPEG_SOURCES',pin),patch.object(m.subprocess,'check_output',return_value=listing):
                     if ok:m.require_mirrored_sources()
                     else:
@@ -80,12 +85,13 @@ class SourceBeforeBinaryTests(unittest.TestCase):
     def setUp(self):
         temporary=TemporaryDirectory();self.addCleanup(temporary.cleanup);self.root=Path(temporary.name)
         self.folder=self.root/'build/ffmpeg-mirror';self.folder.mkdir(parents=True)
-        self.binary,self.source=b'ffmpeg binary zip',b'ffmpeg source archive'
+        self.binary,self.source,self.source2=b'ffmpeg binary zip',b'ffmpeg source archive',b'ffmpeg more sources'
         digest=lambda raw:hashlib.sha256(raw).hexdigest()
         (self.folder/'ff.zip').write_bytes(self.binary)
         (self.root/'main.py').write_text('FFMPEG_RELEASE_TAG = "ffmpeg-mirror"\nFFMPEG_UPSTREAM_TAG = "up"\nFFMPEG_ASSET_NAME = "ff.zip"\n'
             f'FFMPEG_ARCHIVE_SIZE = {len(self.binary)}\nFFMPEG_ARCHIVE_SHA256 = "{digest(self.binary)}"\n',encoding='utf-8')
-        self.pin={'asset':'src.tar.xz','size':len(self.source),'sha256':digest(self.source),'binary_sha256':digest(self.binary)}
+        self.entries=[{'asset':n,'size':len(raw),'sha256':digest(raw)} for n,raw in (('src-1of2.tar',self.source),('src-2of2.tar',self.source2))]
+        self.binary_sha256=digest(self.binary)
         self.pin_file=self.root/'sources.json';self.write_pin()
         self.releases=[];self.calls=[]
         def asset(path):return {'name':path.name,'size':path.stat().st_size,'digest':'sha256:'+digest(path.read_bytes())}
@@ -100,27 +106,29 @@ class SourceBeforeBinaryTests(unittest.TestCase):
                        patch.dict(m.os.environ,{'GITHUB_ACTIONS':'','GITHUB_OUTPUT':''}),patch.object(m,'run',side_effect=run),patch.object(m.subprocess,'check_output',side_effect=output),
                        patch.object(m.urllib.request,'urlretrieve',side_effect=AssertionError('network')),patch.object(m,'api',side_effect=AssertionError('candidate'))):
             target.start();self.addCleanup(target.stop)
-        self.assets={'source':{'name':'src.tar.xz','size':len(self.source),'digest':'sha256:'+digest(self.source)},
+        self.assets={**{key:{'name':e['asset'],'size':e['size'],'digest':'sha256:'+e['sha256']} for key,e in zip(('source','source2'),self.entries)},
                      'binary':{'name':'ff.zip','size':len(self.binary),'digest':'sha256:'+digest(self.binary)}}
 
-    def write_pin(self,**change):self.pin_file.write_text(json.dumps({**self.pin,**change}))
+    def write_pin(self,**change):                      # 둘째 묶음만 바꾼다
+        self.pin_file.write_text(json.dumps({'binary_sha256':self.binary_sha256,'assets':[self.entries[0],{**self.entries[1],**change}]}))
 
     def mirror_holds(self,*names,draft=False):self.releases[:]=[{'id':9,'tag_name':'ffmpeg-mirror','draft':draft,'assets':[self.assets[n] for n in names]}]
 
     def test_a_pin_to_the_binary_itself_is_refused_by_both_checks(self):
         self.mirror_holds('binary')
-        self.write_pin(asset='ff.zip',size=len(self.binary),sha256=self.pin['binary_sha256'])
+        self.write_pin(asset='ff.zip',size=len(self.binary),sha256=self.binary_sha256)
         self.assertEqual([f[:2] for f in release_gate.publication_failures({})],['B2'])
         with self.assertRaisesRegex(ValueError,'binary itself'):m.require_mirrored_sources()
         with self.assertRaises(RuntimeError):m.mirror()
-        for change in ({'asset':'FF.zip'},{'sha256':self.pin['binary_sha256']}):      # 이름만 · 내용만 같아도
+        for change in ({'asset':'FF.zip'},{'sha256':self.binary_sha256}):      # 이름만 · 내용만 같아도
             self.write_pin(**change)
             self.assertEqual([f[:2] for f in release_gate.publication_failures({})],['B2'])
             with self.assertRaisesRegex(ValueError,'binary itself'):m.require_mirrored_sources()
         self.assertEqual(self.calls,[])
 
     def test_the_binary_is_never_uploaded_without_its_source(self):
-        for state in (lambda:None,lambda:self.mirror_holds(),lambda:self.mirror_holds('binary'),lambda:self.mirror_holds(draft=True)):
+        for state in (lambda:None,lambda:self.mirror_holds(),lambda:self.mirror_holds('binary'),lambda:self.mirror_holds(draft=True),
+                      lambda:self.mirror_holds('source','binary'),lambda:self.mirror_holds('source2'),lambda:self.mirror_holds('source',draft=True)):
             self.releases.clear();state()
             with self.assertRaises(ValueError):m.mirror()
             self.assertEqual(self.calls,[])
@@ -129,31 +137,35 @@ class SourceBeforeBinaryTests(unittest.TestCase):
         self.assertEqual(self.calls,[])
 
     def test_no_candidate_until_the_source_is_uploaded(self):
-        self.mirror_holds('binary')
-        m.prepare()                                                  # 예약 실행은 채널 갱신만 남긴다
-        with self.assertRaises(RuntimeError):m.prepare(force=True)
+        for held in (('binary',),('binary','source'),('binary','source2')):
+            self.mirror_holds(*held)
+            m.prepare()                                              # 예약 실행은 채널 갱신만 남긴다
+            with self.assertRaises(RuntimeError):m.prepare(force=True)
         self.assertEqual(self.calls,[])
         for draft in (False,True):                                   # 소스가 있으면 후보 단계로 넘어간다
-            self.mirror_holds('source',draft=draft)
+            self.mirror_holds('source','source2',draft=draft)
             (self.root/'requirements-release-win.lock').write_text('yt-dlp==2026.1.1 --hash=x')
             (self.root/'main.py').write_text((self.root/'main.py').read_text()+'APP_VERSION = "1.0.0"\n')
             with self.assertRaisesRegex(AssertionError,'candidate'):m.prepare()
 
-    def test_a_new_mirror_is_published_only_with_both_files(self):
-        (self.folder/'src.tar.xz').write_bytes(self.source)
+    def test_a_new_mirror_is_published_only_with_every_file(self):
+        (self.folder/'src-1of2.tar').write_bytes(self.source);(self.folder/'src-2of2.tar').write_bytes(self.source2[::-1])
+        with self.assertRaises(ValueError):m.mirror()                 # 크기는 같고 내용이 다른 둘째 묶음
+        self.assertEqual(self.calls,[])
+        (self.folder/'src-2of2.tar').write_bytes(self.source2)
         m.mirror()
         self.assertIn('--draft',self.calls[0])
         self.assertEqual([c[4] if c[2]=='upload' else c[2] for c in self.calls],
-                         ['create',str(self.folder/'src.tar.xz'),str(self.folder/'ff.zip'),'-X'])
-        self.assertFalse(self.releases[0]['draft']);self.assertEqual(len(self.releases[0]['assets']),2)
+                         ['create',str(self.folder/'src-1of2.tar'),str(self.folder/'src-2of2.tar'),str(self.folder/'ff.zip'),'-X'])
+        self.assertFalse(self.releases[0]['draft']);self.assertEqual(len(self.releases[0]['assets']),3)
         self.calls.clear();m.mirror();self.assertEqual(self.calls,[])  # 두 번 돌아도 다시 쓰지 않는다
 
     def test_a_staged_draft_gets_the_binary_and_is_then_published(self):
-        self.mirror_holds('source',draft=True);m.mirror()
+        self.mirror_holds('source','source2',draft=True);m.mirror()
         self.assertEqual([c[2] for c in self.calls],['upload','-X']);self.assertFalse(self.releases[0]['draft'])
 
     def test_an_upload_that_arrives_broken_stays_private(self):
-        self.mirror_holds('source',draft=True)
+        self.mirror_holds('source','source2',draft=True)
         broken=lambda *args,**kwargs:(self.calls.append(args),self.releases[0]['assets'].append({**self.assets['binary'],'digest':'sha256:'+'0'*64}))
         with patch.object(m,'run',side_effect=broken),self.assertRaises(ValueError):m.mirror()
         self.assertTrue(self.releases[0]['draft']);self.assertEqual(len(self.calls),1)

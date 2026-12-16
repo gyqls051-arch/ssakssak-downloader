@@ -133,12 +133,11 @@ def ffmpeg_pins():
             'size':int(pin('ARCHIVE_SIZE',r'(\d+)')),'sha256':pin('ARCHIVE_SHA256','"([a-f0-9]{64})"')}
 
 
-def source_pin():
-    """The reviewed source archive. It can never be the FFmpeg binary itself."""
-    pin=json.loads(release_gate.FFMPEG_SOURCES.read_text(encoding='utf-8'));binary=ffmpeg_pins()
-    if release_gate.is_ffmpeg_binary(pin,binary['name'],binary['sha256']):
-        raise ValueError('FFmpeg corresponding source pin points to the FFmpeg binary itself')
-    return pin
+def source_pins():
+    """The reviewed source archives. None of them can be the FFmpeg binary itself."""
+    binary=ffmpeg_pins()
+    try:return release_gate.ffmpeg_source_assets(binary['name'],binary['sha256'])
+    except release_gate.GateError as error:raise ValueError(str(error)) from error
 
 
 def mirror_release(tag):
@@ -157,30 +156,32 @@ def has_asset(release,name,size,sha256):
 
 
 def require_mirrored_sources(draft_ok=False):
-    """The mirror must serve the pinned corresponding source, as a file of its own."""
-    pin=source_pin();release=mirror_release(ffmpeg_pins()['tag'])
+    """The mirror must serve every pinned corresponding source archive, as files of their own."""
+    pins=source_pins();release=mirror_release(ffmpeg_pins()['tag'])
     if release and release['draft'] and not draft_ok:release=None
-    if not has_asset(release,pin['asset'],pin['size'],pin['sha256']):
-        raise ValueError('FFmpeg corresponding source is missing from the mirror release')
+    missing=[p['asset'] for p in pins if not has_asset(release,p['asset'],p['size'],p['sha256'])]
+    if missing:raise ValueError('FFmpeg corresponding source is missing from the mirror release: '+', '.join(missing))
 
 
 def file_matches(path,size,sha256):
-    return path.is_file() and path.stat().st_size==size and hashlib.sha256(path.read_bytes()).hexdigest()==sha256
+    if not path.is_file() or path.stat().st_size!=size:return False
+    with path.open('rb') as stream:return hashlib.file_digest(stream,'sha256').hexdigest()==sha256
 
 
 def mirror():
     """Serve the pinned FFmpeg binary, but never before its corresponding source.
 
-    A public mirror must already hold the source. A new tag stays a draft until both files are verified.
+    A public mirror must already hold every source archive. A new tag stays a draft until all files are verified.
     """
     blockers=release_gate.publication_failures()
     if blockers:raise RuntimeError('Mirror is blocked: '+'; '.join(blockers))
-    pin=source_pin();ff=ffmpeg_pins();tag=ff['tag'];release=mirror_release(tag);folder=ROOT/'build'/'ffmpeg-mirror'
+    pins=source_pins();ff=ffmpeg_pins();tag=ff['tag'];release=mirror_release(tag);folder=ROOT/'build'/'ffmpeg-mirror'
     uploads=[]
-    if not has_asset(release,pin['asset'],pin['size'],pin['sha256']):
-        if release and not release['draft']:raise ValueError('FFmpeg corresponding source is missing from the mirror release')
+    for pin in pins:
+        if has_asset(release,pin['asset'],pin['size'],pin['sha256']):continue
+        if release and not release['draft']:raise ValueError('FFmpeg corresponding source is missing from the mirror release: '+pin['asset'])
         if not file_matches(folder/pin['asset'],pin['size'],pin['sha256']):
-            raise ValueError('New mirror needs the reviewed source archive: upload it to a draft release of '+tag+' first')
+            raise ValueError('New mirror needs the reviewed source archive '+pin['asset']+': upload it to a draft release of '+tag+' first')
         uploads.append(folder/pin['asset'])
     if not has_asset(release,ff['name'],ff['size'],ff['sha256']):
         zip_path=folder/ff['name']
@@ -192,10 +193,10 @@ def mirror():
     if release and not release['draft'] and not uploads:print('Already mirrored',ff['name']);return
     if release is None:
         source=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
-        run('gh','release','create',tag,'--draft','--repo',REPO,'--title','FFmpeg mirror','--notes','앱이 사용하는 고정 FFmpeg 자산과 대응 소스의 자체 미러. 삭제하면 ffmpeg 설치가 깨지므로 지우지 않는다.','--latest=false','--target',source)
+        run('gh','release','create',tag,'--draft','--repo',REPO,'--title','FFmpeg mirror','--notes','앱이 사용하는 고정 FFmpeg 자산(LGPL 빌드)과 대응 소스의 자체 미러. 삭제하면 ffmpeg 설치가 깨지므로 지우지 않는다.','--latest=false','--target',source)
     for path in uploads:run('gh','release','upload',tag,str(path),'--repo',REPO)
     remote=mirror_release(tag)
-    if not (has_asset(remote,pin['asset'],pin['size'],pin['sha256']) and has_asset(remote,ff['name'],ff['size'],ff['sha256'])):
+    if not all([has_asset(remote,p['asset'],p['size'],p['sha256']) for p in pins]+[has_asset(remote,ff['name'],ff['size'],ff['sha256'])]):
         raise ValueError('Mirror upload is incomplete')
     if remote['draft']:run('gh','api','-X','PATCH',f"repos/{REPO}/releases/{remote['id']}",'-F','draft=false','-f','make_latest=false')
     print('Mirrored FFmpeg asset',ff['name'],'->',tag)
@@ -240,7 +241,10 @@ def publish():
         request=ROOT/'release-request.json'
         request.write_text(json.dumps({'tag_name':tag,'target_commitish':source,'draft':True,
             'name':'싹싹김치 다운로더 '+version,
-            'body':'무료 Windows 설치판. 앱 내 고정 공개키로 업데이트 전자서명을 검증합니다. Windows Authenticode 인증서는 사용하지 않습니다. 실제 다운로드·설치 전환 검사 통과. Source: '+source},ensure_ascii=False),encoding='utf-8')
+            'body':'무료 Windows 설치판. 앱 내 고정 공개키로 업데이트 전자서명을 검증합니다. Windows Authenticode 인증서는 사용하지 않습니다. 실제 다운로드·설치 전환 검사 통과.\n\n'
+                   f'이 버전은 GPL-3.0-only로 배포합니다. 소스: https://github.com/{REPO}/tree/{tag} (commit {source})\n'
+                   '싹싹김치 이름·로고와 광고 이미지는 BRAND-ASSETS.md를 따릅니다. 제3자 구성요소의 소스는 third-party-corresponding-sources.zip에 있습니다.\n'
+                   f"FFmpeg(LGPL 빌드)와 대응 소스: https://github.com/{REPO}/releases/tag/{ffmpeg_pins()['tag']}"},ensure_ascii=False),encoding='utf-8')
         current=json.loads(subprocess.check_output(['gh','api','-X','POST',f'repos/{REPO}/releases','--input',str(request)],text=True))
     if current['target_commitish']!=source:raise ValueError('Existing release belongs to a different candidate')
     # Keep the exact creation response ID. A newly created draft may not appear in lists yet.

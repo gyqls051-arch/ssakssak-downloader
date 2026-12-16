@@ -18,7 +18,7 @@ Ed25519 서명이 있어도 Windows 게시자 경고는 사라지지 않습니�
 
 `release_gate.py publishable`이 아래 항목을 확인하고, 하나라도 남아 있으면 `maintenance.py`가 새 후보를 만들지도 공개하지도 않습니다. 이미 공개한 판의 채널 갱신은 계속합니다.
 
-- **B2 · FFmpeg 대응 소스**: `ffmpeg-corresponding-sources.json`이 현재 고정된 FFmpeg의 소스 묶음을 가리키고, 같은 파일이 `ffmpeg-mirror` 릴리스에 실제로 있어야 합니다(LICENSE_COMPLIANCE_NOTES.md 1절). 확인은 두 가지로 나뉩니다.
+- **B2 · FFmpeg 대응 소스**: `ffmpeg-corresponding-sources.json`이 현재 고정된 FFmpeg의 소스 묶음을 모두 가리키고, 같은 파일들이 `main.py`의 `FFMPEG_RELEASE_TAG` 릴리스에 실제로 있어야 합니다(LICENSE_COMPLIANCE_NOTES.md 1절). 확인은 두 가지로 나뉩니다.
   - **로컬 핀 검사**(`release_gate.py`, 네트워크 없음): 핀 파일의 형식, FFmpeg pin과의 연결, 소스 묶음이 FFmpeg ZIP과 다른 파일인지(이름과 SHA-256 모두)를 봅니다. `publishable` 명령이 하는 일은 여기까지입니다. 통과해도 파일이 올라가 있다는 뜻은 아닙니다.
   - **원격 확인**(`maintenance.py`, GitHub 조회): 미러에 있는 파일의 이름·크기·SHA-256을 핀과 비교합니다. 새 후보를 만들기 직전, 미러에 FFmpeg ZIP을 올리기 직전, 앱을 공개하기 직전에 매번 다시 합니다.
 - **M3 · 기본 브랜치의 workflow**: 예약 실행은 GitHub 기본 브랜치의 `maintenance.yml`을 씁니다. 그 파일의 `SSAK_WORKFLOW_CONTRACT`가 `release_gate.py`의 값과 같아야 합니다. `maintenance.yml`의 검사 단계를 바꾸면 두 값을 함께 올리고 기본 브랜치에 병합합니다.

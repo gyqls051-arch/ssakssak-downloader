@@ -38,7 +38,15 @@ ffmpeg는 운영자가 독립 확인한 immutable release URL과 ZIP·추출 EXE
 
 - 유튜브 재생 토큰 보조 서버는 이 PC 안(`127.0.0.1`)에서만, 실행할 때마다 바뀌는 포트와 인증 토큰으로 동작하며 앱이 끝나면 함께 종료됩니다. 파일 쓰기와 다른 프로그램 실행 권한은 차단되어 있습니다.
 
-자세한 내용: [개인정보 처리방침](docs/PRIVACY.md) · [최종 사용자 사용권 계약](docs/EULA.txt) · [제3자 소프트웨어 고지](docs/THIRD-PARTY-NOTICES.md)
+자세한 내용: [개인정보 처리방침](docs/PRIVACY.md) · [이용 안내](docs/EULA.txt) · [제3자 소프트웨어 고지](docs/THIRD-PARTY-NOTICES.md)
+
+## 라이선스
+
+소스 코드와 문서는 [GPL-3.0-only](LICENSE)입니다. 각 버전의 소스는 해당 버전 태그(`v버전`)에 있습니다.
+
+- 1.11.9를 포함한 이전 배포판에는 그 배포판에 들어 있는 라이선스가 적용됩니다. GPL-3.0-only는 그다음 배포판부터 적용됩니다.
+- 싹싹김치 이름 · 로고와 앱 안의 OFFCUT 배너 이미지는 [BRAND-ASSETS.md](BRAND-ASSETS.md)에 따로 표시합니다.
+- 함께 쓰는 제3자 구성요소는 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)에 있습니다. FFmpeg는 LGPL 빌드를 쓰며, 대응 소스는 FFmpeg를 내려받는 릴리스에 함께 둡니다.
 
 ## 데이터 위치
 

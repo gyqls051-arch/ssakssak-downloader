@@ -158,6 +158,13 @@ test('모든 다운로드 완료 appears only when nothing failed',async()=>{
  for(const id of ids)ui.ctx.dlDone(id,{file:'a.mp4'});
  assert.equal(ui.summary(),'모든 다운로드 완료');
 });
+test('a failed MP4 conversion is shown on the finished row and in the toast',async()=>{
+ const ui=await open({},{smart:true});const [a,b]=await startJobs(ui,2);
+ ui.ctx.dlDone(a,{file:'a.mp4'});assert.match(ui.toast(),/^다운로드 완료/);
+ ui.ctx.dlDone(b,{file:'b.mp4',compat_failed:true});assert.match(ui.toast(),/호환 MP4 변환에 실패/);
+ const meta=id=>ui.ctx.metaFor(ui.S.jobs[id]).meta;
+ assert.equal(meta(a),'완료');assert.match(meta(b),/호환 MP4 변환 실패/);
+});
 test('the backend kind decides the guidance, not the wording of the message',async()=>{
  const ui=await open();
  ui.ctx.addJob('x','작업','','MP4','https://e.com/1');
@@ -262,9 +269,11 @@ test('an open dialog disables the page, traps Tab and gives focus back',async()=
  ui.ctx.closeUpdateModal();assert.equal(ui.ids.ovSettings.inert,false);assert.equal(app.inert,true);
  ui.ctx.closeSettings();assert.equal(app.inert,false);assert.equal(doc.activeElement,opener);
 });
-test('Esc cannot skip the terms',async()=>{
+test('Esc cannot skip the notice',async()=>{
  const ui=await open({},{tos_accepted:false});assert.ok(ui.open('ovTos'));
  ui.key({key:'Escape'});assert.ok(ui.open('ovTos'));
+ await ui.ctx.acceptTos();assert.ok(!ui.open('ovTos'));          // 동의 체크 없이 확인만으로 닫힌다
+ assert.doesNotMatch(html,/동의해 주세요|동의합니다|>동의함</);
 });
 test('text colours reach 4.5:1 on every background they are used on',()=>{
  const vars=Object.fromEntries([...html.slice(0,html.indexOf('</style>')).matchAll(/(--[\w-]+):\s*(#[0-9a-f]{3,6})\b/gi)].map(m=>[m[1],m[2]]));

@@ -5,10 +5,10 @@
 다음 항목이 해결되기 전에는 홈페이지 게시, 고객 전달, 자동 업데이트용 업로드를 하면 안 됩니다.
 
 - `main.py`의 `TRUSTED_SIGNER_THUMBPRINTS`가 비어 있음
-- 실제 법적 운영자 명칭, 개인정보 문의처, EULA 효력 발생일·준거법이 미확정
+- 실제 법적 운영자 명칭, 개인정보 문의처가 미확정
 - `requirements-release-win.lock`(Windows/Python 3.13 전체 전이 의존성 exact pin + SHA-256)이 없음
 - immutable FFmpeg exact URL/tag, ZIP size/SHA-256, 추출 EXE size/SHA-256이 미확정
-- 제3자 라이선스 원문·저작권 고지·FFmpeg GPL 의무 검토가 미완료
+- 제3자 라이선스 원문·저작권 고지·FFmpeg LGPL·앱 GPL 의무 검토가 미완료
 - Windows에서 SignTool/Inno/WebView2 설치·업데이트·제거 종단 검증을 수행하지 않음
 
 기존 공개 v1.9 자산(`87592285` bytes, SHA-256 `a378262911ad46a9b56b0024cc13361274e2dae4b08b978d9c0a51b3e6971dd3`)은 서명자와 ProductVersion을 이 절차로 재검증하기 전까지 승인된 상업 릴리스로 간주하지 않습니다.
@@ -17,7 +17,7 @@
 
 - [ ] 법적 운영자/배포자 명칭을 확정하고 `installer.iss`, `version_info.txt`, EULA, 개인정보 처리방침, 릴리스 페이지에 동일하게 기재
 - [ ] 코드서명 인증서 Subject가 공식 게시자 안내와 일치하는지 법무/보안 담당자가 확인
-- [ ] `docs/EULA.txt`의 모든 `RELEASE_BLOCKER_*` 값을 확정하고 법률 검토 승인
+- [ ] `docs/EULA.txt`(이용 안내)가 `LICENSE`(GPL-3.0-only)에 없는 제한을 더하지 않는지 검토 승인
 - [ ] `docs/PRIVACY.md`의 운영자·문의처·시행일을 확정하고 실제 코드의 데이터 흐름과 대조
 - [ ] `docs/THIRD-PARTY-NOTICES.md`에 실제 lock/SBOM 기준 저작권·라이선스 원문·소스 제공 의무를 반영
 - [ ] 유튜브 및 각 대상 서비스 약관, 저작권 안내, DRM 비지원 문구 검토
@@ -86,7 +86,7 @@ Inno 설정은 공식 [SignTool](https://jrsoftware.org/ishelp/topic_setup_signt
 - [ ] Windows 10 최신 보안 업데이트, 일반 사용자 계정
 - [ ] Windows 11 최신 보안 업데이트, 일반 사용자 계정
 - [ ] Setup 파일 속성의 Authenticode `Valid`, 예상 Subject/thumbprint, timestamp 확인
-- [ ] 설치 중 표시 게시자와 EULA 확인
+- [ ] 설치 중 표시 게시자와 이용 안내 확인(동의 요구 없음)
 - [ ] 설치된 앱 EXE와 `unins*.exe`도 동일 signer로 `Valid`
 - [ ] 첫 실행, WebView2 UI, 일반 다운로드, 고화질 병합, MP3, 취소, 종료 보존
 - [ ] 쿠키 기본 OFF 및 명시적 opt-in 경로

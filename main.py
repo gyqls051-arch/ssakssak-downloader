@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+# SPDX-License-Identifier: GPL-3.0-only
 """싹싹김치 비디오 다운로더 - 유튜브·인스타·비메오·틱톡 등 1800+ 사이트 지원 GUI
 
 구조
@@ -156,9 +157,9 @@ assert _ENGINE_APP_ID == APP_ID, "엔진 로더의 APP_ID 가 어긋났습니다
 # 넣으면 UnicodeEncodeError 로 모든 요청이 실패하므로 ASCII APP_ID 를 쓴다.
 HTTP_UA = f"{APP_ID}/{APP_VERSION}"
 
-# 첫 실행 시 받을 이용약관/면책 동의 버전. 약관 본문은 web_ui/index.html 의
-# '약관 모달'에 있다. 본문을 바꾸면 이 버전을 올려 재동의 받는다.
-TOS_VERSION = "1"
+# 첫 실행 때 보여 주는 이용 안내의 버전. 본문은 web_ui/index.html 의 '이용 안내 모달'에
+# 있다. 본문을 바꾸면 이 버전을 올려 한 번 더 보여 준다. 사용 조건에 대한 동의가 아니다.
+TOS_VERSION = "2"
 
 # 제휴 광고 배너 링크 (배너 이미지는 web_ui/ 에 로컬 번들 — banner.png 등).
 # UTM 파라미터로 소유관계 노출 없이 유입량만 측정할 수 있다.
@@ -182,14 +183,21 @@ TRUSTED_UPDATE_HOSTS = frozenset({
 # FFmpeg는 배포 승인 때 immutable release tag/URL과 archive·추출 EXE의
 # size/SHA-256을 독립적으로 확인해 모두 채운다. 하나라도 비어 있으면 기존 cache를
 # 포함해 어떤 ffmpeg.exe도 실행하지 않는다. mutable "latest"는 허용하지 않는다.
-FFMPEG_RELEASE_TAG = "ffmpeg-mirror"
-FFMPEG_UPSTREAM_TAG = "autobuild-2026-11-08-12-35"
-FFMPEG_ASSET_NAME = "ffmpeg-N-128691-gcc583787bb-win64-gpl.zip"
-FFMPEG_ARCHIVE_URL = "https://github.com/gyqls051-arch/ssakssak-downloader/releases/download/ffmpeg-mirror/ffmpeg-N-128691-gcc583787bb-win64-gpl.zip"
-FFMPEG_ARCHIVE_SIZE = 201796363
-FFMPEG_ARCHIVE_SHA256 = "33c5d91e11daaae7ad057b98216bb918182d80396f51891c539aa1ab15cc6aa1"
-FFMPEG_EXECUTABLE_SIZE = 169953792
-FFMPEG_EXECUTABLE_SHA256 = "0d6723a630f018591ef4cacab6386bbd3f8996ea638a1b19674e0c5b5a0b8553"
+FFMPEG_RELEASE_TAG = "ffmpeg-mirror-n9.1-20261215"
+FFMPEG_UPSTREAM_TAG = "autobuild-2026-12-15-12-47"
+FFMPEG_ASSET_NAME = "ffmpeg-n9.1-36-g6a99270c64-win64-lgpl-9.1.zip"
+FFMPEG_ARCHIVE_URL = "https://github.com/gyqls051-arch/ssakssak-downloader/releases/download/ffmpeg-mirror-n9.1-20261215/ffmpeg-n9.1-36-g6a99270c64-win64-lgpl-9.1.zip"
+FFMPEG_ARCHIVE_SIZE = 177979793
+FFMPEG_ARCHIVE_SHA256 = "2dadbe8959a1f8cef4db6479f626a0845593c41b3904e94a06bc775ca3d38b2d"
+FFMPEG_EXECUTABLE_SIZE = 138044928
+FFMPEG_EXECUTABLE_SHA256 = "c70380f5d1423eff997a1a3a7e7776624fb2e6d4a169d7acc4652e27bdb3c86e"
+# MP4 호환 변환에 쓰는 H.264 인코더와 시도 순서. LGPL 빌드에는 libx264 가 없다.
+# h264_mf 는 품질값을 빼면 화질이 크게 떨어지고, 프로필은 글자가 아니라 숫자만 받는다.
+MP4_H264_ENCODERS = (
+    ("-c:v", "h264_mf", "-hw_encoding", "0", "-rate_control", "quality",
+     "-quality", "70", "-profile:v", "100"),
+    ("-c:v", "libopenh264", "-rc_mode", "off", "-profile:v", "high"),
+)
 # 상업 릴리스 코드서명 인증서의 SHA-1 thumbprint를 대문자·공백 없이 넣는다.
 # 비어 있으면 자동 설치는 fail-closed로 중단된다. 인증서 발급 후 앱/Setup을 모두
 # 같은 인증서로 서명하고 이 목록을 릴리스 빌드에서 반드시 채워야 한다.
@@ -1959,6 +1967,8 @@ class Downloader:
         self._expected_height: int | None = None
         # 마지막 실패의 종류. 화면 문구로 바꾸기 전 원문에서 정한다.
         self.error_kind: str | None = None
+        # MP4 호환 변환이 모두 실패해 원본 그대로 저장했는지. 완료 항목에 표시한다.
+        self.compat_failed = False
 
     def cancel(self) -> bool:
         """성공 확정 전 취소만 terminal state에 반영한다. 이미 저장이 끝났으면 False."""
@@ -2299,7 +2309,10 @@ class Downloader:
         return vcodec, acodec, audio_line, has_ts_warn
 
     def _ensure_mp4_compatible(self, cfg: DownloadConfig) -> None:
-        """MP4(호환성 우선)에서 비-H.264(VP9/AV1/HEVC)나 깨진 트랙을 표준 H.264+AAC로 맞춘다."""
+        """MP4(호환성 우선)에서 비-H.264(VP9/AV1/HEVC)나 깨진 트랙을 표준 H.264+AAC로 맞춘다.
+
+        인코더를 순서대로 시도하고, 모두 실패하면 원본을 남기고 compat_failed 로 알린다."""
+        self.compat_failed = False
         if cfg.is_audio_only or cfg.container != "mp4" or not cfg.ffmpeg_dir or not self._tmpdir:
             return
         ffmpeg_name = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
@@ -2317,7 +2330,8 @@ class Downloader:
             and not p.stem.lower().endswith(".temp")
             and ".part-" not in p.name.lower()
         )
-        for media in candidates:
+        attempts = [(media, 0) for media in candidates]
+        for media, encoder in attempts:     # 실패한 파일은 다음 인코더로 목록 끝에 다시 넣는다
             self._raise_if_cancelled()
             vcodec, acodec, audio_line, has_ts_warn = self._inspect_mp4_streams(
                 ffmpeg_exe, media)
@@ -2337,7 +2351,7 @@ class Downloader:
             ]
             if need_video:
                 cmd += [
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+                    *MP4_H264_ENCODERS[encoder],
                     "-pix_fmt", "yuv420p",
                     "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
                 ]
@@ -2370,9 +2384,16 @@ class Downloader:
                     FfmpegInstaller._replace_with_retry(tmp_conv, media)
                 else:
                     err_bytes = proc.stderr.read() if proc.stderr else b""
-                    log.warning("mp4 compatibility conversion skipped (code=%s): %s",
-                                proc.returncode,
+                    log.warning("mp4 compatibility conversion failed (encoder=%s, code=%s): %s",
+                                encoder, proc.returncode,
                                 err_bytes.decode("utf-8", "replace")[:200])
+                    if need_video and encoder + 1 < len(MP4_H264_ENCODERS):
+                        attempts.append((media, encoder + 1))
+                    else:
+                        self.compat_failed = True
+            except OSError:                 # 실행·교체 실패. 원본은 작업 폴더에 그대로 있다
+                log.warning("mp4 compatibility conversion failed", exc_info=True)
+                self.compat_failed = True
             finally:
                 if proc is not None and proc.stderr is not None:
                     with contextlib.suppress(Exception):
@@ -4325,7 +4346,8 @@ class Api:
                 log.warning("선택 %sp 대비 낮은 화질로 저장됨: %s (%sx%s)",
                             target, fname, dims[0], dims[1])
         self._js_call("dlDone", jid, {
-            "size": size, "file": fname, "res": res, "warn": warn})
+            "size": size, "file": fname, "res": res, "warn": warn,
+            "compat_failed": bool(getattr(dl, "compat_failed", False))})
 
     def _on_done(self, jid: str, ok: bool, err: str | None) -> None:
         if not self._valid_job_id(jid):
