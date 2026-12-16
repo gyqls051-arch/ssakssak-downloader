@@ -16,7 +16,7 @@
     --paper:#FAF9F4; --card:#FFFFFF; --soft:#EBEAE5; --foot:#ECEBE6; --area:#F0EEE8;
     --edge:#939095; --hair:#19181E1F;
     --danger:#AD2524; --success:#115732; --success-soft:#CEF0D5; --warn:#7A4A00;
-    --focus:#4934C7;
+    --focus:#19181E;
   }
   *{box-sizing:border-box}
   html,body{margin:0;height:100%}
@@ -1316,7 +1316,7 @@ function metaFor(j){
       const note = (...parts) => parts.filter(Boolean).join(' · ');
       if(j.fileMissing || j.fileExists === false) return say('warn', '파일 없음', '옮기거나 지운 파일입니다');
       if(j.damaged) return say('warn', '파일이 손상됐을 수 있음', note('재생해 보고 다시 받아 주세요', part));
-      if(j.compatFailed) return say('warn', '호환 MP4 변환 실패', note(`원본 형식(${fileKind(j)})으로 저장`, j.warn && '요청 화질보다 낮음', part));
+      if(j.compatFailed) return say('warn', '호환 MP4 변환 실패', note(fileKind(j) === 'MP4' ? '원본 그대로 저장' : `원본 형식(${fileKind(j)})으로 저장`, j.warn && '요청 화질보다 낮음', part));
       if(j.warn) return say('warn', '요청 화질보다 낮음', part);
       return say('muted', part || (j.fileCount > 1 ? `${j.fileCount}개 파일 저장` : '완료'),
         j.withoutFfmpeg ? '표지·제목 정보 없이 저장' : '', { pill: true });
