@@ -19,6 +19,9 @@ concurrency:
   cancel-in-progress: false
 env:
   PYTHONUTF8: '1'
+  # Must equal release_gate.WORKFLOW_CONTRACT. Scheduled runs use this file from the default
+  # branch, so an outdated copy there cannot publish.
+  SSAK_WORKFLOW_CONTRACT: '2026-12-16'
 jobs:
   prepare:
     if: inputs.resume_run == ''
@@ -51,6 +54,8 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.build == 'true'
     runs-on: windows-latest
+    permissions:
+      contents: write
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -70,12 +75,18 @@ jobs:
           python -m pip install --require-hashes -r requirements-test-win.lock
       - name: Security and consumer regression checks
         run: |
-          python -m pytest -q test_main.py test_unsigned_release.py test_publisher_update.py
+          python -m pytest -q -rs test_main.py test_pot_guard.py test_unsigned_release.py test_publisher_update.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --test test_promo.cjs
+          node --test test_promo.cjs test_ui.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest test_maintenance.py -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # Fails before any upload unless the reviewed source archive is already on the mirror
+      # (or on its draft, for a new mirror tag).
+      - name: Verify mirrored FFmpeg source, then mirror the pinned binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python maintenance.py mirror
       - name: Real guarded download and decoded output
         run: python maintenance.py smoke --source '${{ needs.prepare.outputs.sha }}'
       - name: Prepare pinned runtime
