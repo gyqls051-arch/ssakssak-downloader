@@ -27,7 +27,7 @@ yt-dlp를 코어 엔진으로 사용하는 Windows 10/11용 영상 다운로더�
 | pywebview + WebView2 | Windows 데스크톱 UI |
 | bgutil PO Token provider + Node.js | 유튜브 재생 토큰 보조 |
 
-ffmpeg는 운영자가 독립 확인한 immutable release URL과 ZIP·추출 EXE 각각의 크기/SHA-256 pin이 모두 설정된 경우에만 사용자 데이터 폴더에 설치·실행합니다. yt-dlp는 검토한 Windows release lock에서 PyInstaller 앱 내부에 포함하며 writable 외부 엔진이나 런타임 PyPI 자동 업데이트를 사용하지 않습니다.
+ffmpeg는 운영자가 독립 확인한 immutable release URL과 ZIP·추출 EXE 각각의 크기/SHA-256 pin이 모두 설정된 경우에만 사용자 데이터 폴더에 설치·실행합니다. yt-dlp는 검토한 Windows release lock에서 PyInstaller 앱 내부에 포함하며 writable 외부 엔진이나 런타임 PyPI 업데이트를 사용하지 않습니다. 엔진만 따로 새로 고치거나 되돌리는 기능은 없고, 엔진 변경은 앱 새 버전에만 포함됩니다.
 
 ## 개인정보와 네트워크 동작
 

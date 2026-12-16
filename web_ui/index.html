@@ -110,7 +110,6 @@
   .note .t{flex:1;min-width:0;min-height:36px;line-height:36px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .narrow .note{margin-inline:24px}
   .updbar .track{display:none;flex:none;width:110px} .updbar.busy .track{display:block}
-  .engtrack{display:none;margin:9px 0 4px} .engtrack.on{display:block}
 
   /* ── 거르기 ── */
   .rail{display:flex;align-items:center;gap:6px;flex:none;padding:20px 40px 6px}
@@ -306,13 +305,6 @@
     <button class="icon" aria-label="닫기" id="updClose" onclick="$('updBar').classList.remove('on')"><svg class="ico"><use href="#i-x"/></svg></button>
   </div>
 
-  <!-- 받기 엔진 상태 -->
-  <div class="note" id="engineNote">
-    <span class="t" id="engineNoteText"></span>
-    <button class="line" id="engineNoteGo" onclick="openEngineSettings()">엔진 확인</button>
-    <button class="icon" aria-label="닫기" onclick="$('engineNote').classList.remove('on')"><svg class="ico"><use href="#i-x"/></svg></button>
-  </div>
-
   <!-- 거르기 -->
   <div class="rail">
     <button class="ft" id="ftAll" onclick="setFilter('all')">전체<span id="cAll">0</span></button>
@@ -352,7 +344,7 @@
         <details id="mErrMore"><summary>자세한 오류 내용</summary><pre id="mErrDetail"></pre></details>
       </div>
       <div class="mfoot">
-        <button class="mid" id="mErrEngine" onclick="refreshEngineFromError()" style="display:none">받기 엔진 새로 고치고 다시 받기</button>
+        <button class="mid" id="mErrUpdate" onclick="checkUpdatesFromError()" style="display:none">앱 업데이트 확인</button>
         <button class="mid" onclick="closePaste()">닫기</button>
         <button class="mid main" id="mErrRetry"><svg class="ico"><use href="#i-retry"/></svg><span id="mErrRetryLbl">다시 시도</span></button>
       </div>
@@ -409,12 +401,9 @@
         <p class="small muted">기본값은 사용 안 함입니다. 직접 켠 경우에만 로그인 오류 뒤 로컬 브라우저 쿠키를 읽습니다.</p>
       </div>
       <div class="sect">
-        <div class="spread"><h3>받기 엔진</h3><button class="line" id="engineRefresh" onclick="startEngineRefresh()"><svg class="ico"><use href="#i-retry"/></svg>새로 고치기</button></div>
-        <p class="small" id="engineLine"></p>
-        <div class="track engtrack" id="engineTrack"><i class="bar-fill" id="engineFill"></i></div>
-        <p class="small muted" id="engineMsg"></p>
-        <button class="line" id="engineRestore" onclick="restoreBuiltinEngine()">처음 엔진으로 되돌리기</button>
-        <p class="small muted">YouTube가 바뀌어 받기가 계속 실패할 때만 직접 눌러 주세요. 새 엔진은 안전 검사를 통과하면 다음 실행부터 적용되며, 지금 받는 중인 작업과 목록은 그대로 유지됩니다.</p>
+        <h3>받기 엔진</h3>
+        <p class="small">받기 엔진은 앱에 함께 들어 있습니다.</p>
+        <p class="small muted">엔진만 따로 바꾸는 기능은 없습니다. 받기가 계속 실패하면 아래 업데이트의 ‘지금 확인’을 눌러 앱 새 버전을 확인해 주세요.</p>
       </div>
       <div class="sect">
         <div class="spread"><h3>업데이트</h3><button class="line" id="setUpdateCheck" onclick="checkUpdates()"><svg class="ico"><use href="#i-retry"/></svg>지금 확인</button></div>
@@ -545,8 +534,6 @@ const S = {
   saveDir: '',
   ffmpegMsg: '',
   ffmpegRetry: false,
-  engine: {},
-  engineBusy: false,
   smart: false,
   filter: 'all',
   jobs: {},      // id -> {id,title,thumb,sub,status,pct,done,total,speed,size,file,statusText}
@@ -569,14 +556,13 @@ async function boot(){
   $('setVer').textContent = 'v' + (S.init.version || '');
   S.saveDir = S.init.save_dir || '';
   S.smart = S.init.smart_mode === true;
-  S.engine = S.init.engine || {};
   // 화면이 뜨기 전에 끝난 설치 결과도 놓치지 않는다
   const [ffText, , ffRetry] = S.init.ffmpeg_status || [];
   if(!S.init.ffmpeg_ok || ffRetry){ S.ffmpegMsg = ffText || '필요한 파일 준비 중…'; S.ffmpegRetry = !!ffRetry; }
   (Array.isArray(S.init.history) ? S.init.history : []).forEach(restoreJob);
   if(S.init.maximized) windowState(true);
   if(S.init.history_unsaved) historyUnsaved(true);
-  renderEngine(); renderSmart(); renderFilters(); renderList(); renderStatus();
+  renderSmart(); renderFilters(); renderList(); renderStatus();
   if(!S.init.tos_accepted) openOverlay('ovTos', 'tosOk');
 }
 // pywebview 브리지 준비 레이스 양쪽 대비
@@ -760,19 +746,19 @@ const ERROR_GUIDE = [
   ['cookie_locked', /쿠키를 읽지 못|could not copy/i, '브라우저가 쿠키 파일을 사용 중입니다.', '브라우저를 완전히 닫은 뒤 다시 시도해 주세요.'],
   ['drm', /drm/i, '복사 방지(DRM)가 적용된 영상입니다.', '이 영상은 저장할 수 없습니다. 다른 영상을 선택해 주세요.'],
   ['url', /unsupported url|지원하지 않는|공개 링크|내부·로컬|non-global/i, '지원하지 않는 주소이거나 영상 주소가 아닙니다.', '영상 재생 페이지의 주소를 다시 복사해 주세요.'],
-  ['bot_check', /not a bot|자동 접속/i, '사이트가 자동 접속인지 확인하려고 요청을 잠시 막았습니다.', '로그인 문제가 아닙니다. 몇 분 기다린 뒤 다시 시도해 주세요. 계속되면 받기 엔진을 새로 고쳐 보세요.'],
+  ['bot_check', /not a bot|자동 접속/i, '사이트가 자동 접속인지 확인하려고 요청을 잠시 막았습니다.', '로그인 문제가 아닙니다. 몇 분 기다린 뒤 다시 시도해 주세요. 계속되면 앱 업데이트를 확인해 주세요.'],
   ['rate_limit', /429|too many/i, '짧은 시간에 요청이 많아 사이트가 잠시 막았습니다.', '몇 분 기다린 뒤 다시 시도해 주세요.'],
   ['login', /로그인|멤버십|sign in|log ?in|private/i, '로그인해야 볼 수 있는 영상입니다.', '볼 수 있는 계정이라면 설정에서 브라우저 쿠키 사용을 켠 뒤 다시 시도해 주세요.'],
   ['output', /저장 폴더|디스크|no space|permission denied/i, '저장 폴더에 파일을 쓸 수 없습니다.', '폴더 권한과 남은 공간을 확인하거나 설정에서 다른 폴더를 골라 주세요.'],
   ['ffmpeg', /ffmpeg/i, '영상을 합치고 변환하는 FFmpeg가 아직 준비되지 않았습니다.', '화면 위쪽에 다시 받기가 보이면 누르고, 준비가 끝나면 다시 시도해 주세요.'],
   ['busy', /분석 작업이 많|대기 중인 작업이/, '동시에 진행 중인 작업이 많습니다.', '진행 중인 작업이 끝난 뒤 다시 시도해 주세요.'],
   ['expired', /만료/, '분석한 지 오래되어 정보가 만료되었습니다.', '다시 시도를 누르면 새로 분석합니다.'],
-  ['forbidden', /403|forbidden/i, '사이트가 다운로드 요청을 거부했습니다.', '잠시 뒤 다시 시도해 주세요. 계속되면 받기 엔진을 새로 고치거나 앱 업데이트를 확인해 주세요.'],
+  ['forbidden', /403|forbidden/i, '사이트가 다운로드 요청을 거부했습니다.', '잠시 뒤 다시 시도해 주세요. 계속되면 앱 업데이트를 확인해 주세요.'],
   ['unavailable', /404|unavailable|not available|removed/i, '삭제되었거나 이 지역에서 볼 수 없는 영상입니다.', '브라우저에서 영상이 재생되는지 먼저 확인해 주세요.'],
   ['network', /timed? ?out|getaddrinfo|서버 주소를 확인|connection|network|unreachable|resolve/i, '인터넷 연결이 끊겼거나 사이트가 응답하지 않습니다.', '인터넷 연결을 확인한 뒤 다시 시도해 주세요.'],
-  ['unknown', /$^/, '사이트가 바뀌었거나 일시적인 문제일 수 있습니다.', '다시 시도해 보고, 계속되면 받기 엔진을 새로 고치거나 앱 업데이트를 확인해 주세요.'],
+  ['unknown', /$^/, '사이트가 바뀌었거나 일시적인 문제일 수 있습니다.', '다시 시도해 보고, 계속되면 앱 업데이트를 확인해 주세요.'],
 ];
-const ENGINE_ERROR_KINDS = new Set(['bot_check', 'forbidden', 'unknown']);
+const APP_UPDATE_ERROR_KINDS = new Set(['bot_check', 'forbidden', 'unknown']);
 function explainError(raw, kind){
   const hit = ERROR_GUIDE.find(([name]) => name === kind)
     || ERROR_GUIDE.find(([, pattern]) => pattern.test(raw || ' '))
@@ -884,7 +870,7 @@ function showModalError(title, failure, retry){    // failure = {error, error_ki
   $('mErrDetail').textContent = raw || '';
   $('mErrMore').style.display = raw ? '' : 'none';
   $('mErrMore').open = false;
-  $('mErrEngine').style.display = ENGINE_ERROR_KINDS.has(guide.kind) ? '' : 'none';
+  $('mErrUpdate').style.display = APP_UPDATE_ERROR_KINDS.has(guide.kind) ? '' : 'none';
   $('mErrRetryLbl').textContent = '다시 시도';
   $('mErrRetry').onclick = retry;
   focusOverlay('ovPaste', 'mErrRetry');
@@ -1043,7 +1029,6 @@ function subBadge(quality, fmt){
 
 /* ── 설정 ── */
 function openSettings(){
-  renderEngine();
   $('setPath').value = S.saveDir;
   $('setCookies').checked = S.init.cookie_opt_in === true;
   $('setUpdateAuto').checked = S.init.update_auto_check !== false;
@@ -1099,76 +1084,11 @@ async function setCookieOptIn(){
   toast(actual ? '브라우저 쿠키 사용을 허용했습니다' : '브라우저 쿠키 사용을 껐습니다');
 }
 
-/* ── 받기 엔진 수동 새로 고침 ── */
-function renderEngine(){
-  const e = S.engine || {};
-  const active = e.active_version || '';
-  const source = e.active_source === 'refreshed' ? '새로 고친 엔진' : '처음 엔진';
-  let line = `사용 중: ${source} ${active}`;
-  if(e.boot_failed) line = `갱신한 엔진을 확인하지 못해 처음 엔진 ${active}으로 시작했습니다`;
-  else if(e.pending_version) line += ` · 다음 실행부터 ${e.pending_version}`;
-  else if(e.stale && e.age_days >= 0) line += ` · ${e.age_days}일째 같은 엔진`;
-  $('engineLine').textContent = line;
-  const busy = S.engineBusy === true;
-  $('engineRefresh').disabled = busy;
-  $('engineRestore').disabled = busy || e.can_restore !== true;
-  $('engineRestore').style.display = e.can_restore === true ? '' : 'none';
-  if(!busy) $('engineTrack').classList.remove('on');
-  const showNote = !busy && (e.boot_failed === true || e.stale === true);
-  $('engineNoteText').textContent = e.boot_failed === true
-    ? '갱신한 엔진을 확인하지 못해 처음 엔진으로 시작했습니다.'
-    : `받기 엔진을 ${e.age_days}일 넘게 새로 고치지 않았습니다. YouTube 오류가 계속되면 새로 고쳐 보세요.`;
-  $('engineNote').classList.toggle('on', showNote);
-}
-function engineState(state){          // Python → JS (엔진 상태만 갱신)
-  if(state && typeof state === 'object') S.engine = Object.assign({}, S.engine, state);
-  renderEngine();
-}
-function engineUpdate(stage, pct, message, state){   // Python → JS (새로 고침 진행 상황)
-  if(state && typeof state === 'object') S.engine = Object.assign({}, S.engine, state);
-  const terminal = stage === 'done' || stage === 'error' || stage === 'uptodate';
-  S.engineBusy = !terminal;
-  const clamped = Math.max(0, Math.min(100, pct || 0));
-  $('engineFill').style.width = clamped + '%';
-  $('engineTrack').classList.toggle('on', S.engineBusy);
-  $('engineMsg').textContent = message || '';
-  renderEngine();
-  if(terminal && message) toast(message);
-}
-async function startEngineRefresh(){
-  if(S.engineBusy) return;
-  S.engineBusy = true;
-  $('engineMsg').textContent = '엔진 새로 고침을 준비하고 있습니다';
-  renderEngine();
-  let result = null;
-  try { result = await api().engine_refresh(); }
-  catch(e) { result = {ok:false, error:'엔진 새로 고침을 시작하지 못했습니다'}; }
-  if(!result || result.ok === false){
-    S.engineBusy = false;
-    $('engineMsg').textContent = '';
-    renderEngine();
-    toast((result && result.error) || '엔진 새로 고침을 시작하지 못했습니다');
-  }
-}
-function openEngineSettings(){
-  openSettings();
-  const button = $('engineRefresh');
-  if(button && button.focus) button.focus();
-}
-function refreshEngineFromError(){
+/* ── 받기 문제에서 앱 업데이트 확인 ── */
+function checkUpdatesFromError(){
   closePaste();
-  openEngineSettings();
-  startEngineRefresh();
-}
-async function restoreBuiltinEngine(){
-  const button = $('engineRestore');
-  button.disabled = true;
-  let result = null;
-  try { result = await api().engine_restore_builtin(); }
-  catch(e) { result = {ok:false, error:'처음 엔진으로 되돌리지 못했습니다'}; }
-  if(result && result.engine) engineState(result.engine);
-  else renderEngine();
-  toast((result && (result.message || result.error)) || '처음 엔진으로 되돌리지 못했습니다');
+  openSettings();
+  checkUpdates();
 }
 
 /* ── 진행 중 작업 종료 확인 / 이용 안내 ── */

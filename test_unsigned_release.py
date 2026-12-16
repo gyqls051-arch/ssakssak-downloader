@@ -55,6 +55,18 @@ def test_publication_is_blocked_until_the_ffmpeg_source_is_pinned(monkeypatch,tm
  pin.write_text(json.dumps({**good,"assets":[{**one,"asset":"src.tar"}]}),encoding="utf-8")
  assert g.publication_failures({})==[]                            # 나누지 않은 묶음 하나도 된다
 
+def test_release_and_publication_are_blocked_if_external_engine_loading_is_reenabled(monkeypatch):
+ original=g._read
+ def read(path):
+  text=original(path)
+  if path.name=="main.py":
+   return text.replace("EXTERNAL_ENGINE_LOADING_ENABLED = False","EXTERNAL_ENGINE_LOADING_ENABLED = True",1)
+  return text
+ monkeypatch.setattr(g,"_read",read)
+ _,failures=g.static_failures(unsigned=True)
+ assert any("EXTERNAL_ENGINE_LOADING_ENABLED must be literal False" in f for f in failures)
+ assert any(f.startswith("ENGINE:") and "must stay disabled" in f for f in g.publication_failures({}))
+
 def test_installer_must_not_ask_for_acceptance(monkeypatch):
  original=g._read
  monkeypatch.setattr(g,"_read",lambda p:original(p).replace("InfoBeforeFile=","LicenseFile=") if p.name=="installer.iss" else original(p))

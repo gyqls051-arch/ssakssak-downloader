@@ -8,9 +8,7 @@ import os
 import re
 import subprocess
 import time
-import urllib.error
 import urllib.request
-import zipfile
 import release_gate
 
 ROOT=Path(__file__).resolve().parent
@@ -26,13 +24,6 @@ def api(url):
     return json.loads(raw)
 
 
-def api_or_none(url):
-    try:return api(url)
-    except urllib.error.HTTPError as error:
-        if error.code==404:return None
-        raise
-
-
 def lock_entries():
     """Exact release-lock package pins as normalized name -> (version, wheel sha256)."""
     entries={}
@@ -40,68 +31,6 @@ def lock_entries():
         match=re.fullmatch(r'([A-Za-z0-9_.-]+)==([^ ]+) --hash=sha256:([a-f0-9]{64})',line.strip())
         if match:entries[re.sub(r'[-_.]+','-',match.group(1).lower())]=(match.group(2),match.group(3))
     return entries
-
-
-def pypi_locked_wheel(package,version,sha256):
-    """PyPI metadata for the exact locked pure-Python wheel; CI cross-checks the pin."""
-    data=api(f'https://pypi.org/pypi/{package}/{version}/json')
-    if data.get('info',{}).get('version')!=version:raise ValueError('PyPI version mismatch for '+package)
-    matches=[f for f in data.get('urls',[]) if f.get('packagetype')=='bdist_wheel'
-             and f.get('filename','').endswith('-py3-none-any.whl') and not f.get('yanked')]
-    if len(matches)!=1:raise ValueError('Expected one PyPI wheel for '+package)
-    wheel=matches[0]
-    if wheel.get('digests',{}).get('sha256')!=sha256:raise ValueError('PyPI wheel hash differs from the lock: '+package)
-    if not str(wheel.get('url','')).startswith('https://files.pythonhosted.org/') or '?' in wheel['url'] or '#' in wheel['url']:
-        raise ValueError('Untrusted PyPI wheel URL: '+package)
-    if type(wheel.get('size')) is not int or not 0<wheel['size']<40*1024*1024:raise ValueError('Invalid PyPI wheel size: '+package)
-    return wheel
-
-
-def engine_body(source):
-    """Unsigned publisher payload for the exact yt-dlp + yt-dlp-ejs pair in the release lock."""
-    import publisher_update as trust
-    pins=lock_entries();missing={'yt-dlp','yt-dlp-ejs','bgutil-ytdlp-pot-provider'}-set(pins)
-    if missing:raise ValueError('Engine pins missing from release lock: '+', '.join(sorted(missing)))
-    yt_version,yt_sha=pins['yt-dlp'];ejs_version,ejs_sha=pins['yt-dlp-ejs'];bgutil_version=pins['bgutil-ytdlp-pot-provider'][0]
-    yt_info=api(f'https://pypi.org/pypi/yt-dlp/{yt_version}/json')['info']
-    ejs_info=api(f'https://pypi.org/pypi/yt-dlp-ejs/{ejs_version}/json')['info']
-    pins_found=[]
-    mandatory=[]
-    for requirement in yt_info.get('requires_dist') or []:
-        spec,_,marker=requirement.partition(';')
-        if 'extra' not in marker.lower():mandatory.append(requirement)
-        pin=re.fullmatch(r'\s*yt-dlp-ejs\s*==\s*([0-9]+(?:\.[0-9]+){1,3})\s*',spec)
-        if pin and re.search(r"extra\s*==\s*[\"']pin[\"']",marker,re.I):pins_found.append(pin.group(1))
-    for requirement in ejs_info.get('requires_dist') or []:
-        spec,_,marker=requirement.partition(';')
-        if 'extra' not in marker.lower():mandatory.append(requirement)
-    if mandatory:raise ValueError('New mandatory engine dependencies require review: '+str(mandatory))
-    if len(set(pins_found))!=1 or pins_found[0]!=ejs_version:
-        raise ValueError('yt-dlp does not exactly pin the locked yt-dlp-ejs version')
-    if (yt_info.get('license_expression') or '').lower()!='unlicense':
-        raise ValueError('yt-dlp license contract changed')
-    if (ejs_info.get('license_expression') or '').lower()!='unlicense and mit and isc':
-        raise ValueError('yt-dlp-ejs license contract changed')
-    if not trust.python_spec_allows(yt_info.get('requires_python',''),'3.13'):
-        raise ValueError('yt-dlp no longer supports the release Python')
-    if not trust.python_spec_allows(ejs_info.get('requires_python',''),'3.13'):
-        raise ValueError('yt-dlp-ejs no longer supports the release Python')
-    components=[]
-    for package,version,sha in [('yt-dlp',yt_version,yt_sha),('yt-dlp-ejs',ejs_version,ejs_sha)]:
-        wheel=pypi_locked_wheel(package,version,sha)
-        components.append({'name':package,'version':version,'url':wheel['url'],'filename':wheel['filename'],
-                           'size':wheel['size'],'sha256':sha})
-    issued=int(time.time())
-    return {'schema':2,'type':'download-engine','product':trust.PRODUCT,'version':yt_version,
-            'issued':issued,'expires':issued+trust.ENGINE_MANIFEST_TTL,
-            'source':{'repo':REPO,'commit':source},'requires':{'bgutil':bgutil_version},'components':components}
-
-
-def signed_engine_manifest(source,key):
-    import publisher_update as trust
-    manifest=trust.sign_manifest(engine_body(source),key)
-    trust.verify_engine_manifest(manifest,'0.0')
-    return manifest
 
 
 def run(*args,**kwargs):
@@ -339,8 +268,6 @@ def sign():
     if key.public_key().public_bytes_raw().hex()!=trust.PUBLIC_KEY: raise ValueError('Signing key does not match bundled trust root')
     manifest=trust.sign_manifest(body,key);trust.verify_file(setup,trust.verify_manifest(manifest,'0.0'))
     (folder/'publisher-manifest.json').write_bytes(manifest)
-    engine_manifest=signed_engine_manifest(source,key)
-    (folder/'engine-manifest.json').write_bytes(engine_manifest)
     # The old homepage filename is an installer alias, never a raw app executable.
     (folder/'SsakSsakKimchiDownloader.exe').write_bytes(setup.read_bytes())
     (folder/'SHA256SUMS.txt').write_text(''.join(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name+'\n' for p in sorted(folder.iterdir()) if p.name!='SHA256SUMS.txt'),encoding='utf-8')
@@ -355,8 +282,6 @@ def publish():
     folder=ROOT/'release-assets'
     manifest=(folder/'publisher-manifest.json').read_bytes()
     release=trust.verify_manifest(manifest,'0.0')
-    engine_manifest=(folder/'engine-manifest.json').read_bytes()
-    trust.verify_engine_manifest(engine_manifest,'0.0')
     setup=folder/release.name;trust.verify_file(setup,release)
     version=release.version
     source=json.loads(manifest)['payload']['source']
@@ -392,7 +317,7 @@ def publish():
         asset=next(a for a in remote['assets'] if a['name']==p.name)
         if asset.get('digest')!='sha256:'+hashlib.sha256(p.read_bytes()).hexdigest() or asset['size']!=p.stat().st_size: raise ValueError('Remote asset mismatch')
     run('gh','api','-X','PATCH',f'repos/{REPO}/releases/{release_id}','-F','draft=false','-f','make_latest=true')
-    update_channel(manifest,version,engine_manifest)
+    update_channel(manifest,version)
 
 
 def resume_publish(run_id):
@@ -416,10 +341,8 @@ def put_content(name,content,message):
     run('gh','api','-X','PUT',f'repos/{REPO}/contents/{name}','--input',str(payload))
 
 
-def update_channel(manifest,version,engine_manifest=None):
+def update_channel(manifest,version):
     put_content('updates/stable.json',manifest,'chore: trusted update channel '+version)
-    if engine_manifest is not None:
-        put_content('updates/engine.json',engine_manifest,'chore: signed download engine channel '+version)
     # Bootstrap clients still use the legacy notification-only channel once.
     result=subprocess.run(['gh','api',f'repos/{REPO}/contents/version.json?ref=main'],capture_output=True,text=True,check=True)
     legacy=json.loads(result.stdout)
@@ -438,7 +361,7 @@ def refresh():
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     import publisher_update as trust
     data=api(trust.CHANNEL_URL);body=data['payload']
-    # Authenticate the previous channel even if its TTL has elapsed.
+    # Authenticate the previous app channel even if its TTL has elapsed.
     trust.verify_manifest(trust.canonical(data),'0.0',now=body['issued'])
     latest=json.loads(subprocess.check_output(['gh','api',f'repos/{REPO}/releases/latest'],text=True))
     if latest['tag_name']!='v'+body['version']:raise ValueError('Stale channel; refusing to re-sign')
@@ -447,24 +370,10 @@ def refresh():
     key=Ed25519PrivateKey.from_private_bytes(base64.b64decode(os.environ['PUBLISHER_UPDATE_KEY'],validate=True))
     if key.public_key().public_bytes_raw().hex()!=trust.PUBLIC_KEY: raise ValueError('Wrong renewal key')
     body['issued']=int(time.time());body['expires']=body['issued']+7*86400
-    engine_data=api_or_none(trust.ENGINE_CHANNEL_URL)
-    head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
-    if engine_data is None:
-        engine_manifest=signed_engine_manifest(head,key)
-    else:
-        engine_body_old=engine_data.get('payload')
-        if not isinstance(engine_body_old,dict):raise ValueError('Engine channel is not a signed object')
-        # Authenticate the previous engine channel at its own issuance time, even if TTL elapsed.
-        trust.verify_engine_manifest(trust.canonical(engine_data),'0.0',now=engine_body_old['issued'])
-        current=engine_body(head)
-        for field in ('schema','type','product','version','source','requires','components'):
-            if field!='source' and engine_body_old.get(field)!=current.get(field):
-                raise ValueError('Engine lock and published engine channel differ; publish or review required')
-        renewed=dict(engine_body_old)
-        renewed['issued']=int(time.time());renewed['expires']=renewed['issued']+trust.ENGINE_MANIFEST_TTL
-        engine_manifest=trust.sign_manifest(renewed,key)
-        trust.verify_engine_manifest(engine_manifest,'0.0')
-    update_channel(trust.sign_manifest(body,key),body['version'],engine_manifest)
+    # Download engines ship only inside new app versions. Renewal therefore touches
+    # updates/stable.json and the legacy notice only; it does not read or depend on
+    # any historical updates/engine.json object.
+    update_channel(trust.sign_manifest(body,key),body['version'])
 
 
 if __name__=='__main__':
