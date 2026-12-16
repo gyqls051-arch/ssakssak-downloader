@@ -68,6 +68,9 @@ echo [6/8] Building the internal PyInstaller app...
     --collect-all pythonnet ^
     --collect-all clr_loader ^
     --hidden-import clr ^
+    --hidden-import yt_dlp_ejs ^
+    --collect-data yt_dlp ^
+    --collect-data yt_dlp_ejs ^
     --collect-submodules mutagen ^
     --exclude-module playwright ^
     main.py || goto :error

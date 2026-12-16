@@ -53,6 +53,7 @@ REQUIRED_LOCK_PACKAGES = frozenset({
     "pyinstaller",
     "pywebview",
     "yt-dlp",
+    "yt-dlp-ejs",
 })
 
 
@@ -157,7 +158,8 @@ def load_metadata() -> ReleaseMetadata:
     app_version = str(_literal_assignment(tree, "APP_VERSION")).strip()
     _version_parts(app_version)
     required_security_flags = {
-        "EXTERNAL_ENGINE_LOADING_ENABLED": False,
+        "EXTERNAL_ENGINE_LOADING_ENABLED": True,
+        "SIGNED_ENGINE_LOADING_ONLY": True,
         "ENGINE_AUTO_UPDATE_ENABLED": False,
         "REMOTE_KILLSWITCH_ENABLED": False,
         "SECURE_YTDLP_TRANSPORT_ENABLED": True,
@@ -272,6 +274,31 @@ def _lock_failures() -> list[str]:
     missing = sorted(REQUIRED_LOCK_PACKAGES - packages)
     if missing:
         failures.append("release lock is missing required packages: " + ", ".join(missing))
+    return failures
+
+
+def _engine_contract_failures() -> list[str]:
+    """The bundled engine floor and POT compatibility pin must match the exact release lock."""
+    failures: list[str] = []
+    try:
+        tree = ast.parse(_read(ROOT / "main.py"), filename="main.py")
+        bundled = str(_literal_assignment(tree, "BUNDLED_ENGINE_VERSION"))
+        pot_version = str(_literal_assignment(tree, "POT_PLUGIN_VERSION"))
+    except (GateError, SyntaxError) as exc:
+        return [f"engine contract constants cannot be parsed: {exc}"]
+    lock = _read(RELEASE_LOCK)
+    def locked(package: str) -> str:
+        match = re.search(rf"^{re.escape(package)}==([^\s]+)", lock, re.M)
+        return match.group(1).split()[0] if match else ""
+    if bundled != locked("yt-dlp"):
+        failures.append("main.py BUNDLED_ENGINE_VERSION must equal the locked yt-dlp version")
+    try:
+        bundle = json.loads(_read(BUNDLE_LOCK))
+        bgutil = str(bundle.get("bgutil_version") or "")
+    except (ValueError, TypeError, GateError):
+        bgutil = ""
+    if pot_version != locked("bgutil-ytdlp-pot-provider") or pot_version != bgutil:
+        failures.append("main.py POT_PLUGIN_VERSION must equal the locked bgutil package and bundle versions")
     return failures
 
 
@@ -523,6 +550,10 @@ def static_failures(*, unsigned: bool = False) -> tuple[ReleaseMetadata | None, 
         failures.append("installer.iss must not install a writable external yt-dlp engine")
 
     build_script = _read(ROOT / "build.bat")
+    for fragment in ("--hidden-import yt_dlp_ejs", "--collect-data yt_dlp ^",
+                     "--collect-data yt_dlp_ejs ^"):
+        if fragment not in build_script:
+            failures.append(f"build.bat does not bundle the verified JavaScript engine data: {fragment}")
     for forbidden in ("--collect-all curl_cffi", "potprovider\\ and engine\\",
                       "potprovider\\ / engine\\"):
         if forbidden in build_script:
@@ -577,6 +608,7 @@ def static_failures(*, unsigned: bool = False) -> tuple[ReleaseMetadata | None, 
             failures.append(f"web_ui CSP is missing release boundary: {csp_fragment}")
 
     failures.extend(_lock_failures())
+    failures.extend(_engine_contract_failures())
     failures.extend(_bundle_lock_failures())
     failures.extend(_pot_guard_failures())
     failures.extend(_ffmpeg_pin_failures())

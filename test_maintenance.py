@@ -17,6 +17,7 @@ class PublishRecoveryTests(unittest.TestCase):
             setup=folder/'SsakSsakKimchiDownloader-Setup-v1.11.0.exe';setup.write_bytes(b'tested bytes')
             manifest={'payload':{'source':'a'*40}}
             (folder/'publisher-manifest.json').write_text(json.dumps(manifest))
+            (folder/'engine-manifest.json').write_text(json.dumps({'payload':{},'signature':'x'}))
             release=SimpleNamespace(name=setup.name,version='1.11.0')
             record={'id':423150362,'tag_name':'v1.11.0','target_commitish':'a'*40,'draft':True,
                     'assets':[{'name':p.name,'size':p.stat().st_size,'digest':'sha256:'+hashlib.sha256(p.read_bytes()).hexdigest()} for p in folder.iterdir()]}
@@ -25,7 +26,7 @@ class PublishRecoveryTests(unittest.TestCase):
                 calls.append(args)
                 if any('/releases?' in a for a in args):return json.dumps([record] if existing else []).encode()
                 return json.dumps(record).encode()
-            with patch.object(m,'ROOT',root),patch.object(m.subprocess,'check_output',side_effect=api),patch.object(m,'run') as mutate,patch.object(m,'update_channel') as channel,patch.object(trust,'verify_manifest',return_value=release),patch.object(trust,'verify_file'),patch.object(release_gate,'publication_failures',return_value=[]),patch.object(m,'require_mirrored_sources') as sources,patch.object(m,'ffmpeg_pins',return_value={'tag':'ffmpeg-mirror-x'}):
+            with patch.object(m,'ROOT',root),patch.object(m.subprocess,'check_output',side_effect=api),patch.object(m,'run') as mutate,patch.object(m,'update_channel') as channel,patch.object(trust,'verify_manifest',return_value=release),patch.object(trust,'verify_engine_manifest'),patch.object(trust,'verify_file'),patch.object(release_gate,'publication_failures',return_value=[]),patch.object(m,'require_mirrored_sources') as sources,patch.object(m,'ffmpeg_pins',return_value={'tag':'ffmpeg-mirror-x'}):
                 m.publish()
             sources.assert_called_once_with()               # 공개된 미러만 인정한다
             posts=[c for c in calls if 'POST' in c]
@@ -144,7 +145,10 @@ class SourceBeforeBinaryTests(unittest.TestCase):
         self.assertEqual(self.calls,[])
         for draft in (False,True):                                   # 소스가 있으면 후보 단계로 넘어간다
             self.mirror_holds('source','source2',draft=draft)
-            (self.root/'requirements-release-win.lock').write_text('yt-dlp==2026.1.1 --hash=x')
+            (self.root/'requirements-release-win.lock').write_text('\n'.join([
+                'yt-dlp==2026.1.1 --hash=sha256:'+'a'*64,
+                'yt-dlp-ejs==0.9.0 --hash=sha256:'+'b'*64,
+                'bgutil-ytdlp-pot-provider==1.3.1 --hash=sha256:'+'c'*64]))
             (self.root/'main.py').write_text((self.root/'main.py').read_text()+'APP_VERSION = "1.0.0"\n')
             with self.assertRaisesRegex(AssertionError,'candidate'):m.prepare()
 
@@ -169,6 +173,69 @@ class SourceBeforeBinaryTests(unittest.TestCase):
         broken=lambda *args,**kwargs:(self.calls.append(args),self.releases[0]['assets'].append({**self.assets['binary'],'digest':'sha256:'+'0'*64}))
         with patch.object(m,'run',side_effect=broken),self.assertRaises(ValueError):m.mirror()
         self.assertTrue(self.releases[0]['draft']);self.assertEqual(len(self.calls),1)
+
+
+class EngineManifestTests(unittest.TestCase):
+    """서명 엔진 채널은 release lock 과 PyPI 의 exact wheel 계약만 담는다."""
+    def exercise(self,requires=None,ejs_version='0.9.0',yt_hash='a'*64,ejs_hash='b'*64,metadata_yt_hash=None):
+        with TemporaryDirectory() as temporary:
+            root=Path(temporary)
+            (root/'requirements-release-win.lock').write_text('\n'.join([
+                'yt-dlp==2099.1.1 --hash=sha256:'+yt_hash,
+                'yt-dlp-ejs==0.9.0 --hash=sha256:'+ejs_hash,
+                'bgutil-ytdlp-pot-provider==1.3.1 --hash=sha256:'+'c'*64]))
+            if requires is None:requires=['yt-dlp-ejs==0.9.0; extra == "pin"']
+            def meta(package,version,hash_,dist):
+                filename=package.replace('-','_')+'-'+version+'-py3-none-any.whl'
+                return {'info':{'version':version,'requires_dist':dist,'requires_python':'>=3.11','license_expression':'Unlicense AND MIT AND ISC' if package=='yt-dlp-ejs' else 'Unlicense'},
+                        'urls':[{'packagetype':'bdist_wheel','filename':filename,'yanked':False,'size':100,
+                                 'url':'https://files.pythonhosted.org/packages/aa/'+filename,
+                                 'digests':{'sha256':hash_}}]}
+            def api(url):
+                if url=='https://pypi.org/pypi/yt-dlp/2099.1.1/json':return meta('yt-dlp','2099.1.1',metadata_yt_hash or yt_hash,requires)
+                if url=='https://pypi.org/pypi/yt-dlp-ejs/0.9.0/json':return meta('yt-dlp-ejs',ejs_version,ejs_hash,[])
+                raise AssertionError(url)
+            with patch.object(m,'ROOT',root),patch.object(m,'api',side_effect=api):
+                return m.engine_body('d'*40)
+
+    def test_engine_payload_contains_exact_signed_pair_and_bgutil_requirement(self):
+        body=self.exercise()
+        self.assertEqual((body['schema'],body['type'],body['product'],body['version']),(2,'download-engine',trust.PRODUCT,'2099.1.1'))
+        self.assertEqual(body['source'],{'repo':m.REPO,'commit':'d'*40})
+        self.assertEqual(body['requires'],{'bgutil':'1.3.1'})
+        self.assertEqual([c['name'] for c in body['components']],['yt-dlp','yt-dlp-ejs'])
+        self.assertEqual(body['components'][1]['filename'],'yt_dlp_ejs-0.9.0-py3-none-any.whl')
+        self.assertEqual(body['expires']-body['issued'],trust.ENGINE_MANIFEST_TTL)
+
+    def test_mandatory_dependencies_or_wrong_helper_pin_stop_signing(self):
+        with self.assertRaisesRegex(ValueError,'mandatory'):
+            self.exercise(requires=['cryptography==50.0.2','yt-dlp-ejs==0.9.0; extra == "pin"'])
+        with self.assertRaisesRegex(ValueError,'exactly pin'):
+            self.exercise(requires=['yt-dlp-ejs==0.9.1; extra == "pin"'])
+        with self.assertRaisesRegex(ValueError,'exactly pin'):
+            self.exercise(requires=[])
+
+    def test_pypi_metadata_must_match_the_lock_hash(self):
+        with self.assertRaisesRegex(ValueError,'hash differs'):
+            self.exercise(metadata_yt_hash='0'*64)
+
+
+class EngineCandidatePinTests(unittest.TestCase):
+    def test_prepare_helper_moves_the_bundled_floor_with_the_locked_engine(self):
+        with TemporaryDirectory() as temporary:
+            root=Path(temporary)
+            main=root/'main.py'
+            main.write_text('BUNDLED_ENGINE_VERSION = "2026.12.12"\nAPP_VERSION = "1.0.0"\n',encoding='utf-8')
+            with patch.object(m,'ROOT',root):
+                m.update_bundled_engine_constant('2027.1.2')
+            self.assertIn('BUNDLED_ENGINE_VERSION = "2027.1.2"',main.read_text(encoding='utf-8'))
+            self.assertIn('APP_VERSION = "1.0.0"',main.read_text(encoding='utf-8'))
+
+    def test_prepare_helper_fails_closed_when_the_floor_pin_is_missing(self):
+        with TemporaryDirectory() as temporary:
+            root=Path(temporary);(root/'main.py').write_text('APP_VERSION = "1.0.0"\n',encoding='utf-8')
+            with patch.object(m,'ROOT',root),self.assertRaisesRegex(ValueError,'BUNDLED_ENGINE_VERSION'):
+                m.update_bundled_engine_constant('2027.1.2')
 
 
 class VersionBumpTests(unittest.TestCase):

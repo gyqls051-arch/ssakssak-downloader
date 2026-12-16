@@ -33,7 +33,7 @@ def main():
        "--distpath",str(ROOT/"build/app"),"--workpath",str(ROOT/"build/pyinstaller-manual"),"--specpath",str(ROOT/"build/spec")]
  for src,dest in [("web_ui","web_ui"),("app.ico","."),("docs/licenses/pretendard","docs/licenses/pretendard")]:args.extend(["--add-data",str(ROOT/src)+";"+dest])
  for package in ["webview","pythonnet","clr_loader"]:args.extend(["--collect-all",package])
- args.extend(["--hidden-import","clr","--collect-submodules","mutagen","--exclude-module","playwright","--exclude-module","curl_cffi",str(ROOT/"main.py")])
+ args.extend(["--hidden-import","clr","--hidden-import","yt_dlp_ejs","--collect-data","yt_dlp","--collect-data","yt_dlp_ejs","--collect-submodules","mutagen","--exclude-module","playwright","--exclude-module","curl_cffi",str(ROOT/"main.py")])
  subprocess.run(args,cwd=ROOT,check=True)
  iscc=Path(os.environ["LOCALAPPDATA"])/"Programs/Inno Setup 6/ISCC.exe"
  if not iscc.is_file():
