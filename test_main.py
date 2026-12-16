@@ -3120,6 +3120,16 @@ def test_only_our_own_work_folders_are_recovery_folders(monkeypatch, tmp_path):
         assert main.recovery_folder(raw) is None
 
 
+def test_a_log_line_the_console_cannot_write_does_not_stop_the_start():
+    """유튜브 보조 프로그램이 없다는 경고의 '—' 를 cp949 로 쓰다 시작 중에 오류 창이 떴다."""
+    import os
+    code = ("import sys, io; sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='cp949', errors='strict');"
+            "import main; main.log.warning('a \\u2014 b'); sys.stderr.flush()")
+    result = main.subprocess.run([main.sys.executable, "-c", code], capture_output=True,
+                                 cwd=os.path.dirname(os.path.abspath(main.__file__)), timeout=60)
+    assert result.returncode == 0 and b"a \\u2014 b" in result.stderr, result.stderr[-500:]
+
+
 # 2. 주소 안의 비밀 값
 
 @pytest.mark.parametrize("raw, saved", [

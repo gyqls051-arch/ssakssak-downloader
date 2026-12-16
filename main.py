@@ -56,6 +56,11 @@ from typing import Callable
 # 다시 시도해 사실상 멈춘다. 저장·목록·설정이 모두 쓰므로 여기서 줄여 바로 실패하게 한다.
 tempfile.TMP_MAX = 100
 
+# 한글 Windows 의 출력은 cp949 라 '—' 같은 글자를 못 쓴다. 로그 한 줄 때문에 앱이 켜지다 꺼지지 않게 한다.
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(errors="backslashreplace")
+
 # ============================================================
 #  다운로드 엔진(yt-dlp) 선택  ※ 반드시 `import yt_dlp` 보다 앞
 # ============================================================
