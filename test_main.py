@@ -987,19 +987,261 @@ def test_ensure_mp4_compatible_converts_vp9_and_skips_clean_h264(monkeypatch, tm
     assert clip.read_bytes() == b"h264-converted" and dl.compat_failed is False
 
 
-@pytest.mark.parametrize("cover, warnings, broken", [
-    (False, 0, False), (True, 1, False), (False, 1, True), (True, 2, True)])
-def test_a_cover_alone_is_not_a_broken_track(monkeypatch, cover, warnings, broken):
-    """표지 트랙은 늘 timescale 경고를 낸다. 그것만으로 파일을 다시 만들면 표지가 사라진다."""
-    lines = ["[mov,mp4] stream 0, timescale not set"] * warnings + [
-        "  Stream #0:0(und): Video: h264 (High), yuv420p, 1280x720",
-        "  Stream #0:1(und): Audio: aac (LC), 44100 Hz"]
+def _mp4(seconds=2.0, sound=None, scales=(12800, 44100), cover=False, cut=0, version=0):
+    """시험용 MP4 뼈대. 길이는 tkhd, 시간 단위는 mdhd 에 있다."""
+    def box(kind, data):
+        return main.struct.pack(">I4s", len(data) + 8, kind) + data
+
+    def full(before, *values):
+        wide = {0: 4, 1: 8}[version]
+        return bytes([version, 0, 0, 0]) + b"\0" * (2 * wide) + before + b"".join(values)
+
+    def num(value):
+        return main.struct.pack(">Q" if version else ">I", value)
+
+    def track(name, length, scale):
+        tkhd = box(b"tkhd", full(b"\0" * 8, num(int(length * 1000)), b"\0" * 60))
+        mdhd = box(b"mdhd", full(main.struct.pack(">I", scale), num(0), b"\0" * 4))
+        hdlr = box(b"hdlr", b"\0" * 8 + name + b"\0" * 13)
+        return box(b"trak", tkhd + box(b"mdia", (b"" if scale is None else mdhd) + hdlr))
+
+    moov = box(b"mvhd", full(main.struct.pack(">I", 1000), num(0), b"\0" * 80))
+    moov += track(b"vide", seconds, scales[0])
+    moov += track(b"soun", seconds if sound is None else sound, scales[1])
     if cover:
-        lines.append("  Stream #0:2: Video: png, rgb24, 1280x720 (attached pic)")
+        moov += box(b"udta", box(b"meta", b"\0" * 4 + box(b"ilst", box(b"covr", b"png"))))
+    data = box(b"ftyp", b"isom") + box(b"moov", moov) + box(b"mdat", b"x" * 300)
+    return data[:len(data) - cut]
+
+
+@pytest.mark.parametrize("version", [0, 1])
+@pytest.mark.parametrize("cover", [False, True])
+@pytest.mark.parametrize("scales, broken", [
+    ((12800, 44100), False), ((0, 44100), True), ((12800, 0), True)])
+def test_a_broken_main_track_is_found_behind_a_cover(
+        monkeypatch, tmp_path, version, cover, scales, broken):
+    """표지는 정상이고, 주 트랙의 시간 단위 0 은 표지가 있어도 찾는다."""
+    media = tmp_path / "a.mp4"
+    media.write_bytes(_mp4(scales=scales, cover=cover, version=version))
+    tracks = main.read_mp4_tracks(media)
+    assert tracks == main.Mp4Tracks({"vide": 2.0, "soun": 2.0}, cover, broken, False)
+    noise = "stream 0, timescale not set\n" * (1 if cover else 0)
     monkeypatch.setattr(main.subprocess, "run", lambda *a, **kw: main.subprocess.CompletedProcess(
-        a, 1, "", "\n".join(lines)))
-    vcodec, acodec, _, warn = Downloader._inspect_mp4_streams(main.Path("f"), main.Path("m"))
-    assert (vcodec, acodec, warn) == ("h264", "aac", broken)
+        a, 1, "", noise + "  Stream #0:0: Video: h264 (High)\n  Stream #0:1: Audio: aac (LC)\n"
+                          "  Stream #0:2: Video: png, rgb24 (attached pic)"))
+    assert Downloader._inspect_mp4_streams(main.Path("f"), media)[::3] == ("h264", broken)
+
+
+def test_unreadable_mp4_structures_are_not_judged(tmp_path):
+    media = tmp_path / "a.mp4"
+    for data in (b"", b"\x1a\x45\xdf\xa3 webm in disguise", _mp4()[:200], b"\0\0\0\x10moov" + b"\xff" * 8):
+        media.write_bytes(data)
+        assert main.read_mp4_tracks(media) is None
+    media.write_bytes(_mp4(seconds=0) + b"trailing junk after the last box")
+    tracks = main.read_mp4_tracks(media)            # 조각 MP4 는 길이를 모르고, 꼬리 쓰레기는 잘림이 아니다
+    assert tracks.seconds == {"vide": 0.0, "soun": 0.0} and not tracks.truncated
+
+
+@pytest.mark.parametrize("source, results, damaged, tried", [
+    (_mp4(), [_mp4()], False, 1),
+    (_mp4(), [_mp4(seconds=2.3)], False, 1),
+    (_mp4(cut=100), [], True, 0),                                 # 잘린 원본은 변환하지 않는다
+    (_mp4(), [_mp4(seconds=1.2)] * 2, True, 2),                   # 둘 다 짧게 만든다
+    (_mp4(), [_mp4(sound=0.1), _mp4()], False, 2),                # 두 번째 인코더는 맞게 만든다
+    (_mp4(cover=True), [_mp4()] * 2, True, 2),                    # 표지가 사라졌다
+    (_mp4(seconds=0), [_mp4()], False, 1),                        # 길이를 모르는 원본
+])
+def test_a_result_that_differs_from_the_source_is_not_saved(
+        monkeypatch, tmp_path, source, results, damaged, tried):
+    (tmp_path / "ffmpeg.exe").write_bytes(b"MZ")
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "a.mp4").write_bytes(source)
+    runs = []
+
+    class Proc:
+        returncode, stderr = 0, None
+
+        def __init__(self, cmd, **kw):
+            main.Path(cmd[-1]).write_bytes(results[len(runs)])
+            runs.append(cmd)
+
+        def poll(self): return 0
+
+    monkeypatch.setattr(main.sys, "platform", "win32")
+    monkeypatch.setattr(main.subprocess, "Popen", Proc)
+    monkeypatch.setattr(Downloader, "_inspect_mp4_streams",
+                        staticmethod(lambda exe, m: ("vp9", "aac", "", False)))
+    dl = _dl()
+    dl._tmpdir = str(work)
+    dl._ensure_mp4_compatible(DownloadConfig(
+        url="https://s.com/v", out_dir=str(tmp_path / "out"), format_str="FMT",
+        is_audio_only=False, container="mp4", ffmpeg_dir=str(tmp_path)))
+    assert len(runs) == tried and (dl.damaged, dl.compat_failed) == (damaged, damaged)
+    assert (work / "a.mp4").read_bytes() == (source if damaged else results[-1])
+    assert [p.name for p in work.iterdir()] == ["a.mp4"]
+
+
+@pytest.mark.parametrize("data, acodec, damaged", [
+    (b"<html>blocked</html>", "", True), (_mp4(), "aac", False)])
+def test_a_file_that_cannot_be_opened_is_reported(monkeypatch, tmp_path, data, acodec, damaged):
+    (tmp_path / "ffmpeg.exe").write_bytes(b"MZ")
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "a.mp4").write_bytes(data)
+    monkeypatch.setattr(main.sys, "platform", "win32")
+    monkeypatch.setattr(Downloader, "_inspect_mp4_streams",
+                        staticmethod(lambda exe, m: ("", acodec, "", False)))
+    dl = _dl()
+    dl._tmpdir = str(work)
+    dl._ensure_mp4_compatible(DownloadConfig(
+        url="https://s.com/v", out_dir=str(tmp_path / "out"), format_str="FMT",
+        is_audio_only=False, container="mp4", ffmpeg_dir=str(tmp_path)))
+    assert dl.damaged is damaged
+
+
+def _webm(size, body, width=8):
+    head = b"\x1a\x45\xdf\xa3\x84abcd\x18\x53\x80\x67"
+    return head + ((1 << 7 * width) + size).to_bytes(width) + b"x" * body
+
+
+@pytest.mark.parametrize("data, problem", [
+    (_mp4(), ""), (_mp4(cut=50), "truncated"), (_mp4(scales=(0, 1)), "timescale"),
+    (_webm(100, 100), ""), (_webm(100, 60), "truncated"), (_webm(100, 60, 1), "truncated"),
+    (_webm((1 << 56) - 1, 60), ""), (b"", ""), (b"ID3 something else", ""), (b"\x1a\x45\xdf\xa3", "")])
+def test_a_download_cut_short_is_recognised(tmp_path, data, problem):
+    (tmp_path / "a").write_bytes(data)
+    assert main.broken_download(tmp_path / "a") == problem
+
+
+@pytest.mark.parametrize("data, damaged, kept", [
+    (_mp4(), False, False), (_mp4(cut=50), True, True), (_mp4(scales=(0, 1)), False, True)])
+def test_a_broken_download_is_checked_before_it_is_rewritten(monkeypatch, tmp_path, data, damaged, kept):
+    """메타데이터를 넣으면 파일이 새로 쓰여 잘린 흔적이 사라진다. 그 전에 보고 원본을 남긴다."""
+    from yt_dlp.postprocessor import FFmpegMetadataPP, FFmpegMergerPP
+    ran = []
+    for cls in (FFmpegMetadataPP, FFmpegMergerPP):
+        monkeypatch.setattr(cls, "run", lambda self, info: (ran.append(type(self).__name__), ([], info))[1])
+    media = tmp_path / "a.mp4"
+    media.write_bytes(data)
+    with main._guarded_youtube_dl({"quiet": True}) as ydl:
+        ydl.run_pp(FFmpegMetadataPP(ydl), {"ext": "mp4", "filepath": str(media)})
+    assert ydl._ssak_damaged is damaged and (ran == []) is kept
+    ran.clear()
+    with main._guarded_youtube_dl({"quiet": True}) as ydl:        # 따로 받은 영상과 소리는 합쳐야 한다
+        info = {"ext": "mp4", "filepath": "merged", "__files_to_merge": [str(media)]}
+        for cls in (FFmpegMergerPP, FFmpegMetadataPP):
+            ydl.run_pp(cls(ydl), info)
+    assert ydl._ssak_damaged is kept and len(ran) == 2
+
+
+def test_a_chatty_ffmpeg_does_not_hang_the_conversion(monkeypatch, tmp_path):
+    """오류 출력이 파이프 크기(64KiB)를 넘어도 끝까지 간다. 진짜 하위 프로세스로 본다."""
+    (tmp_path / "ffmpeg.exe").write_bytes(b"MZ")
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "a.mp4").write_bytes(_mp4())
+    real = main.subprocess.Popen
+    script = "import sys; sys.stderr.write('e' * 300_000 + 'last words'); sys.exit(1)"
+    monkeypatch.setattr(main.subprocess, "Popen",
+                        lambda cmd, **kw: real([main.sys.executable, "-I", "-c", script], **kw))
+    monkeypatch.setattr(main.sys, "platform", "win32")
+    monkeypatch.setattr(Downloader, "_inspect_mp4_streams",
+                        staticmethod(lambda exe, m: ("vp9", "aac", "", False)))
+    logged = []
+    monkeypatch.setattr(main.log, "warning", lambda msg, *a, **kw: logged.append(msg % a))
+    dl = _dl()
+    dl._tmpdir = str(work)
+    worker = main.threading.Thread(target=dl._ensure_mp4_compatible, daemon=True, args=(
+        DownloadConfig(url="https://s.com/v", out_dir=str(tmp_path), format_str="FMT",
+                       is_audio_only=False, container="mp4", ffmpeg_dir=str(tmp_path)),))
+    worker.start()
+    worker.join(20)
+    hung = worker.is_alive()
+    dl._cancel_event.set()
+    assert not hung and dl.compat_failed and not dl.damaged
+    assert len(logged) == 2 and logged[0].endswith("last words")
+
+
+def test_ytdlp_never_looks_for_an_unverified_ffmpeg(monkeypatch, tmp_path):
+    """확인된 폴더를 주지 않으면 캐시나 PATH 에 ffmpeg 가 있어도 yt-dlp 가 찾지 못한다."""
+    from yt_dlp.postprocessor import ffmpeg as pp
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    main.ffmpeg_cache_dir().mkdir(parents=True)
+    (main.ffmpeg_cache_dir() / "ffmpeg.exe").write_bytes(b"MZ rejected")
+    monkeypatch.setenv("PATH", str(main.ffmpeg_cache_dir()))
+    asked = []
+    monkeypatch.setattr(pp, "_get_exe_version_output", lambda exe, args: asked.append(exe))
+    for opts in ({"quiet": True}, {"quiet": True, "ffmpeg_location": None}):
+        with main._guarded_youtube_dl(opts) as ydl:
+            assert not pp.FFmpegFixupStretchedPP(ydl).available
+            assert not pp.FFmpegPostProcessor().available          # yt-dlp 안에는 ydl 없이 묻는 곳도 있다
+    assert not any(asked)
+    with main._guarded_youtube_dl({"quiet": True, "ffmpeg_location": str(tmp_path)}) as ydl:
+        pp.FFmpegFixupStretchedPP(ydl).available
+    assert [main.Path(a).parent for a in asked if a][:1] == [tmp_path]
+
+
+@pytest.mark.parametrize("kind, kept", [("unknown", True), ("pinned", False), ("legacy", False)])
+def test_the_installer_overwrites_only_its_own_files(monkeypatch, tmp_path, kind, kept):
+    data = b"MZ" + kind.encode()
+    asset = main.FfmpegAsset("u", 1, "0" * 64, len(data), main.hashlib.sha256(
+        data if kind == "pinned" else b"x").hexdigest())
+    monkeypatch.setattr(FfmpegInstaller, "MIN_EXE_BYTES", 0)
+    monkeypatch.setattr(main, "FFMPEG_LEGACY_EXECUTABLES", (
+        (len(data), main.hashlib.sha256(data if kind == "legacy" else b"x").hexdigest()),))
+    target = tmp_path / "ffmpeg.exe"
+    FfmpegInstaller._set_aside_unknown(target, asset)             # 없으면 아무 일도 없다
+    target.write_bytes(data)
+    FfmpegInstaller._set_aside_unknown(target, asset)
+    others = [p for p in tmp_path.iterdir() if p != target]
+    assert target.exists() is not kept
+    assert [p.read_bytes() for p in others] == ([data] if kept else [])
+    assert not any(p.suffix == ".exe" for p in others)
+
+
+def test_leftover_install_files_are_removed_once_they_are_old(monkeypatch, tmp_path):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    root, new = main.legacy_ffmpeg_path().parent.parent, main.ffmpeg_cache_dir()
+    new.mkdir(parents=True)
+    (root / "bin").mkdir()
+    old = [root / "ffmpeg-a.zip.part", root / "bin" / "ffmpeg-b.part.exe", new / "ffmpeg-c.part.exe"]
+    keep = [root / "ffmpeg-fresh.zip.part", new / "ffmpeg.exe", new / "my.part.exe"]
+    for path in old + keep:
+        path.write_bytes(b"x")
+        if path != keep[0]:
+            main.os.utime(path, (1, 1))
+    main.remove_stale_ffmpeg_parts()
+    assert not any(p.exists() for p in old) and all(p.exists() for p in keep)
+
+
+def test_legacy_ffmpeg_stays_while_another_app_window_is_open(monkeypatch, tmp_path, api):
+    legacy = main.legacy_ffmpeg_path()
+    legacy.parent.mkdir(parents=True)
+    legacy.write_bytes(b"MZ")
+    monkeypatch.setattr(main, "is_legacy_ffmpeg", lambda p: True)
+    api._ffmpeg_dir = str(main.ffmpeg_cache_dir())
+    monkeypatch.setattr(main, "other_app_running", lambda: True)
+    api._remove_legacy_ffmpeg()
+    assert legacy.exists()
+    monkeypatch.setattr(main, "other_app_running", lambda: False)
+    api._remove_legacy_ffmpeg()
+    assert not legacy.exists()
+
+
+@pytest.mark.skipif(main.os.name != "nt", reason="윈도우 프로세스 목록")
+def test_other_app_windows_are_found_by_process_name(monkeypatch, tmp_path):
+    name = f"SsakTest{main.os.getpid()}"
+    monkeypatch.setattr(main, "APP_ID", name)
+    assert main.other_app_running() is False
+    exe = tmp_path / f"{name}-old.exe"
+    main.shutil.copyfile(main.Path(main.os.environ["SystemRoot"]) / "System32" / "PING.EXE", exe)
+    proc = main.subprocess.Popen([str(exe), "-n", "30", "127.0.0.1"], stdout=main.subprocess.DEVNULL)
+    try:
+        assert main.other_app_running() is True
+    finally:
+        proc.kill()
+        proc.wait()
 
 
 @pytest.mark.parametrize("working, tried, failed", [
@@ -1075,6 +1317,7 @@ def test_an_installed_older_ffmpeg_is_used_only_until_the_new_one_arrives(
 
     monkeypatch.setattr(FfmpegInstaller, "_download", download)
     monkeypatch.setattr(main.shutil, "disk_usage", lambda p: type("Usage", (), {"free": 10**12}))
+    monkeypatch.setattr(main, "other_app_running", lambda: False)
     monkeypatch.setattr(main, "Settings", lambda: Settings(tmp_path / "cfg.json"))
     instance = main.Api()
     instance._window = _Window()
@@ -1213,7 +1456,7 @@ def test_without_ffmpeg_only_files_that_need_no_merge_are_saved(
     dl = Downloader(on_progress=lambda d: None, on_done=lambda ok, e: done.append((ok, e)))
     dl.run(_cfg(url="https://example.com/v", out_dir=str(tmp_path / "out"), expected_height=height))
     assert len(attempts) == 1 and dl.without_ffmpeg           # 방식을 바꿔 되풀이하지 않는다
-    assert params[0]["ffmpeg_location"] == str(main.ffmpeg_cache_dir())
+    assert params[0]["ffmpeg_location"] == main.NO_FFMPEG
     assert params[0]["postprocessors"] == []
     assert saved == ([picked] if picked else [])
     assert done[0][0] is bool(picked)

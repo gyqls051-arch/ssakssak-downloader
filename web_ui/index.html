@@ -748,7 +748,7 @@ const ERROR_GUIDE = [
   ['rate_limit', /429|too many/i, '짧은 시간에 요청이 많아 사이트가 잠시 막았습니다.', '몇 분 기다린 뒤 다시 시도해 주세요.'],
   ['login', /로그인|멤버십|sign in|log ?in|private/i, '로그인해야 볼 수 있는 영상입니다.', '볼 수 있는 계정이라면 설정에서 브라우저 쿠키 사용을 켠 뒤 다시 시도해 주세요.'],
   ['output', /저장 폴더|디스크|no space|permission denied/i, '저장 폴더에 파일을 쓸 수 없습니다.', '폴더 권한과 남은 공간을 확인하거나 설정에서 다른 폴더를 골라 주세요.'],
-  ['ffmpeg', /ffmpeg/i, '영상을 합치고 변환하는 FFmpeg가 아직 준비되지 않았습니다.', '화면 맨 아래에 다시 받기가 보이면 누르고, 준비가 끝나면 다시 시도해 주세요. 앱을 다시 켜지 않아도 됩니다.'],
+  ['ffmpeg', /ffmpeg/i, '영상을 합치고 변환하는 FFmpeg가 아직 준비되지 않았습니다.', '화면 맨 아래에 다시 받기가 보이면 누르고, 준비가 끝나면 다시 시도해 주세요.'],
   ['busy', /분석 작업이 많|대기 중인 작업이/, '동시에 진행 중인 작업이 많습니다.', '진행 중인 작업이 끝난 뒤 다시 시도해 주세요.'],
   ['expired', /만료/, '분석한 지 오래되어 정보가 만료되었습니다.', '다시 시도를 누르면 새로 분석합니다.'],
   ['forbidden', /403|forbidden/i, '사이트가 다운로드 요청을 거부했습니다.', '잠시 뒤 다시 시도해 주세요. 계속되면 앱 업데이트를 확인해 주세요.'],
@@ -1127,6 +1127,7 @@ function metaFor(j){
     case 'done': {
       const res = j.res ? ' · '+j.res : '';
       const size = j.size ? ' · '+j.size : '';
+      if(j.damaged) return { meta: '⚠ 파일이 손상됐을 수 있음, 다시 받아 주세요' + res + size, color: 'var(--warn)' };
       if(j.compatFailed) return { meta: '⚠ 호환 MP4 변환 실패, 원본 형식으로 저장' + (j.warn ? ' · 요청 화질보다 낮음' : '') + res + size, color: 'var(--warn)' };
       if(j.warn) return { meta: '⚠ 요청 화질보다 낮음' + res + size, color: 'var(--warn)' };
       if(j.withoutFfmpeg) return { meta: '완료 · 표지·제목 정보 없이 저장' + res + size, color: 'var(--green)' };
@@ -1275,9 +1276,9 @@ function dlDone(id, info){
   const j = S.jobs[id]; if(!j) return;
   j.status='done'; j.pct=100; j.speed=0; j.size=(info&&info.size)||''; j.file=(info&&info.file)||'';
   j.res=(info&&info.res)||''; j.warn=!!(info&&info.warn); j.compatFailed=!!(info&&info.compat_failed);
-  j.withoutFfmpeg=!!(info&&info.without_ffmpeg);
+  j.damaged=!!(info&&info.damaged); j.withoutFfmpeg=!!(info&&info.without_ffmpeg);
   renderList(); renderFilters(); renderStatus();
-  toast(j.compatFailed ? '영상은 저장했지만 호환 MP4 변환에 실패했습니다. 재생이 안 되면 다른 플레이어로 열어 주세요' : '다운로드 완료 · ' + j.title);
+  toast(j.damaged ? '영상은 저장했지만 파일이 손상됐을 수 있습니다. 재생해 보고 다시 받아 주세요' : j.compatFailed ? '영상은 저장했지만 호환 MP4 변환에 실패했습니다. 재생이 안 되면 다른 플레이어로 열어 주세요' : '다운로드 완료 · ' + j.title);
 }
 function dlError(id, msg, kind){ const j = S.jobs[id]; if(!j) return; j.status='error'; j.statusText=msg; j.errorKind=kind||''; renderList(); renderFilters(); renderStatus(); }
 function dlCancelled(id){ const j = S.jobs[id]; if(!j) return; j.status='cancelled'; renderList(); renderFilters(); renderStatus(); }

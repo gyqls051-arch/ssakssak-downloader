@@ -35,6 +35,7 @@ import shutil
 import socket
 import ssl
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -199,6 +200,8 @@ FFMPEG_LEGACY_EXECUTABLES = (
     (169953792, "0d6723a630f018591ef4cacab6386bbd3f8996ea638a1b19674e0c5b5a0b8553"),
     (169039360, "6a7f66957267ebe36c087036fa5e3e507c05c3b666416f3b5c2c8ba5de15bf96"),
 )
+# 파일 이름에 쓸 수 없는 글자라 실제로 있을 수 없는 경로다.
+NO_FFMPEG = "<no-verified-ffmpeg>"
 # MP4 호환 변환에 쓰는 H.264 인코더와 시도 순서. LGPL 빌드에는 libx264 가 없다.
 # h264_mf 는 품질값을 빼면 화질이 크게 떨어지고, 프로필은 글자가 아니라 숫자만 받는다.
 MP4_H264_ENCODERS = (
@@ -662,7 +665,8 @@ def _secure_ytdl_class():
                                        get_suitable_downloader)
         from yt_dlp.networking import _urllib as ytdlp_urllib
         from yt_dlp.networking.exceptions import UnsupportedRequest
-        from yt_dlp.postprocessor import EmbedThumbnailPP
+        from yt_dlp.postprocessor import EmbedThumbnailPP, FFmpegExtractAudioPP
+        from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
     except ImportError as exc:
         raise RuntimeError("안전한 yt-dlp 네트워크 transport를 구성할 수 없습니다") from exc
 
@@ -758,6 +762,19 @@ def _secure_ytdl_class():
             return super().process_info(info_dict)
 
         def run_pp(self, pp, infodict):
+            if "__ssak_broken" not in infodict:
+                # 후처리가 파일을 새로 쓰면 잘린 흔적이 사라지므로 받은 직후에 본다.
+                merging = infodict.get("__files_to_merge")
+                problems = {broken_download(Path(p)) for p in
+                            merging or [infodict.get("filepath") or ""]} - {""}
+                # 시간 단위만 깨진 파일은 뒤에서 _ensure_mp4_compatible 이 고쳐 본다.
+                self._ssak_damaged |= "truncated" in problems or bool(merging and problems)
+                infodict["__ssak_broken"] = bool(problems and not merging)
+                if problems:
+                    log.warning("broken download: %s", sorted(problems))
+            if (infodict["__ssak_broken"] and isinstance(pp, FFmpegPostProcessor)
+                    and not isinstance(pp, FFmpegExtractAudioPP)):
+                return infodict             # 원본을 그대로 남긴다
             # MKV 표지는 ffprobe 로 기존 첨부를 확인해야 하는데 앱은 ffmpeg.exe 만 설치한다.
             # 표지만 빼고 영상·메타데이터는 저장한다(MP4·MP3 는 ffprobe 없이 된다).
             if (isinstance(pp, EmbedThumbnailPP)
@@ -815,8 +832,15 @@ def _guarded_youtube_dl(opts: dict, cancel: threading.Event | None = None):
         "external_downloader": {"default": "native"},
         "hls_prefer_native": True,
     })
+    # 확인한 FFmpeg 가 없으면 없는 경로를 준다. 비워 두면 yt-dlp 가 PATH 에서, 캐시 폴더를
+    # 주면 그 안의 거부된 파일을 찾아 자동 보정(비율·m4a 등)에 실행한다.
+    secured["ffmpeg_location"] = secured.get("ffmpeg_location") or NO_FFMPEG
+    if hasattr(yt_dlp, "__path__"):
+        from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
+        FFmpegPostProcessor._ffmpeg_location.set(secured["ffmpeg_location"])
     ydl = _secure_ytdl_class()(secured)
     ydl._ssak_cancel = cancel
+    ydl._ssak_damaged = False
     return ydl
 
 
@@ -900,6 +924,52 @@ def legacy_ffmpeg_path() -> Path:
     """1.11.9 까지 앱이 ffmpeg.exe 를 설치하던 위치."""
     return (Path(os.environ.get("LOCALAPPDATA") or Path.home())
             / APP_ID / "ffmpeg" / "bin" / "ffmpeg.exe")
+
+
+def remove_stale_ffmpeg_parts() -> None:
+    """설치 중에 앱이 꺼져 남은 임시 파일을 지운다. 다른 창이 받는 중일 수 있어 오래된 것만 본다."""
+    root = legacy_ffmpeg_path().parent.parent
+    for pattern in ("ffmpeg-*.zip.part", "bin/ffmpeg-*.part.exe", "*/bin/ffmpeg-*.part.exe"):
+        for path in root.glob(pattern):
+            with contextlib.suppress(OSError):
+                if time.time() - path.stat().st_mtime > 3600:
+                    path.unlink()
+
+
+def other_app_running() -> bool:
+    """이 창 말고 같은 앱이 떠 있는지. 1.10 은 중복 실행을 막지 않고, 다른 윈도우 세션의
+    창은 지금도 막지 못한다. 알아낼 수 없으면 있다고 본다."""
+    if os.name != "nt":
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    class Entry(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                    ("pid", wintypes.DWORD), ("heap", ctypes.c_size_t),
+                    ("module", wintypes.DWORD), ("threads", wintypes.DWORD),
+                    ("parent", wintypes.DWORD), ("priority", wintypes.LONG),
+                    ("flags", wintypes.DWORD), ("name", wintypes.WCHAR * 260)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    for walk in (kernel.Process32FirstW, kernel.Process32NextW):
+        walk.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    snapshot = kernel.CreateToolhelp32Snapshot(2, 0)             # TH32CS_SNAPPROCESS
+    entry = Entry(dwSize=ctypes.sizeof(Entry))
+    if (snapshot in (None, wintypes.HANDLE(-1).value)
+            or not kernel.Process32FirstW(snapshot, ctypes.byref(entry))):
+        return True
+    own = (os.getpid(), os.getppid())        # onefile exe 는 부모도 같은 이름이다
+    try:
+        while True:
+            if entry.name.lower().startswith(APP_ID.lower()) and entry.pid not in own:
+                return True
+            if not kernel.Process32NextW(snapshot, ctypes.byref(entry)):
+                return False
+    finally:
+        kernel.CloseHandle(snapshot)
 
 
 def is_legacy_ffmpeg(path: Path) -> bool:
@@ -1976,6 +2046,108 @@ class HarvestError(RuntimeError):
         self.recovery_dir = recovery_dir
 
 
+@dataclass(frozen=True)
+class Mp4Tracks:
+    seconds: dict[str, float]    # "vide"/"soun" 첫 트랙의 재생 길이. 0 은 모름(조각 MP4)
+    cover: bool
+    bad_timescale: bool          # 주 트랙의 시간 단위(mdhd)가 0 이거나 없음
+    truncated: bool              # 파일이 상자 크기보다 짧게 끝남
+
+
+def _mp4_boxes(f, pos: int, end: int):
+    """[pos, end) 안의 MP4 상자를 (종류, 내용 시작, 끝) 으로 차례로 준다."""
+    while pos + 8 <= end:
+        f.seek(pos)
+        size, kind = struct.unpack(">I4s", f.read(8))
+        head = 8
+        if size == 1:
+            size, head = struct.unpack(">Q", f.read(8))[0], 16
+        elif size == 0:
+            size = end - pos
+        if size < head:
+            return
+        yield kind, pos + head, pos + size
+        pos += size
+
+
+def read_mp4_tracks(path: Path) -> Mp4Tracks | None:
+    """주 영상·소리 트랙의 길이와 시간 단위를 MP4 구조에서 직접 읽는다. MP4 가 아니면 None.
+
+    ffmpeg 경고 글로는 표지와 주 트랙을 구분할 수 없고, 잘린 파일도 정상으로 보인다."""
+    try:
+        end = path.stat().st_size
+        with open(path, "rb") as f:
+            top = list(_mp4_boxes(f, 0, end))
+            start, stop = next((a, b) for kind, a, b in top if kind == b"moov")
+            f.seek(start)
+            moov = f.read(stop - start)
+        m = io.BytesIO(moov)
+
+        def number(at: int, v0: int, v1: int, wide: str) -> int:
+            """FullBox 안의 값. 버전 1 은 앞의 시각 두 칸이 8바이트다."""
+            fmt, offset = (wide, v1) if moov[at] else (">I", v0)
+            return struct.unpack_from(fmt, moov, at + offset)[0]
+
+        scale, seconds, bad = 0, {}, False
+        for kind, a, b in _mp4_boxes(m, 0, len(moov)):
+            if kind == b"mvhd":
+                scale = number(a, 12, 20, ">I")
+            if kind != b"trak":
+                continue
+            trak = {k: (x, y) for k, x, y in _mp4_boxes(m, a, b)}
+            mdia = {k: x for k, x, _ in _mp4_boxes(m, *trak[b"mdia"])}
+            name = moov[mdia[b"hdlr"] + 8:mdia[b"hdlr"] + 12].decode("latin-1")
+            if name not in ("vide", "soun") or name in seconds:
+                continue
+            bad |= b"mdhd" not in mdia or number(mdia[b"mdhd"], 12, 20, ">I") == 0
+            length = number(trak[b"tkhd"][0], 20, 28, ">Q")
+            known = scale and length not in (0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF)
+            seconds[name] = length / scale if known else 0.0
+        if not seconds:
+            return None
+        tags = moov.rfind(b"ilst")
+        return Mp4Tracks(seconds, tags >= 0 and b"covr" in moov[tags:], bad, any(
+            b > end and kind in (b"moov", b"mdat", b"moof") for kind, _, b in top))
+    except (OSError, struct.error, IndexError, KeyError, StopIteration):
+        return None
+
+
+def broken_download(path: Path) -> str:
+    """방금 받은 파일이 잘렸으면 "truncated", MP4 시간 단위가 깨졌으면 "timescale"."""
+    tracks = read_mp4_tracks(path)
+    if tracks is not None:
+        return "truncated" if tracks.truncated else "timescale" if tracks.bad_timescale else ""
+    try:
+        with open(path, "rb") as f:      # WebM: 첫 상자(EBML) 다음의 Segment 크기를 견준다
+            for magic in (b"\x1a\x45\xdf\xa3", b"\x18\x53\x80\x67"):
+                if f.read(4) != magic:
+                    return ""
+                first = f.read(1)[0]
+                width = 9 - first.bit_length()
+                size = int.from_bytes(bytes([first]) + f.read(width - 1)) - (1 << 7 * width)
+                if size == (1 << 7 * width) - 1:         # 크기를 적지 않은 파일
+                    return ""
+                f.seek(size, os.SEEK_CUR)
+            return "truncated" if f.tell() > path.stat().st_size else ""
+    except (OSError, IndexError, ValueError):
+        return ""
+
+
+def mp4_conversion_problem(source: Mp4Tracks | None, result: Mp4Tracks | None) -> str:
+    """변환 결과가 원본과 다르면 이유, 같으면 빈 문자열."""
+    if source is None:                   # MP4 구조가 아닌 원본은 견줄 값이 없다
+        return ""
+    if result is None:
+        return "결과를 읽을 수 없음"
+    if set(source.seconds) != set(result.seconds) or source.cover != result.cover:
+        return f"트랙이 다름 {source} -> {result}"
+    for name, before in source.seconds.items():
+        # 소리 앞뒤 채움과 마지막 화면 길이 때문에 조금은 다를 수 있다.
+        if before and abs(before - result.seconds[name]) > 0.5:
+            return f"길이가 다름 {name} {before:.2f}초 -> {result.seconds[name]:.2f}초"
+    return ""
+
+
 class FfmpegNeededError(RuntimeError):
     """FFmpeg 없이는 받을 수 없는 영상. 방식을 바꿔 다시 시도해도 같다."""
 
@@ -2041,6 +2213,8 @@ class Downloader:
         self.error_kind: str | None = None
         # MP4 호환 변환이 모두 실패해 원본 그대로 저장했는지. 완료 항목에 표시한다.
         self.compat_failed = False
+        # 받은 파일이 잘렸거나 길이 정보가 깨졌는지. 원본 그대로 저장하고 알린다.
+        self.damaged = False
         # FFmpeg 없이 받아 표지·제목 정보를 넣지 못했는지. 완료 항목에 표시한다.
         self.without_ffmpeg = False
 
@@ -2352,7 +2526,7 @@ class Downloader:
     @staticmethod
     def _inspect_mp4_streams(ffmpeg_exe: Path,
                              media: Path) -> tuple[str, str, str, bool]:
-        """ffmpeg -i 출력에서 주 비디오·오디오 코덱과 timescale 경고를 추출한다."""
+        """주 비디오·오디오 코덱과, 주 트랙의 시간 단위가 깨졌는지를 읽는다."""
         try:
             res = subprocess.run(
                 [str(ffmpeg_exe), "-hide_banner", "-i", str(media)],
@@ -2367,11 +2541,9 @@ class Downloader:
         vcodec = ""
         acodec = ""
         audio_line = ""
-        covers = 0
         for line in stderr.splitlines():
             if "Stream #" not in line:
                 continue
-            covers += ": Video:" in line and "(attached pic)" in line
             if ": Video:" in line and "(attached pic)" not in line and not vcodec:
                 m = re.search(r":\s*Video:\s*([A-Za-z0-9_]+)", line)
                 if m:
@@ -2381,15 +2553,15 @@ class Downloader:
                 if m:
                     acodec = m.group(1).lower()
                     audio_line = line
-        # 표지도 길이가 없는 트랙이라 정상 파일에서 같은 경고가 표지 수만큼 나온다.
-        has_ts_warn = stderr.lower().count("timescale not set") > covers
-        return vcodec, acodec, audio_line, has_ts_warn
+        tracks = read_mp4_tracks(media)
+        return vcodec, acodec, audio_line, bool(tracks and tracks.bad_timescale)
 
     def _ensure_mp4_compatible(self, cfg: DownloadConfig) -> None:
         """MP4(호환성 우선)에서 비-H.264(VP9/AV1/HEVC)나 깨진 트랙을 표준 H.264+AAC로 맞춘다.
 
-        인코더를 순서대로 시도하고, 모두 실패하면 원본을 남기고 compat_failed 로 알린다."""
-        self.compat_failed = False
+        인코더를 순서대로 시도하고, 모두 실패하면 원본을 남기고 compat_failed 로 알린다.
+        원본이 손상됐거나 결과의 길이·트랙이 원본과 다를 때도 원본을 남기고 damaged 로 알린다."""
+        self.compat_failed = self.damaged = False
         if cfg.is_audio_only or cfg.container != "mp4" or not cfg.ffmpeg_dir or not self._tmpdir:
             return
         ffmpeg_name = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
@@ -2407,12 +2579,23 @@ class Downloader:
             and not p.stem.lower().endswith(".temp")
             and ".part-" not in p.name.lower()
         )
+        damaged: set[Path] = set()
         attempts = [(media, 0) for media in candidates]
         for media, encoder in attempts:     # 실패한 파일은 다음 인코더로 목록 끝에 다시 넣는다
             self._raise_if_cancelled()
+            source = read_mp4_tracks(media)
+            if source is not None and source.truncated:
+                log.warning("downloaded mp4 is truncated; kept as is")
+                damaged.add(media)
+                self.compat_failed = self.damaged = True
+                continue
             vcodec, acodec, audio_line, has_ts_warn = self._inspect_mp4_streams(
                 ffmpeg_exe, media)
             if not vcodec:
+                if not acodec and source is None:       # 영상도 소리도 읽히지 않는 파일
+                    log.warning("downloaded mp4 is unreadable; kept as is")
+                    damaged.add(media)
+                    self.compat_failed = self.damaged = True
                 continue
             need_video = vcodec != "h264"
             need_audio = bool(acodec and (acodec != "aac" or "he-aac" in audio_line.lower()))
@@ -2441,12 +2624,19 @@ class Downloader:
                     cmd += ["-c:a", "copy"]
             cmd += ["-movflags", "+faststart", str(tmp_conv)]
             proc: subprocess.Popen | None = None
+            reader: threading.Thread | None = None
+            errors: deque[bytes] = deque(maxlen=4)
             try:
                 proc = subprocess.Popen(
                     cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
+                if proc.stderr is not None:     # 읽지 않으면 파이프가 차서 ffmpeg 가 멈춘다
+                    reader = threading.Thread(
+                        target=lambda out, keep: keep.extend(iter(lambda: out.read(4096), b"")),
+                        args=(proc.stderr, errors), daemon=True)
+                    reader.start()
                 while proc.poll() is None:
                     if self._cancel_event.is_set():
                         with contextlib.suppress(Exception):
@@ -2456,14 +2646,21 @@ class Downloader:
                             proc.kill()
                         raise yt_dlp.utils.DownloadCancelled()
                     time.sleep(0.2)
-                if (proc.returncode == 0 and tmp_conv.is_file()
-                        and tmp_conv.stat().st_size > 0):
+                if reader is not None:
+                    reader.join(timeout=5)
+                written = (proc.returncode == 0 and tmp_conv.is_file()
+                           and tmp_conv.stat().st_size > 0)
+                problem = (mp4_conversion_problem(source, read_mp4_tracks(tmp_conv))
+                           if written else "")
+                if written and not problem:
                     FfmpegInstaller._replace_with_retry(tmp_conv, media)
-                else:
-                    err_bytes = proc.stderr.read() if proc.stderr else b""
+                # 앞 인코더만 잘못 만들었을 수 있어 파일마다 마지막 시도로 판단한다.
+                (damaged.add if problem else damaged.discard)(media)
+                self.damaged = bool(damaged)
+                if not written or problem:
                     log.warning("mp4 compatibility conversion failed (encoder=%s, code=%s): %s",
                                 encoder, proc.returncode,
-                                err_bytes.decode("utf-8", "replace")[:200])
+                                problem or b"".join(errors).decode("utf-8", "replace")[-400:])
                     if need_video and encoder + 1 < len(MP4_H264_ENCODERS):
                         attempts.append((media, encoder + 1))
                     else:
@@ -2472,6 +2669,8 @@ class Downloader:
                 log.warning("mp4 compatibility conversion failed", exc_info=True)
                 self.compat_failed = True
             finally:
+                if reader is not None:
+                    reader.join(timeout=5)
                 if proc is not None and proc.stderr is not None:
                     with contextlib.suppress(Exception):
                         proc.stderr.close()
@@ -2506,9 +2705,7 @@ class Downloader:
     def _without_ffmpeg(self, cfg: DownloadConfig, base: dict,
                         plan: list[tuple[str, dict]]) -> tuple[dict, list[tuple[str, dict]]]:
         """FFmpeg 가 없을 때의 옵션: 바로 받을 수 있는 파일만, 후처리 없이."""
-        base = {**base, "postprocessors": [], "writethumbnail": False,
-                # 지정하지 않으면 yt-dlp 가 PATH 의 확인되지 않은 ffmpeg 를 쓴다.
-                "ffmpeg_location": str(ffmpeg_cache_dir())}
+        base = {**base, "postprocessors": [], "writethumbnail": False}
         pick = functools.partial(self._direct_format, cfg)
         return base, [(label, {**extra, "format": pick}) for label, extra in plan
                       if extra["format"] == cfg.format_str]      # 화질을 낮추는 시도는 뺀다
@@ -2538,6 +2735,7 @@ class Downloader:
                 with _guarded_youtube_dl({**base, **extra}) as ydl:
                     ydl.download([cfg.url])
                 self._ensure_mp4_compatible(cfg)
+                self.damaged |= getattr(ydl, "_ssak_damaged", False)
                 self._harvest(cfg.out_dir)
                 self._on_done(True, None)
                 return
@@ -3366,6 +3564,7 @@ class FfmpegInstaller:
             if not self._smoke_test(tmp_exe):
                 # 해시는 맞는데 실행이 안 되면 보안 프로그램이 막은 것이다.
                 raise PermissionError("ffmpeg 실행 확인에 실패했습니다")
+            self._set_aside_unknown(target, asset)
             self._replace_with_retry(tmp_exe, target)
             tmp_exe = None
         except Exception as e:
@@ -3381,6 +3580,18 @@ class FfmpegInstaller:
 
         on_progress(FfmpegProgress(stage="done", pct=100.0, message="설치 완료"))
         return True
+
+    @classmethod
+    def _set_aside_unknown(cls, target: Path, asset: FfmpegAsset) -> None:
+        """앱이 설치한 파일이 아니면 덮어쓰지 않고 실행되지 않는 이름으로 바꿔 남긴다."""
+        if not os.path.lexists(target) or is_legacy_ffmpeg(target):
+            return
+        with contextlib.suppress(OSError, RuntimeError):
+            cls._verify_executable(target, asset.executable_sha256, asset.executable_size)
+            return
+        kept = target.with_name(f"ffmpeg.exe.unknown-{time.time_ns()}")
+        os.rename(target, kept)
+        log.warning("unknown ffmpeg kept as %s", kept.name)
 
     def _download(self, asset: FfmpegAsset, dest: Path,
                   on_progress: Callable[[FfmpegProgress], None]) -> None:
@@ -4525,6 +4736,7 @@ class Api:
         self._js_call("dlDone", jid, {
             "size": size, "file": fname, "res": res, "warn": warn,
             "compat_failed": bool(getattr(dl, "compat_failed", False)),
+            "damaged": bool(getattr(dl, "damaged", False)),
             "without_ffmpeg": bool(getattr(dl, "without_ffmpeg", False))})
 
     def _on_done(self, jid: str, ok: bool, err: str | None) -> None:
@@ -4554,6 +4766,7 @@ class Api:
         """WebView 시작 콜백. 종료 시 추적할 background 작업만 시작한다."""
         self._start_background("publisher-updater", self._automatic_update_loop)
         self._start_ffmpeg_install()
+        self._start_background("ffmpeg-parts", remove_stale_ffmpeg_parts)
         self._start_background("ffmpeg-cleanup", self._remove_legacy_ffmpeg)
         # 클립보드 자동 감지는 두지 않는다 — 사용자가 링크 칸에 '붙여넣을 때만'
         # 팝업이 뜨게 한다(복사만 해도 자동으로 뜨는 동작 제거).
@@ -4750,7 +4963,7 @@ class Api:
             # 새 폴더로 바뀐 뒤에 시작하는 작업은 예전 파일을 쓰지 않는다.
             if self._active or self._ffmpeg_dir != str(ffmpeg_cache_dir()):
                 return
-        if not is_legacy_ffmpeg(path):
+        if not is_legacy_ffmpeg(path) or other_app_running():
             return
         try:
             path.unlink()
