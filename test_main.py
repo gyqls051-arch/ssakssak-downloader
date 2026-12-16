@@ -3440,3 +3440,50 @@ def test_node_version_probe_uses_a_sanitized_environment(monkeypatch, tmp_path):
     assert main.pot_node_version() == (22, 19, 0)
     assert "NODE_OPTIONS" not in seen["env"]
     assert seen["shell"] is False
+
+
+# ── 문제 보내기 ──
+
+import re
+import urllib.parse
+from pathlib import Path
+
+REPORT_SECRET = ("ERROR: [youtube] abc: HTTP Error 403: Forbidden https://youtu.be/abc?token=abcdef123456\n"
+                 "OSError: [WinError 5] 액세스가 거부되었습니다: 'C:\\Users\\minsu\\Downloads\\내 비밀 영상.mp4' minsu@example.com")
+
+
+def _report_values(url):
+    base, _, fragment = url.partition("#")
+    assert base == "https://www.ssakkimchi.com/report.html"
+    return dict(urllib.parse.parse_qsl(fragment)), fragment
+
+
+def test_report_url_has_no_personal_data():
+    values, _ = _report_values(main.build_report_url("forbidden", REPORT_SECRET, "Windows 11 build 26200"))
+    assert set(values) == {"v", "app", "av", "os", "kind", "err"}
+    assert (values["app"], values["av"], values["kind"]) == ("video-downloader", main.APP_VERSION, "download")
+    assert values["err"] == "사이트가 요청을 거부함 / HTTP Error 403, WinError 5"
+    # 모르는 종류(설정의 단추)는 원문을 아예 보지 않는다
+    values, _ = _report_values(main.build_report_url("minsu", REPORT_SECRET, "Windows 11"))
+    assert values["kind"] == "other" and "err" not in values
+
+
+def test_report_url_length_limits():
+    values, fragment = _report_values(main.build_report_url("network", "Errno 1 " * 5000, "W" * 200))
+    assert len(fragment) <= 1600 and len(values["os"]) == 80 and values["err"] == "인터넷 연결 실패 / Errno 1"
+
+
+def test_report_kinds_cover_the_screen_guide():
+    html = (Path(main.__file__).parent / "web_ui" / "index.html").read_text(encoding="utf-8")
+    guide = html[html.index("const ERROR_GUIDE = ["):html.index("const APP_UPDATE_ERROR_KINDS")]
+    assert set(re.findall(r"^  \['(\w+)'", guide, re.M)) == set(main.REPORT_ERRORS)
+
+
+@pytest.mark.parametrize("opened", [True, False])
+def test_report_problem_opens_or_returns_copy_text(monkeypatch, opened):
+    seen = []
+    monkeypatch.setattr(main.webbrowser, "open", lambda url: seen.append(url) or opened)
+    result = main.Api.report_problem(None, "network", "timed out")
+    assert len(seen) == 1 and result["ok"] is opened
+    if not opened:
+        assert seen[0] in result["copy"]

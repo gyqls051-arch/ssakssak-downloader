@@ -917,6 +917,51 @@ def safe_open_url(url: str | None) -> bool:
     return True
 
 
+# ── 문제 보내기 ──
+# 앱은 아무것도 보내지 않고 이 페이지를 기본 브라우저로 열 뿐이다. 값은 '#' 뒤에만 넣는다.
+# 오류 문구는 아래에 정해 둔 글과 오류 번호만 넣는다. 원문(파일 이름·경로·영상 주소가 섞인다)은 넣지 않는다.
+REPORT_URL = "https://www.ssakkimchi.com/report.html"
+# 화면의 오류 종류(ERROR_GUIDE) → (신고 종류, 정해 둔 글)
+REPORT_ERRORS = {
+    "quality": ("download", "고른 화질 없음"),
+    "cookie_locked": ("download", "브라우저 쿠키를 읽지 못함"),
+    "drm": ("download", "복사 방지 영상"),
+    "url": ("download", "지원하지 않는 주소"),
+    "bot_check": ("download", "자동 접속 확인에 막힘"),
+    "rate_limit": ("download", "요청이 많아 막힘"),
+    "login": ("download", "로그인이 필요함"),
+    "output": ("file-access", "저장 폴더에 쓰지 못함"),
+    "ffmpeg": ("conversion", "FFmpeg 준비 안 됨"),
+    "busy": ("other", "진행 중인 작업이 많음"),
+    "expired": ("download", "분석 정보 만료"),
+    "forbidden": ("download", "사이트가 요청을 거부함"),
+    "unavailable": ("download", "볼 수 없는 영상"),
+    "network": ("network", "인터넷 연결 실패"),
+    "unknown": ("download", "알 수 없는 다운로드 오류"),
+}
+_REPORT_CODES = re.compile(r"\b(?:HTTP Error [1-5]\d\d|WinError \d{1,5}|Errno \d{1,3})\b")
+
+
+def report_windows_version() -> str:
+    if os.name != "nt":
+        return "모름"
+    build = sys.getwindowsversion().build
+    return f"Windows {11 if build >= 22000 else 10} build {build}"
+
+
+def build_report_url(error_kind: str = "", detail: str = "", os_version: str = "") -> str:
+    kind, phrase = REPORT_ERRORS.get(error_kind, ("other", ""))
+    codes = list(dict.fromkeys(_REPORT_CODES.findall(detail)))[:3] if phrase else []
+    params = {"v": "1", "app": "video-downloader", "av": APP_VERSION,
+              "os": (os_version or report_windows_version())[:80], "kind": kind}
+    error = " / ".join(filter(None, [phrase, ", ".join(codes)]))[:600]
+    while True:
+        fragment = urllib.parse.urlencode({**params, "err": error})
+        if len(fragment) <= 1600 or not error:
+            return f"{REPORT_URL}#{fragment}"
+        error = error[:-1]
+
+
 def ffmpeg_cache_dir() -> Path:
     """자동 설치된 ffmpeg.exe 가 저장되는 위치. 릴리스마다 폴더를 나눠, 예전 파일로
     합치는 중에도 새 파일을 받을 수 있게 한다."""
@@ -5790,6 +5835,20 @@ class Api:
 
     def open_url(self, url: str) -> None:
         safe_open_url(url)
+
+    def report_problem(self, error_kind: str = "", detail: str = "") -> dict:
+        """문제 보내기 페이지를 브라우저로 연다. 못 열면 화면이 복사할 내용을 돌려준다."""
+        url = build_report_url(str(error_kind), str(detail))
+        try:
+            if webbrowser.open(url):
+                return {"ok": True}
+        except (webbrowser.Error, OSError):
+            pass
+        log.warning("report page open failed")
+        values = dict(urllib.parse.parse_qsl(url.partition("#")[2]))
+        return {"ok": False, "copy": (
+            f"싹싹김치 문제 신고\n앱: 싹싹다운로더\n버전: {APP_VERSION}\nWindows: {values['os']}\n"
+            f"오류 내용: {values.get('err') or '(비어 있음)'}\n\n나중에 열 주소:\n{url}")}
 
     def open_promo(self) -> None:
         open_promo_url(PROMO_URL)

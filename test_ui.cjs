@@ -534,3 +534,18 @@ test('no impossible legacy smart-mode localStorage migration is attempted',()=>{
  // v1.11.9는 ssk_smart를 썼지만 pywebview의 private_mode=True 기본값 때문에 실행 사이에 보존되지 않는다.
  assert.doesNotMatch(script,/ssk_smart|migrate_legacy_smart_mode/);
 });
+
+// ---------------- 문제 보내기 ----------------
+test('report button sends the error kind, and says what to do when the browser fails',async()=>{
+ const ui=await open({report_problem:async()=>({ok:true})},{smart:true});
+ ui.ctx.addJob('x','실패한 작업','','MP4','https://e.com/9');ui.ctx.dlError('x','HTTP Error 429','rate_limit');ui.ctx.showJobError('x');
+ await ui.ids.mErrReport.click();
+ assert.deepEqual(ui.calls.filter(c=>c[0]==='report_problem'),[['report_problem','rate_limit','HTTP Error 429']]);
+ assert.equal(ui.toast(),'');
+ await ui.ctx.reportProblem();
+ assert.deepEqual(ui.calls.filter(c=>c[0]==='report_problem')[1],['report_problem','','']);
+ const broken=await open({report_problem:async()=>({ok:false,copy:'x'})});
+ await broken.ctx.reportProblem();
+ assert.match(broken.toast(),/열지 못했습니다/);
+ assert.equal((html.match(/>문제 보내기</g)||[]).length,2);
+});
