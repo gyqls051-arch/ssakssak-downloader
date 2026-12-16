@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 import maintenance as m
 import publisher_update as trust
+import release_gate
 
 
 class PublishRecoveryTests(unittest.TestCase):
@@ -24,8 +25,9 @@ class PublishRecoveryTests(unittest.TestCase):
                 calls.append(args)
                 if any('/releases?' in a for a in args):return json.dumps([record] if existing else []).encode()
                 return json.dumps(record).encode()
-            with patch.object(m,'ROOT',root),patch.object(m.subprocess,'check_output',side_effect=api),patch.object(m,'run') as mutate,patch.object(m,'update_channel') as channel,patch.object(trust,'verify_manifest',return_value=release),patch.object(trust,'verify_file'):
+            with patch.object(m,'ROOT',root),patch.object(m.subprocess,'check_output',side_effect=api),patch.object(m,'run') as mutate,patch.object(m,'update_channel') as channel,patch.object(trust,'verify_manifest',return_value=release),patch.object(trust,'verify_file'),patch.object(release_gate,'publication_failures',return_value=[]),patch.object(m,'require_mirrored_sources') as sources:
                 m.publish()
+            sources.assert_called_once_with()               # 공개된 미러만 인정한다
             posts=[c for c in calls if 'POST' in c]
             self.assertEqual(len(posts),0 if existing else 1)
             self.assertEqual(mutate.call_args.args[0:5],('gh','api','-X','PATCH','repos/'+m.REPO+'/releases/423150362'))
@@ -39,6 +41,152 @@ class PublishRecoveryTests(unittest.TestCase):
         with patch.object(m.subprocess,'check_output',return_value=json.dumps({'jobs':[{'name':'build','conclusion':'success'},{'name':'sign','conclusion':'success'},{'name':'transition','conclusion':'failure'}]})),patch.object(m,'publish') as publish:
             with self.assertRaises(ValueError):m.resume_publish('40162322536')
             publish.assert_not_called()
+
+
+class OpenReleaseItemsTests(unittest.TestCase):
+    """B2(FFmpeg 대응 소스)·M3(기본 브랜치 workflow) 가 남아 있으면 새 판을 내지 않는다."""
+    blocked=patch.object(release_gate,'publication_failures',return_value=['B2: open'])
+
+    def test_publish_stops_before_any_github_call(self):
+        with self.blocked,patch.object(m.subprocess,'check_output') as output,patch.object(m,'run') as run:
+            with self.assertRaises((RuntimeError,ValueError)):m.publish()
+            output.assert_not_called();run.assert_not_called()
+
+    def test_prepare_skips_the_candidate_but_keeps_the_schedule_alive(self):
+        with TemporaryDirectory() as temporary,self.blocked,patch.object(m.subprocess,'check_output',return_value='a'*40+'\n'),patch.object(m,'run') as run,patch.object(m,'api') as pypi:
+            output=Path(temporary)/'out'
+            with patch.dict(m.os.environ,{'GITHUB_OUTPUT':str(output)}):
+                m.prepare()
+                self.assertEqual(output.read_text(),'build=false\nsha='+'a'*40+'\nversion=\n')
+                with self.assertRaises(RuntimeError):m.prepare(force=True)
+            run.assert_not_called();pypi.assert_not_called()
+
+    def test_mirror_must_serve_the_pinned_source(self):
+        with TemporaryDirectory() as temporary:
+            pin=Path(temporary)/'sources.json';good={'name':'src.tar.xz','size':5,'digest':'sha256:'+'a'*64}
+            pin.write_text(json.dumps({'asset':'src.tar.xz','size':5,'sha256':'a'*64}))
+            other={'id':1,'tag_name':'v1.0','draft':False,'assets':[good]}
+            for assets,draft,ok in (([good],False,True),([],False,False),([{**good,'size':6}],False,False),([{**good,'digest':None}],False,False),([good],True,False)):
+                listing='\n'.join(map(json.dumps,[other,{'id':2,'tag_name':'ffmpeg-mirror','draft':draft,'assets':assets}]))
+                with patch.object(release_gate,'FFMPEG_SOURCES',pin),patch.object(m.subprocess,'check_output',return_value=listing):
+                    if ok:m.require_mirrored_sources()
+                    else:
+                        with self.assertRaises(ValueError):m.require_mirrored_sources()
+                    if draft:m.require_mirrored_sources(draft_ok=True)
+
+
+class SourceBeforeBinaryTests(unittest.TestCase):
+    """FFmpeg 바이너리는 별도의 대응 소스가 미러에 확인된 뒤에만 공개된다."""
+    def setUp(self):
+        temporary=TemporaryDirectory();self.addCleanup(temporary.cleanup);self.root=Path(temporary.name)
+        self.folder=self.root/'build/ffmpeg-mirror';self.folder.mkdir(parents=True)
+        self.binary,self.source=b'ffmpeg binary zip',b'ffmpeg source archive'
+        digest=lambda raw:hashlib.sha256(raw).hexdigest()
+        (self.folder/'ff.zip').write_bytes(self.binary)
+        (self.root/'main.py').write_text('FFMPEG_RELEASE_TAG = "ffmpeg-mirror"\nFFMPEG_UPSTREAM_TAG = "up"\nFFMPEG_ASSET_NAME = "ff.zip"\n'
+            f'FFMPEG_ARCHIVE_SIZE = {len(self.binary)}\nFFMPEG_ARCHIVE_SHA256 = "{digest(self.binary)}"\n',encoding='utf-8')
+        self.pin={'asset':'src.tar.xz','size':len(self.source),'sha256':digest(self.source),'binary_sha256':digest(self.binary)}
+        self.pin_file=self.root/'sources.json';self.write_pin()
+        self.releases=[];self.calls=[]
+        def asset(path):return {'name':path.name,'size':path.stat().st_size,'digest':'sha256:'+digest(path.read_bytes())}
+        def run(*args,**kwargs):                       # 원격 쓰기는 모두 기억 속 릴리스에만 한다
+            self.calls.append(args)
+            if args[:3]==('gh','release','create'):self.releases.append({'id':9,'tag_name':args[3],'draft':'--draft' in args,'assets':[]})
+            elif args[:3]==('gh','release','upload'):self.releases[-1]['assets'].append(asset(Path(args[4])))
+            elif 'PATCH' in args:self.assertIn('repos/'+m.REPO+'/releases/9',args);self.releases[-1]['draft']=False
+            else:self.fail(args)
+        def output(args,**kwargs):return 'c'*40 if args[0]=='git' else '\n'.join(map(json.dumps,self.releases))
+        for target in (patch.object(m,'ROOT',self.root),patch.object(release_gate,'ROOT',self.root),patch.object(release_gate,'FFMPEG_SOURCES',self.pin_file),
+                       patch.dict(m.os.environ,{'GITHUB_ACTIONS':'','GITHUB_OUTPUT':''}),patch.object(m,'run',side_effect=run),patch.object(m.subprocess,'check_output',side_effect=output),
+                       patch.object(m.urllib.request,'urlretrieve',side_effect=AssertionError('network')),patch.object(m,'api',side_effect=AssertionError('candidate'))):
+            target.start();self.addCleanup(target.stop)
+        self.assets={'source':{'name':'src.tar.xz','size':len(self.source),'digest':'sha256:'+digest(self.source)},
+                     'binary':{'name':'ff.zip','size':len(self.binary),'digest':'sha256:'+digest(self.binary)}}
+
+    def write_pin(self,**change):self.pin_file.write_text(json.dumps({**self.pin,**change}))
+
+    def mirror_holds(self,*names,draft=False):self.releases[:]=[{'id':9,'tag_name':'ffmpeg-mirror','draft':draft,'assets':[self.assets[n] for n in names]}]
+
+    def test_a_pin_to_the_binary_itself_is_refused_by_both_checks(self):
+        self.mirror_holds('binary')
+        self.write_pin(asset='ff.zip',size=len(self.binary),sha256=self.pin['binary_sha256'])
+        self.assertEqual([f[:2] for f in release_gate.publication_failures({})],['B2'])
+        with self.assertRaisesRegex(ValueError,'binary itself'):m.require_mirrored_sources()
+        with self.assertRaises(RuntimeError):m.mirror()
+        for change in ({'asset':'FF.zip'},{'sha256':self.pin['binary_sha256']}):      # 이름만 · 내용만 같아도
+            self.write_pin(**change)
+            self.assertEqual([f[:2] for f in release_gate.publication_failures({})],['B2'])
+            with self.assertRaisesRegex(ValueError,'binary itself'):m.require_mirrored_sources()
+        self.assertEqual(self.calls,[])
+
+    def test_the_binary_is_never_uploaded_without_its_source(self):
+        for state in (lambda:None,lambda:self.mirror_holds(),lambda:self.mirror_holds('binary'),lambda:self.mirror_holds(draft=True)):
+            self.releases.clear();state()
+            with self.assertRaises(ValueError):m.mirror()
+            self.assertEqual(self.calls,[])
+        self.pin_file.unlink()
+        with self.assertRaises(RuntimeError):m.mirror()
+        self.assertEqual(self.calls,[])
+
+    def test_no_candidate_until_the_source_is_uploaded(self):
+        self.mirror_holds('binary')
+        m.prepare()                                                  # 예약 실행은 채널 갱신만 남긴다
+        with self.assertRaises(RuntimeError):m.prepare(force=True)
+        self.assertEqual(self.calls,[])
+        for draft in (False,True):                                   # 소스가 있으면 후보 단계로 넘어간다
+            self.mirror_holds('source',draft=draft)
+            (self.root/'requirements-release-win.lock').write_text('yt-dlp==2026.1.1 --hash=x')
+            (self.root/'main.py').write_text((self.root/'main.py').read_text()+'APP_VERSION = "1.0.0"\n')
+            with self.assertRaisesRegex(AssertionError,'candidate'):m.prepare()
+
+    def test_a_new_mirror_is_published_only_with_both_files(self):
+        (self.folder/'src.tar.xz').write_bytes(self.source)
+        m.mirror()
+        self.assertIn('--draft',self.calls[0])
+        self.assertEqual([c[4] if c[2]=='upload' else c[2] for c in self.calls],
+                         ['create',str(self.folder/'src.tar.xz'),str(self.folder/'ff.zip'),'-X'])
+        self.assertFalse(self.releases[0]['draft']);self.assertEqual(len(self.releases[0]['assets']),2)
+        self.calls.clear();m.mirror();self.assertEqual(self.calls,[])  # 두 번 돌아도 다시 쓰지 않는다
+
+    def test_a_staged_draft_gets_the_binary_and_is_then_published(self):
+        self.mirror_holds('source',draft=True);m.mirror()
+        self.assertEqual([c[2] for c in self.calls],['upload','-X']);self.assertFalse(self.releases[0]['draft'])
+
+    def test_an_upload_that_arrives_broken_stays_private(self):
+        self.mirror_holds('source',draft=True)
+        broken=lambda *args,**kwargs:(self.calls.append(args),self.releases[0]['assets'].append({**self.assets['binary'],'digest':'sha256:'+'0'*64}))
+        with patch.object(m,'run',side_effect=broken),self.assertRaises(ValueError):m.mirror()
+        self.assertTrue(self.releases[0]['draft']);self.assertEqual(len(self.calls),1)
+
+
+class VersionBumpTests(unittest.TestCase):
+    """다음 자동 증분 뒤에도 홈페이지의 모든 링크가 새 버전을 가리킨다."""
+    def failures(self,change=lambda name,text:text):
+        old=release_gate.load_metadata().app_version;parts=old.split('.');new='.'.join(parts[:-1]+[str(int(parts[-1])+1)])
+        original=release_gate._read
+        def read(path):
+            name=path.relative_to(release_gate.ROOT).as_posix();text=original(path)
+            return change(name,m.bump_version(name,text,old,new)) if name in m.VERSIONED_FILES else text
+        with patch.object(release_gate,'_read',side_effect=read):
+            metadata,failures=release_gate.static_failures(unsigned=True)
+        self.assertEqual(metadata.app_version,new)
+        return old,new,failures
+
+    def test_next_patch_version_passes_the_gate(self):
+        self.assertEqual(self.failures()[2],[])
+
+    def test_each_stale_web_link_is_rejected(self):
+        old,new,_=self.failures()
+        for link in ('/releases/download/v%s/','/releases/tag/v%s"','/blob/v%s/docs/PRIVACY.md','/blob/v%s/docs/EULA.txt','/blob/v%s/docs/THIRD-PARTY-NOTICES.md'):
+            def stale(name,text):
+                if name!='web/index.html':return text
+                self.assertIn(link%new,text);return text.replace(link%new,link%old)
+            self.assertTrue(any('web/index.html' in f for f in self.failures(stale)[2]),link)
+
+    def test_only_the_whole_version_is_replaced(self):
+        text='/releases/tag/v1.11.9" /blob/v1.11.9/a /tag/v1.11.90 /tag/v1.11.9.1 Setup-v1.11.9.exe'
+        self.assertEqual(m.bump_version('web/index.html',text,'1.11.9','1.11.10'),
+                         '/releases/tag/v1.11.10" /blob/v1.11.10/a /tag/v1.11.90 /tag/v1.11.9.1 Setup-v1.11.10.exe')
 
 
 if __name__=='__main__':unittest.main()

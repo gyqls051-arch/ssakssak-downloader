@@ -77,7 +77,7 @@ build_installer.bat
 7. 최종 Setup의 canonical 이름·서명자·timestamp·ProductVersion 재검증
 8. `dist`의 실행 파일이 canonical Setup 하나뿐인지 확인
 
-공식 결과는 `dist/SsakSsakKimchiDownloader-Setup-v{version}.exe` 하나입니다. `build/app/*.exe`와 `potprovider/`는 업로드 금지입니다. yt-dlp는 signed app 내부에만 존재하며 별도 writable `engine/`을 만들거나 설치하지 않습니다.
+공식 결과는 `dist/SsakSsakKimchiDownloader-Setup-v{version}.exe` 하나입니다(자동 유지보수 릴리스는 홈페이지 고정 주소용으로 같은 바이트를 `SsakSsakKimchiDownloader.exe` 이름으로 한 번 더 올립니다 — `maintenance.py`의 `sign()`). `build/app/*.exe`와 `potprovider/`는 업로드 금지입니다. yt-dlp는 signed app 내부에만 존재하며 별도 writable `engine/`을 만들거나 설치하지 않습니다.
 
 Inno 설정은 공식 [SignTool](https://jrsoftware.org/ishelp/topic_setup_signtool.htm), [SignedUninstaller](https://jrsoftware.org/ishelp/topic_setup_signeduninstaller.htm), [Compiler command line](https://jrsoftware.org/ishelp/topic_compilercmdline.htm) 규약을 따릅니다.
 

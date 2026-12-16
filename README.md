@@ -6,15 +6,17 @@ yt-dlp를 코어 엔진으로 사용하는 Windows 10/11용 영상 다운로더�
 
 ## 사용자 설치
 
-공식 배포 파일은 버전별 설치 프로그램입니다. 인증서가 없는 현재 수동 설치 빌드는 릴리스에 **미서명**으로 표시하며 SHA256SUMS.txt를 제공합니다. 서명 검증을 통과한 빌드만 앱 내부 자동 설치를 허용합니다.
+공식 배포 파일은 버전별 설치 프로그램입니다. 현재 설치 파일에는 Windows 게시자 서명(Authenticode)이 없어 릴리스에 **미서명**으로 표시하며 SHA256SUMS.txt를 제공합니다. 앱 안에서 받는 업데이트는 이와 별개인 배포 서명(Ed25519)을 통과한 파일만 설치합니다.
 
 - 현재 canonical 파일명: `SsakSsakKimchiDownloader-Setup-v1.11.9.exe`
 - 다운로드: [GitHub Releases](https://github.com/gyqls051-arch/ssakssak-downloader/releases/latest)
-- 환경: Windows 10/11, 설치형, 약 88MB(릴리스에 따라 달라질 수 있음)
+- 환경: Windows 10/11, 설치형, 약 53MB(릴리스에 따라 달라질 수 있음)
 
 공식 GitHub 릴리스의 파일명·SHA256SUMS.txt·미서명 여부를 대조하세요. 서명판이라고 안내된 파일의 서명이 없거나 유효하지 않은 경우 사용하지 말고 GitHub Issues에 신고하세요. 미서명 수동 설치판을 신뢰된 자동 업데이트로 처리하지 않습니다.
 
-`build/app/SsakSsakKimchiDownloader.exe`와 `potprovider/`는 설치 프로그램을 만들기 위한 내부 산출물입니다. 이 파일·폴더를 개별 배포하면 필수 구성요소와 업데이트 신뢰 경계가 깨지므로 **배포 금지**입니다.
+릴리스의 `SsakSsakKimchiDownloader.exe`는 **위 설치 프로그램과 바이트까지 똑같은 복사본**입니다. 공식 홈페이지의 고정 다운로드 주소(`releases/latest/download/SsakSsakKimchiDownloader.exe`)가 버전마다 바뀌지 않도록 이름만 고정한 것이며, 설치 없이 쓰는 단일 실행 파일이 아닙니다. `SHA256SUMS.txt`에서 두 파일의 해시가 같은지 확인할 수 있습니다.
+
+`build/app/SsakSsakKimchiDownloader.exe`(이름은 같지만 설치 전 내부 앱)와 `potprovider/`는 설치 프로그램을 만들기 위한 내부 산출물입니다. 이 파일·폴더를 개별 배포하면 필수 구성요소와 업데이트 신뢰 경계가 깨지므로 **배포 금지**입니다.
 
 ## 주요 구성
 
@@ -33,6 +35,8 @@ ffmpeg는 운영자가 독립 확인한 immutable release URL과 ZIP·추출 EXE
 - 다운로드 URL과 파일은 운영자 서버로 전송하지 않습니다. 대상 사이트와 GitHub의 앱·고정 ffmpeg 릴리스 등 기능 수행에 필요한 제3자 서버에는 직접 연결됩니다.
 - 로그는 로컬에만 저장되며 URL의 사용자정보·경로·query·fragment는 제거됩니다.
 - 안전한 request pinning이 마련되기 전까지 Playwright 브라우저 폴백은 소스 실행과 배포본 모두 비활성화되어 있습니다(`ENABLE_PLAYWRIGHT = False`).
+
+- 유튜브 재생 토큰 보조 서버는 이 PC 안(`127.0.0.1`)에서만, 실행할 때마다 바뀌는 포트와 인증 토큰으로 동작하며 앱이 끝나면 함께 종료됩니다. 파일 쓰기와 다른 프로그램 실행 권한은 차단되어 있습니다.
 
 자세한 내용: [개인정보 처리방침](docs/PRIVACY.md) · [최종 사용자 사용권 계약](docs/EULA.txt) · [제3자 소프트웨어 고지](docs/THIRD-PARTY-NOTICES.md)
 

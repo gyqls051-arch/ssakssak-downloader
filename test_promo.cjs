@@ -8,7 +8,7 @@ test('idle exit is immediate; downloads retain confirmation',()=>{
  const code=html.slice(html.indexOf('function showExit()'),html.indexOf('function openPromo()'));
  for(const active of [0,2]){
   let closed=0,shown=false;const elements={};
-  const ctx={tally:()=>({active}),api:()=>({exit_confirmed:()=>closed++}),$:id=>elements[id]||(elements[id]={textContent:'',style:{},classList:{add(){shown=true;}}})};
+  const ctx={tally:()=>({active}),api:()=>({exit_confirmed:()=>closed++}),openOverlay:id=>{shown=id==='ovExit';},$:id=>elements[id]||(elements[id]={textContent:'',style:{}})};
   vm.createContext(ctx);vm.runInContext(code,ctx);ctx.showExit();
   assert.equal(closed,active===0?1:0);assert.equal(shown,active>0);
  }
@@ -20,11 +20,12 @@ test('startup update modal shows 업데이트 해야합니다 prompt',()=>{
  const elements={};
  const makeEl=()=>({textContent:'',title:'',disabled:false,style:{},onclick:null,
   classes:new Set(),classList:{add(c){this.s.add(c);},remove(c){this.s.delete(c);}}});
- const ctx={api:()=>({start_app_update:async()=>({ok:true}),open_url:()=>{}}),
+ const opened=[];
+ const ctx={openOverlay:id=>opened.push(id),closeOverlay(){},api:()=>({start_app_update:async()=>({ok:true}),open_url:()=>{}}),
   $:id=>{if(!elements[id]){const e=makeEl();e.classList.s=e.classes;elements[id]=e;}return elements[id];}};
  vm.createContext(ctx);vm.runInContext(code,ctx);
  ctx.updateAvailable('1.11.2','https://github.com/gyqls051-arch/ssakssak-downloader/releases/tag/v1.11.2','',false);
- assert.equal(elements.ovUpdate.classes.has('on'),true);
+ assert.deepEqual(opened,['ovUpdate']);
  assert.equal(elements.updModalVer.textContent,'v1.11.2');
 });
 test('safeImageUrl allows validated image data URIs and https thumbnails only',()=>{
@@ -38,4 +39,25 @@ test('safeImageUrl allows validated image data URIs and https thumbnails only',(
  assert.equal(ctx.safeImageUrl('data:image/svg+xml;base64,PHN2Zz4='),'');
  assert.equal(ctx.safeImageUrl('javascript:alert(1)'),'');
  assert.equal(ctx.safeImageUrl('http://cdn.example.com/thumb.jpg'),'');
+});
+test('every failure explains cause and next step; stop asks first',()=>{
+ const code=html.slice(html.indexOf('const ERROR_GUIDE'),html.indexOf('async function analyzeUrl'));
+ const ctx={};vm.createContext(ctx);vm.runInContext(code+';this.explain=explainError',ctx);
+ const cause=raw=>ctx.explain(raw).cause;
+ for(const raw of ['로그인이 필요한 영상입니다.','HTTP Error 429: Too Many Requests','timed out','Unsupported URL: x','???','',undefined]){
+  assert.ok(ctx.explain(raw).cause);assert.ok(ctx.explain(raw).fix);
+ }
+ assert.match(cause('Sign in to confirm your age'),/로그인/);
+ assert.match(cause('Sign in to confirm you are not a bot'),/막았습니다/);
+ assert.match(cause('private or non-global network destination blocked'),/주소/);
+ assert.match(cause('Unable to download webpage: timed out'),/인터넷/);
+ assert.match(html,/if\(action === 'remove'\) button\.onclick = \(\) => askStop\(id\)/);
+});
+test('innerHTML receives only fixed markup or escaped values',()=>{
+ const uses=[...html.matchAll(/(\w+)\.innerHTML = ([^;]+);/g)].map(m=>m[2]).sort();
+ assert.deepEqual(uses,["''",'PLAY','PLAY','emptyHTML()','html','svg']);
+ const picker=html.slice(html.indexOf('function renderPicker()'),html.indexOf('function pickFormat'));
+ const holes=[...picker.matchAll(/\$\{([^}]+)\}/g)].map(m=>m[1]);
+ for(const hole of holes)assert.match(hole,/^(escapeHtml\(\w+\)|short|on\?' on':''|sel\?' on':'')$/);
+ assert.doesNotMatch(html,/insertAdjacentHTML|outerHTML|document\.write|\beval\(/);
 });

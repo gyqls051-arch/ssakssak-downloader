@@ -15,10 +15,10 @@ import pytest
 
 import main
 from main import (
-    Downloader, DownloadConfig, FfmpegInstaller, Settings,
+    Downloader, DownloadConfig, FORMAT_TABLE, FfmpegInstaller, Settings,
     URL_RE, DOWNLOAD_CANCELLED,
     build_format_selector, build_format_sort, compare_versions,
-    is_safe_http_url, parse_version,
+    is_safe_http_url, looks_like_login_error, parse_version,
 )
 
 
@@ -1093,7 +1093,7 @@ def test_video_analyzer_probe_tiktok_headers_and_browser_fallback(monkeypatch):
     import contextlib as _cl
 
     monkeypatch.setattr(main, "validate_public_http_url", lambda url, **kw: url)
-    monkeypatch.setattr(main.VideoAnalyzer, "_thumb", classmethod(lambda cls, info: ""))
+    monkeypatch.setattr(main.VideoAnalyzer, "_thumb", classmethod(lambda cls, info, cancel=None: ""))
 
     seen_opts: list[dict] = []
     mode = {"fail_first": False, "error_msg": "Unexpected response from webpage request"}
@@ -1112,7 +1112,7 @@ def test_video_analyzer_probe_tiktok_headers_and_browser_fallback(monkeypatch):
             }
 
     @_cl.contextmanager
-    def fake_guarded(opts):
+    def fake_guarded(opts, cancel=None):
         yield _StubYDL(opts)
 
     monkeypatch.setattr(main, "_guarded_youtube_dl", fake_guarded)
@@ -1138,3 +1138,332 @@ def test_video_analyzer_probe_tiktok_headers_and_browser_fallback(monkeypatch):
     with pytest.raises(RuntimeError, match="Sign in"):
         main.VideoAnalyzer().probe("https://www.instagram.com/reel/private/")
     assert len(seen_opts) == 1
+
+
+# -------- 오류 종류 · 분석 취소 · 목록 정리 · 창 닫기 --------
+
+BOT_ERROR = "ERROR: [youtube] x: Sign in to confirm you’re not a bot. Use --cookies-from-browser"
+
+
+@pytest.mark.parametrize("raw,kind", [
+    (BOT_ERROR, "bot_check"),
+    ("Sign in to confirm you're not a bot", "bot_check"),
+    ("ERROR: Sign in to confirm your age", "login"),
+    ("This video is private", "login"),
+    ("HTTP Error 429: Too Many Requests", "rate_limit"),
+    ("ERROR: unable to download video data: HTTP Error 403: Forbidden", "forbidden"),
+    ("Requested format is not available", "quality"),
+    ("Could not copy Chrome cookie database", "cookie_locked"),
+    ("Unsupported URL: https://example.com", "url"),
+    ("[WinError 5] 액세스가 거부되었습니다: 'a.temp.mp4' -> 'a.mp4'", "output"),
+    ("The read operation timed out", "network"),
+    ("Video unavailable", "unavailable"),
+    ("분석 정보가 만료되었습니다. 링크를 다시 분석해 주세요", "expired"),
+    ("뜻을 알 수 없는 오류", "unknown"),
+    (None, "unknown"),
+])
+def test_classify_error_uses_the_original_message(raw, kind):
+    assert main.classify_error(raw) == kind
+
+
+def test_bot_check_never_asks_for_cookies():
+    assert looks_like_login_error(BOT_ERROR) is False
+    assert "로그인" not in main.friendly_error(BOT_ERROR)
+
+
+class _Window:
+    """evaluate_js 로 나간 호출을 (함수, 인자) 로 모은다."""
+
+    def __init__(self):
+        self.calls = []
+
+    def evaluate_js(self, code):
+        name, _, rest = code.partition("(")
+        self.calls.append((name, json.loads(f"[{rest[:-1]}]")))
+
+
+@pytest.fixture
+def api(monkeypatch, tmp_path):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    monkeypatch.setattr(main, "Settings", lambda: Settings(tmp_path / "cfg.json"))
+    monkeypatch.setattr(main, "find_ffmpeg", lambda: str(tmp_path))
+    monkeypatch.setattr(main, "validate_public_http_url", lambda url, **kw: url)
+    instance = main.Api()
+    instance._cfg["save_dir"] = str(tmp_path / "out")
+    instance._window = _Window()
+    return instance
+
+
+def _job(number: int) -> str:
+    return f"d{number:032x}"
+
+
+def _start(api, number: int) -> str:
+    url = f"https://example.com/v{number}"
+    job = _job(number)
+    result = api.start_download(job, url, "1080p (FHD)", FORMAT_TABLE[0][0],
+                                api._remember_analysis(url, None, 1080))
+    assert result["ok"] is True
+    return job
+
+
+def _wait(check, seconds=5.0):
+    deadline = main.time.monotonic() + seconds
+    while not check():
+        assert main.time.monotonic() < deadline, "시간 안에 끝나지 않았습니다"
+        main.time.sleep(0.02)
+
+
+def test_mixed_results_reach_the_ui_with_their_kind(api, monkeypatch, tmp_path):
+    """성공 1 · 실패 1 · 취소 1 이 섞여도 각각 맞는 화면 콜백과 오류 종류로 간다."""
+    class FakeYDL:
+        def __init__(self, opts): self.opts = opts
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def download(self, urls):
+            raise RuntimeError("ERROR: HTTP Error 429: Too Many Requests")
+
+    def run(self, cfg):
+        if cfg.url.endswith("v1"):
+            media = main.Path(cfg.out_dir) / "v1.mp4"
+            media.write_bytes(b"mp4")
+            self._on_item_done("", str(media), (1920, 1080))
+            self._on_done(True, None)
+        elif cfg.url.endswith("v3"):
+            self._cancel_event.wait(5)
+            self._on_done(False, main.DOWNLOAD_CANCELLED)
+        else:
+            original(self, cfg)
+
+    original = Downloader.run
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", FakeYDL)
+    monkeypatch.setattr(Downloader, "_try_stage2", lambda self, c, b: False)
+    monkeypatch.setattr(Downloader, "run", run)
+
+    ok, failed, cancelled = _start(api, 1), _start(api, 2), _start(api, 3)
+    api._active[cancelled].cancel()
+    _wait(lambda: not api._active)
+    ended = {args[0]: (name, args[1:]) for name, args in api._window.calls
+             if name in ("dlDone", "dlError", "dlCancelled")}
+    assert ended[ok][0] == "dlDone" and ended[ok][1][0]["file"] == "v1.mp4"
+    assert ended[failed][0] == "dlError" and ended[failed][1][1] == "rate_limit"
+    assert ended[cancelled] == ("dlCancelled", [])
+
+
+def test_start_failure_reports_a_kind(api):
+    result = api.start_download(_job(1), "https://example.com/v", "1080p (FHD)", FORMAT_TABLE[0][0], "gone")
+    assert (result["ok"], result["error_kind"]) == (False, "expired")
+
+
+def test_analyze_reports_the_kind_of_the_original_error(api, monkeypatch):
+    def probe(self, url, browser=None, cancel=None):
+        raise RuntimeError(BOT_ERROR)
+    monkeypatch.setattr(main.VideoAnalyzer, "probe", probe)
+    result = api.analyze("https://example.com/v")
+    assert (result["ok"], result["error_kind"]) == (False, "bot_check")
+
+
+def test_cancelled_analysis_stops_without_a_cookie_retry(api, monkeypatch):
+    started, tried = main.threading.Event(), []
+
+    def probe(self, url, browser=None, cancel=None):
+        tried.append(browser)
+        started.set()
+        assert cancel.wait(5)
+        raise RuntimeError("Sign in to confirm your age")
+    monkeypatch.setattr(main.VideoAnalyzer, "probe", probe)
+    monkeypatch.setattr(main, "detect_cookie_browser", lambda: "chrome")
+    api._cfg["cookie_opt_in"] = True
+    results = []
+    thread = main.threading.Thread(
+        target=lambda: results.append(api.analyze("https://example.com/v", _job(7))))
+    thread.start()
+    assert started.wait(5)
+    api.cancel_analysis(_job(7))
+    thread.join(5)
+    assert results[0]["error_kind"] == "cancelled" and tried == [None]
+    assert api._analysis_cancels == {} and api._analysis_contexts == {}
+
+
+def test_cancel_that_arrives_before_the_analysis_still_counts(api, monkeypatch):
+    monkeypatch.setattr(main.VideoAnalyzer, "probe", lambda *a, **k: pytest.fail("분석을 시작했습니다"))
+    api.cancel_analysis(_job(8))
+    assert api.analyze("https://example.com/v", _job(8))["error_kind"] == "cancelled"
+
+
+def test_cancelled_analysis_stops_at_the_next_network_request():
+    cancel = main.threading.Event()
+    with main._guarded_youtube_dl({"quiet": True}, cancel) as ydl:
+        cancel.set()
+        with pytest.raises(main.yt_dlp.utils.DownloadCancelled):
+            ydl.urlopen("https://www.youtube.com/")
+
+
+def test_forget_item_confirms_what_really_happened(api, monkeypatch):
+    gate = main.threading.Event()
+    monkeypatch.setattr(Downloader, "run", lambda self, cfg: gate.wait(5))
+    jobs = [_start(api, number) for number in range(1, 5)]
+    assert len(api._active) == 3 and len(api._queued) == 1
+    running, saved, queued = jobs[0], jobs[1], jobs[3]
+    cancelled = api._active[running]
+    assert api.forget_item(running) == {"ok": True, "finished": False}
+    assert cancelled._cancel_event.is_set()
+    api._active[saved]._terminal_state = "succeeded"
+    assert api.forget_item(saved) == {"ok": True, "finished": True}
+    assert api.forget_item(queued) == {"ok": True, "finished": False} and not api._queued
+    assert api.forget_item("../x")["ok"] is False
+    gate.set()
+    _wait(lambda: not api._active)
+
+
+def test_native_close_asks_only_while_something_is_running(api):
+    assert api._on_window_closing() is None             # 화면이 뜨기 전
+    api._ui_ready.set()
+    assert api._on_window_closing() is None             # 유휴
+    api._active[_job(1)] = object()
+    # 다른 스레드가 잠금을 쥐고 있어도 창 스레드는 기다리지 않는다.
+    held, release = main.threading.Event(), main.threading.Event()
+
+    def hold():
+        with api._state_lock:
+            held.set()
+            release.wait(5)
+    holder = main.threading.Thread(target=hold)
+    holder.start()
+    held.wait(5)
+    began = main.time.monotonic()
+    assert api._on_window_closing() is False
+    assert main.time.monotonic() - began < 1
+    release.set()
+    holder.join()
+    _wait(lambda: ("showExit", []) in api._window.calls)
+    api._closing = True
+    assert api._on_window_closing() is None             # '그래도 종료' 뒤에는 막지 않는다
+
+
+def test_native_close_event_is_connected():
+    source = main.Path(main.__file__).read_text(encoding="utf-8")
+    assert "window.events.closing += api._on_window_closing" in source
+
+
+@pytest.mark.parametrize("url,opened", [
+    (main.PROMO_URL, True),
+    ("https://offcut.dev/x", True),
+    ("https://www.offcut.dev/x", True),
+    ("http://offcut.dev/", False),
+    ("https://offcut.dev.evil.example/", False),
+    ("https://evil.example/offcut.dev", False),
+    ("https://user@offcut.dev/", False),
+    ("https://offcut.dev:8443/", False),
+    ("javascript:alert(1)", False),
+    ("file:///C:/Windows", False),
+])
+def test_promo_opens_only_its_own_https_hosts(monkeypatch, url, opened):
+    seen = []
+    monkeypatch.setattr(main.webbrowser, "open", seen.append)
+    assert main.open_promo_url(url) is opened
+    assert seen == ([url] if opened else [])
+
+
+def test_ui_cannot_choose_the_promo_address(api):
+    assert "promo_url" not in api.get_init()
+
+
+@pytest.mark.parametrize("playlist", [False, True])
+def test_cancelled_analysis_starts_no_thumbnail_request(monkeypatch, playlist):
+    """추출 도중 취소되면 표지를 하나도 요청하지 않고, 표지를 받는 중이면 다음 것부터 멈춘다."""
+    cancel, requested = main.threading.Event(), []
+    covers = {"thumbnails": [{"url": f"https://cdn.example/{n}.jpg", "width": 480} for n in range(3)]}
+    info = {"_type": "playlist", "entries": [covers], **covers} if playlist else covers
+    stop_during = ["extract"]
+
+    class FakeYDL:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def extract_info(self, url, download=False):
+            if stop_during[0] == "extract":
+                cancel.set()
+            return info
+
+    def open_url(req, timeout=0):
+        requested.append(req.full_url)
+        cancel.set()
+        raise OSError("연결 실패")
+
+    monkeypatch.setattr(main, "validate_public_http_url", lambda url, **kw: url)
+    monkeypatch.setattr(main, "_guarded_youtube_dl", lambda opts, cancel=None: FakeYDL())
+    monkeypatch.setattr(main, "_open_public_url", open_url)
+    with pytest.raises(main.yt_dlp.utils.DownloadCancelled):
+        main.VideoAnalyzer().probe("https://example.com/v", None, cancel)
+    assert requested == []
+
+    cancel.clear()
+    stop_during[0] = "thumbnail"
+    main.VideoAnalyzer().probe("https://example.com/v", None, cancel)
+    assert len(requested) == 1
+
+
+def test_mkv_with_a_cover_is_saved_without_ffprobe(monkeypatch, tmp_path):
+    """앱에는 ffmpeg.exe 만 있다. MKV 표지만 빠지고 영상·메타데이터는 첫 시도에 저장된다."""
+    from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
+    tools, out = tmp_path / "bin", tmp_path / "out"
+    tools.mkdir()
+    (tools / "ffmpeg.exe").write_bytes(b"MZ")
+    ffmpeg_runs, attempts = [], []
+
+    def fake_ffmpeg(self, inputs, outputs, **kw):
+        ffmpeg_runs.append(outputs)
+        main.Path(outputs[0][0]).write_bytes(b"tagged video")
+
+    def download(self, urls):
+        attempts.append(urls)
+        home = main.Path(self.params["paths"]["home"])
+        (home / "clip.mkv").write_bytes(b"video")
+        (home / "clip.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        self.post_process(str(home / "clip.mkv"), {
+            "id": "v", "title": "clip", "ext": "mkv", "url": urls[0], "width": 1920, "height": 1080,
+            "thumbnails": [{"id": "0", "url": "https://cdn.example/c.png", "filepath": str(home / "clip.png")}]})
+
+    monkeypatch.setattr(FFmpegPostProcessor, "real_run_ffmpeg", fake_ffmpeg)
+    monkeypatch.setattr(main.yt_dlp.YoutubeDL, "download", download)
+    monkeypatch.setattr(Downloader, "_try_stage2", lambda self, c, b: False)
+    done = []
+    Downloader(on_progress=lambda d: None, on_done=lambda ok, e: done.append((ok, e))).run(
+        DownloadConfig(url="https://example.com/v", out_dir=str(out), format_str="best",
+                       is_audio_only=False, container="mkv", ffmpeg_dir=str(tools)))
+    assert done == [(True, None)] and len(attempts) == 1
+    assert [p.name for p in out.iterdir()] == ["clip.mkv"]
+    assert (out / "clip.mkv").read_bytes() == b"tagged video" and len(ffmpeg_runs) == 1
+
+
+@pytest.mark.parametrize("ext, ffprobe, embedded", [
+    ("mkv", False, False), ("mkv", True, True), ("mp4", False, True), ("mp3", False, True)])
+def test_only_mkv_without_ffprobe_skips_the_cover(monkeypatch, ext, ffprobe, embedded):
+    from yt_dlp.postprocessor import EmbedThumbnailPP
+    ran = []
+    monkeypatch.setattr(EmbedThumbnailPP, "probe_available", ffprobe)
+    monkeypatch.setattr(EmbedThumbnailPP, "run", lambda self, info: (ran.append(1), ([], info))[1])
+    with main._guarded_youtube_dl({"quiet": True}) as ydl:
+        ydl.run_pp(EmbedThumbnailPP(ydl), {"ext": ext})
+    assert bool(ran) is embedded
+
+
+def test_bundle_search_ignores_a_relative_meipass(monkeypatch, tmp_path):
+    """frozen 인데 _MEIPASS 가 없거나 상대 경로여도 작업 폴더의 potprovider 를 쓰지 않는다."""
+    def bundle(base):
+        entry = (base / "potprovider").joinpath(*main.POT_ENTRYPOINT)
+        entry.parent.mkdir(parents=True)
+        entry.touch()
+        (base / "potprovider/node.exe").touch()
+    work, app = tmp_path / "work", tmp_path / "app"
+    bundle(work)
+    app.mkdir()
+    monkeypatch.chdir(work)
+    monkeypatch.setattr(main.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(main.sys, "executable", str(app / "app.exe"))
+    for value in ("", "."):
+        monkeypatch.setattr(main.sys, "_MEIPASS", value, raising=False)
+        assert main.potprovider_dir() is None
+    bundle(app / "unpacked")
+    monkeypatch.setattr(main.sys, "_MEIPASS", str(app / "unpacked"))
+    assert main.potprovider_dir() == app / "unpacked/potprovider"

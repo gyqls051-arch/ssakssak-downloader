@@ -30,3 +30,40 @@ def test_unsigned_still_rejects_unresolved_publication_text(monkeypatch):
  monkeypatch.setattr(g,"_read",lambda p:original(p)+("\nRELEASE_BLOCKER_TEST" if p.name=="PRIVACY.md" else ""))
  _,failures=g.static_failures(unsigned=True)
  assert any("unresolved legal/release placeholder" in f for f in failures)
+
+def test_publication_is_blocked_until_the_ffmpeg_source_is_pinned(monkeypatch,tmp_path):
+ import json,re
+ digest=re.search(r'^FFMPEG_ARCHIVE_SHA256 = "([0-9a-f]{64})"',g._read(g.ROOT/"main.py"),re.M).group(1)
+ pin=tmp_path/"ffmpeg-corresponding-sources.json"
+ monkeypatch.setattr(g,"FFMPEG_SOURCES",pin)
+ good={"asset":"ffmpeg-src.tar.xz","size":5,"sha256":"a"*64,"binary_sha256":digest}
+ assert [f[:2] for f in g.publication_failures({})]==["B2"]
+ for change in ({"binary_sha256":"b"*64},{"size":0},{"size":"5"},{"size":True},{"sha256":""},{"sha256":None},{"asset":"../x"},{"asset":""}):
+  pin.write_text(json.dumps({**good,**change}),encoding="utf-8")
+  assert [f[:2] for f in g.publication_failures({})]==["B2"],change
+ # 바이너리 ZIP 자체를 소스라고 적은 핀. 이름이나 내용 하나만 같아도 거부한다.
+ name=re.search(r'^FFMPEG_ASSET_NAME = "([^"]+)"',g._read(g.ROOT/"main.py"),re.M).group(1)
+ for change in ({"asset":name,"sha256":digest},{"asset":name},{"asset":name.upper()},{"sha256":digest}):
+  pin.write_text(json.dumps({**good,**change}),encoding="utf-8")
+  assert [f[:2] for f in g.publication_failures({})]==["B2"],change
+ pin.write_text(json.dumps(good),encoding="utf-8")
+ assert g.publication_failures({})==[]
+
+def test_publication_is_blocked_when_an_old_workflow_copy_runs(monkeypatch):
+ def m3(env):return [f for f in g.publication_failures(env) if f.startswith("M3")]
+ assert m3({"GITHUB_ACTIONS":"true"}) and m3({"GITHUB_ACTIONS":"true","SSAK_WORKFLOW_CONTRACT":"2026-01-01"})
+ assert not m3({"GITHUB_ACTIONS":"true","SSAK_WORKFLOW_CONTRACT":g.WORKFLOW_CONTRACT}) and not m3({})
+ workflow=(g.ROOT/".github/workflows/maintenance.yml").read_text(encoding="utf-8")
+ assert f"SSAK_WORKFLOW_CONTRACT: '{g.WORKFLOW_CONTRACT}'" in workflow
+
+def test_gate_notices_when_the_plugin_pins_drift(monkeypatch):
+ original=g._read
+ monkeypatch.setattr(g,"_read",lambda p:original(p).replace("af05a9ee","bf05a9ee") if p.name=="prepare_bundle.py" else original(p))
+ _,failures=g.static_failures(unsigned=True)
+ assert any("POT_PLUGIN_FILES" in f for f in failures)
+
+def test_gate_requires_old_installed_bundles_to_be_removed(monkeypatch):
+ original=g._read
+ monkeypatch.setattr(g,"_read",lambda p:original(p).replace("Type: filesandordirs","Type: files") if p.name=="installer.iss" else original(p))
+ _,failures=g.static_failures(unsigned=True)
+ assert sum("must replace the whole installed potprovider" in f for f in failures)==2

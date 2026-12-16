@@ -1,38 +1,28 @@
 # 서드파티 라이선스
 
-싹싹김치 비디오 다운로더의 **소스 코드**는 [MIT](LICENSE)입니다.
-다만 빌드된 exe에는 아래 서드파티 컴포넌트가 함께 포함되며, 각 컴포넌트의
-라이선스가 그대로 적용됩니다.
+싹싹김치 비디오 다운로더의 **고유 코드**에는 [싹싹김치 프리웨어 라이선스](LICENSE)가 적용됩니다.
+MIT 라이선스가 아닙니다. 아래 제3자 구성요소에는 각 구성요소의 라이선스가 적용되며,
+본 앱의 라이선스와 충돌하면 그 구성요소에는 제3자 라이선스가 우선합니다(`LICENSE` 제4조).
 
-## exe에 번들되는 컴포넌트
+이 문서는 요약입니다. 버전까지 적힌 전체 목록은 [docs/THIRD-PARTY-NOTICES.md](docs/THIRD-PARTY-NOTICES.md),
+라이선스 원문은 [docs/licenses](docs/licenses)에 있습니다.
 
-| 컴포넌트 | 라이선스 | 용도 |
+## 설치 프로그램에 포함되는 주요 구성요소
+
+| 구성요소 | 라이선스 | 용도 | 포함 형태 |
+|---|---|---|---|
+| [yt-dlp](https://github.com/yt-dlp/yt-dlp) | Unlicense | 다운로드 엔진 | 앱 EXE 안 |
+| [pywebview](https://github.com/r0x0r/pywebview) | BSD-3-Clause | 앱 화면(WebView2) | 앱 EXE 안 |
+| [mutagen](https://github.com/quodlibet/mutagen) | **GPL-2.0-or-later** | MP4 표지 그림 넣기 | 앱 EXE 안 |
+| [bgutil-ytdlp-pot-provider](https://github.com/Brainicism/bgutil-ytdlp-pot-provider) | **GPL-3.0** | 유튜브 PO Token | 별도 폴더. 서버는 별도 프로세스, yt-dlp 플러그인은 앱 안에서 로드 |
+| [Node.js](https://nodejs.org/) | MIT 외 | PO Token 서버 실행 | 별도 실행 파일 |
+
+## 처음 실행할 때 내려받는 구성요소
+
+| 구성요소 | 라이선스 | 비고 |
 |---|---|---|
-| [yt-dlp](https://github.com/yt-dlp/yt-dlp) | Unlicense (public domain) | 다운로드 코어 엔진 |
-| [pywebview](https://github.com/r0x0r/pywebview) | BSD-3-Clause | 앱 UI (WebView2) |
-| [curl_cffi](https://github.com/lexiforest/curl_cffi) | MIT | TLS 지문 임퍼소네이션 |
-| [mutagen](https://github.com/quodlibet/mutagen) | **GPL-2.0-or-later** | 메타데이터/썸네일 임베딩 보조 |
-| [bgutil-ytdlp-pot-provider](https://github.com/Brainicism/bgutil-ytdlp-pot-provider) | **GPL-3.0** | YouTube PO Token 공급자 |
+| [FFmpeg](https://ffmpeg.org/) | **GPL-3.0-or-later** (gpl 빌드) | 이 저장소의 `ffmpeg-mirror` 릴리스에서 받아 별도 프로그램으로 실행 |
 
-## GPL 번들에 대한 안내
-
-mutagen(GPL-2.0+)과 bgutil-pot-provider(GPL-3.0)는 PyInstaller exe 안에
-포함되므로, **배포되는 exe 전체는 GPL 조건 하에 배포**됩니다.
-이 저장소가 소스 전체를 공개하고 있으므로 소스 제공 의무는 충족됩니다.
-(본 프로젝트의 고유 코드 자체는 MIT로 자유롭게 재사용 가능합니다.)
-
-GPL 컴포넌트를 제외한 MIT-only 배포가 필요하면:
-- `mutagen` 제거 → mp4/mp3 메타데이터는 ffmpeg 단독으로 처리됨 (기능 저하 있음)
-- `bgutil-ytdlp-pot-provider` 제거 → YouTube SABR 스트림 다운로드 불가
-
-## 실행 시 자동 다운로드 (exe에 미포함)
-
-| 도구 | 라이선스 | 비고 |
-|---|---|---|
-| ffmpeg | LGPL/GPL (빌드에 따라 다름) | 첫 실행 시 `%LOCALAPPDATA%`에 자동 다운로드. 배포물에 미포함 |
-
-## 소스 실행 전용 (배포 exe에 미포함)
-
-| 도구 | 라이선스 |
-|---|---|
-| [Playwright](https://github.com/microsoft/playwright) | Apache-2.0 |
+mutagen·bgutil의 원본 소스와 bgutil 수정 소스는 릴리스의 `third-party-corresponding-sources.zip`에 있습니다.
+FFmpeg 대응 소스의 위치와 핀 규칙은
+[docs/LICENSE_COMPLIANCE_NOTES.md](docs/LICENSE_COMPLIANCE_NOTES.md) 1절에 있습니다.

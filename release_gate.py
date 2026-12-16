@@ -19,13 +19,19 @@ import sys
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Mapping
 
 ROOT = Path(__file__).resolve().parent
 APP_EXE_NAME = "SsakSsakKimchiDownloader.exe"
 CANONICAL_SETUP_NAME_FMT = "SsakSsakKimchiDownloader-Setup-v{version}.exe"
 RELEASE_LOCK = ROOT / "requirements-release-win.lock"
 BUNDLE_LOCK = ROOT / "bundle-release-lock.json"
+# Pin of the source archive that must sit next to the FFmpeg binary on the mirror release:
+# {"asset", "size", "sha256", "binary_sha256"}. The file is absent until the owner uploads it.
+FFMPEG_SOURCES = ROOT / "ffmpeg-corresponding-sources.json"
+# Scheduled runs use the workflow file of the default branch. Raise this value together with
+# maintenance.yml whenever that file gains a check the release depends on.
+WORKFLOW_CONTRACT = "2026-12-16"
 BLOCKER_TOKEN = "RELEASE_BLOCKER"
 VERSION_RE = re.compile(r"^\d+(?:\.\d+){1,3}$")
 SHA1_RE = re.compile(r"^[0-9A-F]{40}$")
@@ -315,10 +321,86 @@ def _bundle_lock_failures() -> list[str]:
         'node, str(npm_cli), "prune"',
         'NPM_CONFIG_USERCONFIG',
         'NPM_CONFIG_CACHE',
+        'harden_server(STAGING)',
+        'verify_hardened_bundle(STAGING, lock_path)',
+        'replace_bundle(STAGING, DEST)',
     )
     for fragment in required_toolchain_fragments:
         if fragment not in source:
             failures.append(f"prepare_bundle.py is missing pinned toolchain contract: {fragment}")
+    return failures
+
+
+def _pot_guard_failures() -> list[str]:
+    """The PO-token server must stay loopback-only, authenticated and app-owned."""
+    guard = _read(ROOT / "pot_guard" / "ssak_guard.js")
+    app = _read(ROOT / "main.py")
+    failures = [
+        f"pot_guard/ssak_guard.js is missing security contract: {fragment}"
+        for fragment in ('const HOST = "127.0.0.1";', "host: HOST, port: 0",
+                         "timingSafeEqual(", "authorized(request.headers.authorization)")
+        if fragment not in guard
+    ]
+    failures += [
+        f"pot_guard/ssak_guard.js binds a non-loopback interface: {forbidden}"
+        for forbidden in ("0.0.0.0", '"::"') if forbidden in guard
+    ]
+    if '"ssak_guard.js")' not in app or '"--permission"' not in app:
+        failures.append("main.py must start the permission-restricted PO-token guard")
+    installer = _read(ROOT / "installer.iss")
+    for folder in ("server", "plugin"):
+        if f'Type: filesandordirs; Name: "{{app}}\\potprovider\\{folder}"' not in installer:
+            failures.append(f"installer.iss must replace the whole installed potprovider\\{folder}")
+    try:
+        app_plugins = _literal_assignment(ast.parse(app), "POT_PLUGIN_FILES")
+        bundle_plugins = _literal_assignment(
+            ast.parse(_read(ROOT / "prepare_bundle.py")), "PLUGIN_FILES")
+    except (GateError, SyntaxError) as exc:
+        return [*failures, f"PO-token plugin pins cannot be parsed: {exc}"]
+    if app_plugins != bundle_plugins:
+        failures.append("main.py POT_PLUGIN_FILES must match prepare_bundle.py PLUGIN_FILES")
+    return failures
+
+
+def is_ffmpeg_binary(sources: Mapping[str, object], name: str, sha256: str) -> bool:
+    """True when the "source" pin names the FFmpeg binary ZIP itself (same file name or bytes)."""
+    return (str(sources["asset"]).casefold() == name.casefold()
+            or str(sources["sha256"]).lower() == sha256)
+
+
+def publication_failures(environment: Mapping[str, str] = os.environ) -> list[str]:
+    """Open items that block publishing a release, but not local builds or tests.
+
+    maintenance.py calls this before it creates a candidate, before it writes to the mirror and
+    again before it publishes. It only reads the local pin; maintenance.require_mirrored_sources()
+    checks the uploaded file.
+    """
+    failures: list[str] = []
+    app = _read(ROOT / "main.py")
+    archive_hash = re.search(
+        r'^FFMPEG_ARCHIVE_SHA256 = "([0-9a-f]{64})"', app, re.MULTILINE)
+    archive_name = re.search(r'^FFMPEG_ASSET_NAME = "([^"]+)"', app, re.MULTILINE)
+    try:
+        sources = json.loads(_read(FFMPEG_SOURCES))
+        complete = (
+            archive_hash is not None and archive_name is not None
+            and sources["binary_sha256"] == archive_hash.group(1)
+            and sources["asset"] and Path(sources["asset"]).name == sources["asset"]
+            and type(sources["size"]) is int and sources["size"] > 0
+            and SHA256_RE.fullmatch(sources["sha256"]) is not None
+            and not is_ffmpeg_binary(sources, archive_name.group(1), archive_hash.group(1))
+        )
+    except (GateError, ValueError, KeyError, TypeError):
+        complete = False
+    if not complete:
+        failures.append(
+            f"B2: {FFMPEG_SOURCES.name} does not pin the corresponding source archive of the "
+            "mirrored FFmpeg build (docs/LICENSE_COMPLIANCE_NOTES.md, section 1)")
+    if (environment.get("GITHUB_ACTIONS") == "true"
+            and environment.get("SSAK_WORKFLOW_CONTRACT") != WORKFLOW_CONTRACT):
+        failures.append(
+            "M3: the running workflow file is not the reviewed one; merge "
+            ".github/workflows/maintenance.yml to the default branch first")
     return failures
 
 
@@ -405,6 +487,7 @@ def static_failures(*, unsigned: bool = False) -> tuple[ReleaseMetadata | None, 
         "SignedUninstaller=yes",
         'Source:"build\\app\\{#MyAppExeName}"',
         "LicenseFile=docs\\EULA.txt",
+        'Source:"LICENSE";DestDir:"{app}\\docs"',
     )
     for fragment in required_installer_fragments:
         if fragment not in compact_installer:
@@ -423,18 +506,29 @@ def static_failures(*, unsigned: bool = False) -> tuple[ReleaseMetadata | None, 
             failures.append(f"build.bat still contains removed runtime input: {forbidden}")
 
     web = _read(ROOT / "web" / "index.html")
-    expected_url = (
-        f"https://github.com/{metadata.repository}/releases/download/"
-        f"v{metadata.app_version}/{metadata.canonical_setup_name}"
-    )
-    if expected_url not in web:
-        failures.append(f"web/index.html does not link the canonical v{metadata.app_version} Setup")
+    repository_url = f"https://github.com/{metadata.repository}"
+    for label, target in (
+        ("Setup", f"releases/download/v{metadata.app_version}/{metadata.canonical_setup_name}"),
+        ("release (SHA256SUMS.txt)", f"releases/tag/v{metadata.app_version}"),
+        *((path.name, f"blob/v{metadata.app_version}/docs/{path.name}") for path in LEGAL_DOCS),
+    ):
+        if f'href="{repository_url}/{target}"' not in web:
+            failures.append(
+                f"web/index.html does not link the canonical v{metadata.app_version} {label}")
+    stale = set(re.findall(
+        r"(?:/releases/(?:download|tag)/v|/blob/v|Setup-v)(\d+(?:\.\d+)+)", web)
+    ) - {metadata.app_version}
+    if stale:
+        failures.append(
+            f"web/index.html still points to other versions: {', '.join(sorted(stale))}")
     for forbidden in (
         "releases/latest/download/SsakSsakKimchiDownloader.exe",
         "설치 불필요",
         "약 41MB",
         "추가 정보 → 실행",
         "서명되지 않은 개인 개발 프로그램",
+        "releases/tag/v1.9",
+        "/blob/main/docs/",
     ):
         if forbidden in web:
             failures.append(f"web/index.html still contains unsafe/stale guidance: {forbidden}")
@@ -461,6 +555,7 @@ def static_failures(*, unsigned: bool = False) -> tuple[ReleaseMetadata | None, 
 
     failures.extend(_lock_failures())
     failures.extend(_bundle_lock_failures())
+    failures.extend(_pot_guard_failures())
     failures.extend(_ffmpeg_pin_failures())
     return metadata, failures
 
@@ -684,6 +779,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("metadata", help="emit validated version values for batch scripts")
     sub.add_parser("check", help="check source release contract without Windows signing tools")
+    sub.add_parser("bundle", help="verify potprovider/ against the bundle release lock")
+    sub.add_parser("publishable", help="list open items that block publishing a release")
     sub.add_parser("preflight", help="check source, legal, lock, OS, and signer configuration")
     sign = sub.add_parser("sign", help="Authenticode-sign one Inno/PyInstaller file")
     sign.add_argument("--file", required=True)
@@ -707,6 +804,16 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "check":
             return run_static_check()
+        if args.command == "bundle":
+            import prepare_bundle
+            try:
+                prepare_bundle.verify_hardened_bundle(ROOT / "potprovider")
+            except (OSError, RuntimeError) as exc:
+                raise GateError(str(exc)) from exc
+            print("[OK] potprovider matches the bundle release lock")
+            return 0
+        if args.command == "publishable":
+            return _print_failures("release publication", publication_failures())
 
         ready = run_preflight()
         if ready is None:

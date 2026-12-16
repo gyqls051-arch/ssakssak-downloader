@@ -23,6 +23,9 @@ def main():
             if len(raw)>40*1024*1024 or hashlib.sha256(raw).hexdigest()!=item['sha256']:raise ValueError('Source archive mismatch')
             bundle.writestr(item['name']+('.zip' if item['url'].endswith('.zip') else '.tar.gz'),raw)
         bundle.write(ROOT/'third_party_sources.json','SOURCE-MANIFEST.json')
+        # Our modification of the GPL-3.0 PO-token server and the script that applies it.
+        bundle.write(ROOT/'pot_guard/ssak_guard.js','bgutil-modifications/ssak_guard.js')
+        bundle.write(ROOT/'prepare_bundle.py','bgutil-modifications/prepare_bundle.py')
         for p in (ROOT/'docs/licenses').rglob('*'):
             if p.is_file():bundle.write(p,str(p.relative_to(ROOT/'docs')))
 
