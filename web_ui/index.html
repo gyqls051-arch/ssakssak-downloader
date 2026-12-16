@@ -2,570 +2,474 @@
 <html lang="ko">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'none'; media-src 'none'; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; connect-src 'none'; media-src 'none'; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>싹싹김치 비디오 다운로더</title>
 <style>
-  /* ===== 디자인 토큰 (싹싹김치 화이트톤 + 오렌지 액센트) =====
-     claude.ai/design '싹싹김치 화이트톤 UI' 시안을 pywebview(Edge Chromium)에서
-     그대로 동작하도록 순수 HTML/CSS/JS 로 재구현한 것. */
+  /* ===== 싹싹김치 시리즈 화면 규칙 (2026-12-16 오너가 고른 디자인) =====
+     글꼴과 캐릭터는 web_ui/assets 안에 있고 외부에서 불러오지 않는다. */
+  @font-face{font-family:Pretendard;src:url(assets/PretendardVariable.woff2) format("woff2");font-weight:45 920;font-display:block}
   :root{
-    --accent:#fe780b;          /* 프라이머리(오렌지) — 막대·테두리·아이콘 전용 */
-    --accent-strong:#B84900;   /* 글자가 올라가거나 글자로 쓰는 오렌지 (흰색과 5.26:1) */
-    --accent-soft:#FFF1E5;     /* 선택/배경 약하게 */
-    --ink:#1B1B1B; --ink2:#22262B; --ink3:#3A3A3C;
-    --muted:#5F5F64; --muted2:#5F5F64; --muted3:#5F5F64;   /* 쓰이는 모든 바탕에서 4.5:1 이상 */
-    --green:#15753D; --warn:#8A5A00; --danger:#C42B1C;
+    --point:#D63830; --point-2:#BC2C25;       /* 주요 버튼 · 고른 것 · 진행 막대에만 쓴다 */
+    --point-soft:#FFE4E0; --point-ink:#9E231D; /* 고른 칸의 바탕과 글자 */
+    --ink:#19181E; --muted:#615F66;
+    --paper:#FAF9F4; --card:#FFFFFF; --soft:#EBEAE5; --foot:#ECEBE6; --area:#F0EEE8;
+    --edge:#939095; --hair:#19181E1F;
+    --danger:#AD2524; --success:#115732; --success-soft:#CEF0D5; --warn:#7A4A00;
+    --focus:#4934C7;
   }
   *{box-sizing:border-box}
   html,body{margin:0;height:100%}
-  body{font-family:"Segoe UI Variable Text","Segoe UI","Malgun Gothic","맑은 고딕",
-       -apple-system,"Apple SD Gothic Neo",system-ui,sans-serif;
-       font-size:13px;color:var(--ink);background:#fff;
-       -webkit-font-smoothing:antialiased;user-select:none;overflow:hidden}
-  input{font-family:inherit}
-  input::placeholder{color:#6B6B6F}
-  input:focus{outline:none}
-  ::selection{background:rgba(254,120,11,.18)}
-  ::-webkit-scrollbar{width:13px}
-  ::-webkit-scrollbar-thumb{background:#C7C7CC;border-radius:99px;border:4px solid transparent;background-clip:padding-box}
-  ::-webkit-scrollbar-thumb:hover{background:#AEAEB4;background-clip:padding-box}
-  @keyframes ssk-stripe{0%{background-position:0 0}100%{background-position:24px 0}}
+  body{font:560 16px/1.35 Pretendard,"Malgun Gothic",sans-serif;letter-spacing:-.035em;
+       color:var(--ink);background:var(--paper);word-break:keep-all;user-select:none;overflow:hidden}
+  h1,h2,h3,p{margin:0}
+  h1,h2,h3{font-weight:840;letter-spacing:-.055em;line-height:1.15}
+  h1{font-size:46px} h2{font-size:28px} h3{font-size:19px}
+  small,.small{font-size:14px} small,.muted{color:var(--muted)}
+  b{font-weight:760}
+  .grow{flex:1;min-width:0}
+  .spread{display:flex;align-items:center;justify-content:space-between;gap:12px}
+  .ico{width:20px;height:20px;flex:none;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+  .fill{fill:currentColor}
+  :focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+  ::selection{background:#D6383033}
+  ::-webkit-scrollbar{width:14px}
+  ::-webkit-scrollbar-thumb{background:#C9C7C0;border-radius:99px;border:4px solid transparent;background-clip:padding-box}
+  ::-webkit-scrollbar-thumb:hover{background:#A9A7A0;background-clip:padding-box}
   @keyframes spin{to{transform:rotate(360deg)}}
-  @keyframes fade{from{opacity:0}to{opacity:1}}
-  @keyframes pop{from{opacity:0;transform:scale(.97) translateY(6px)}to{opacity:1;transform:none}}
+  @keyframes fade{from{opacity:0}}
+  @keyframes pop{from{opacity:0;transform:translateY(8px)}}
+  @keyframes slide{from{transform:translateX(-100%)}to{transform:translateX(250%)}}
 
-  .app{position:fixed;inset:0;display:flex;flex-direction:column;background:#fff;overflow:hidden}
+  /* ── 버튼과 입력 ── */
+  button{display:inline-flex;align-items:center;justify-content:center;gap:7px;flex:none;min-width:36px;min-height:36px;
+         padding:0 17px;border:0;border-radius:99px;background:var(--soft);color:inherit;white-space:nowrap;
+         font:710 15px/1.2 Pretendard,"Malgun Gothic",sans-serif;letter-spacing:-.03em;cursor:pointer}
+  button:hover{filter:brightness(.94)} button:active{transform:translateY(1px)}
+  button:disabled{opacity:.5;filter:none;transform:none;cursor:default}
+  .main{background:var(--point);color:#fff} .main:hover{filter:none;background:var(--point-2)}
+  .line{background:none;border:1px solid #19181E50} .line:hover{background:#19181E0D;filter:none}
+  .bare{background:none;padding:0 6px;border-radius:12px} .bare:hover{background:#19181E12;filter:none}
+  .mid{min-height:44px;font-size:16px} .big{min-height:54px;padding:0 25px;font-size:18px}
+  .icon{width:38px;min-height:38px;padding:0;background:none} .icon:hover{background:#19181E12;filter:none}
+  input[type=text]{min-width:0;min-height:44px;padding:0 15px;border:1px solid var(--edge);border-radius:15px;background:var(--card);
+        font:560 16px Pretendard,"Malgun Gothic",sans-serif;letter-spacing:-.03em;color:var(--ink);user-select:text}
+  input::placeholder{color:var(--muted)}
+  .switch{appearance:none;flex:none;width:44px;height:25px;margin:0;border-radius:30px;background:#68666D;position:relative;cursor:pointer}
+  .switch::after{content:'';position:absolute;top:4px;left:4px;width:17px;height:17px;border-radius:50%;background:#fff;transition:left .15s}
+  .switch:checked,[aria-checked=true]>.switch{background:var(--point)}
+  .switch:checked::after,[aria-checked=true]>.switch::after{left:23px}
+  .switch:disabled{opacity:.5}
 
-  /* ── 타이틀바 (frameless, 드래그) ── */
-  .titlebar{display:flex;align-items:center;justify-content:space-between;
-            height:34px;padding-left:11px;background:#EAEAEC;flex:none}
-  .tb-left{display:flex;align-items:center;gap:8px;flex:1;height:100%}
-  .logo{display:flex;align-items:center;justify-content:center;width:20px;height:20px;
-        font-size:16px;line-height:1}  /* 🥬 김치 이모지 로고 (나중에 PNG로 교체 가능) */
-  .tb-name{font-size:12px;font-weight:600;color:var(--ink3)}
-  .caps{display:flex;align-items:stretch;height:100%}
-  .cap{display:flex;align-items:center;justify-content:center;width:45px;height:100%;
-       color:#5A5A5E;cursor:default}
-  .cap:hover{background:#DCDCDF}
-  .cap.close:hover{background:#C42B1C;color:#fff}
+  /* ── 큰 면과 제목줄 ── */
+  .app{position:fixed;inset:0;display:flex;flex-direction:column;overflow:hidden;background:var(--paper)}
+  .hero{position:relative;flex:none;height:267px;overflow:hidden;border-radius:0 0 36px 36px;background:var(--area)}
+  .titlebar{position:relative;z-index:2;display:flex;align-items:center;gap:8px;height:52px;padding:0 7px 0 21px;
+            font-size:15px;font-weight:780;app-region:drag}
+  .titlebar img{width:26px;height:26px;pointer-events:none}
+  .titlebar button{app-region:no-drag}
+  .tb-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .cap{width:44px;min-height:38px;padding:0;border-radius:12px;background:none} .cap:hover{background:#19181E1C;filter:none}
+  .cap .ico,.set .ico{width:17px;height:17px}
+  .cap.close:hover{background:#A91D1C;color:#fff}
+  .edge-top{position:fixed;z-index:200;left:0;right:0;top:0;height:5px;cursor:ns-resize;app-region:no-drag}
+  .maxed .edge-top{display:none}
+  .art{position:absolute;width:184px;right:130px;top:58px;transform:rotate(-6deg);pointer-events:none}
+  .hero-main{position:relative;z-index:1;width:min(736px,calc(100% - 444px));margin:21px 42px 0}
+  .linkbar{display:flex;align-items:center;gap:13px;margin-top:22px;padding:6px 6px 6px 22px;border-radius:99px;background:var(--card)}
+  .linkbar:has(input:focus-visible){outline:3px solid var(--focus);outline-offset:2px}
+  .linkbar input{flex:1;min-height:40px;padding:0;border:0;background:none;outline:none}
+  .tools{display:flex;align-items:center;gap:16px;margin-top:6px}
+  .tools .bare:first-child{margin-left:-4px}
+  .fmt{font-size:15px;font-weight:710;white-space:nowrap}
+  .folder .nm{max-width:170px;margin-left:5px;overflow:hidden;text-overflow:ellipsis}
 
-  /* ── 툴바 ── */
-  .toolbar{display:flex;align-items:center;gap:12px;height:58px;padding:0 16px;
-           background:#fff;border-bottom:1px solid #ECECEF;flex:none}
-  .btn-primary{display:inline-flex;align-items:center;gap:8px;height:36px;padding:0 16px;
-               border-radius:5px;border:none;background:var(--accent-strong);color:#fff;
-               font-size:13.5px;font-weight:700;font-family:inherit;cursor:default}
-  .btn-primary:hover{filter:brightness(.92)} .btn-primary:active{filter:brightness(.84)}
-  .btn-primary[disabled]{filter:saturate(.6) brightness(1.05);cursor:default}
-  .grow{flex:1}
-  .smart{display:inline-flex;align-items:center;gap:9px;height:36px;padding:0 12px;
-         border-radius:5px;border:none;background:transparent;cursor:default}
-  .smart:hover{background:#F2F2F4}
-  .smart .lbl{font-size:12.5px;font-weight:600;color:var(--ink3)}
-  .switch{position:relative;width:34px;height:19px;border-radius:999px;background:#8A8A8E;transition:background .15s}
-  .knob{position:absolute;top:2px;left:2px;width:15px;height:15px;border-radius:50%;
-        background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.3);transition:left .15s}
-  .vdiv{width:1px;height:22px;background:#E4E4E7}
-  .iconbtn{display:flex;align-items:center;justify-content:center;width:36px;height:36px;
-           border-radius:5px;border:none;background:transparent;color:#5E5E62;cursor:default}
-  .iconbtn:hover{background:#F2F2F4}
+  /* 항목이 4개부터, 또는 창이 작으면 큰 면을 접어 목록에 자리를 준다 */
+  .compact .hero{height:136px}
+  .compact .art,.compact h1{display:none}
+  .compact .hero-main{display:flex;align-items:center;gap:22px;width:auto;margin:7px 36px}
+  .compact .linkbar{flex:1;min-width:0;margin:0} .compact .tools{flex:none;margin:0} .compact .tools>.grow{display:none}
+  .compact .linkbar .big{min-height:46px;padding:0 20px;font-size:16px}
+  .compact .folder .nm{max-width:110px}
+  .narrow .hero{height:auto;padding-bottom:8px;border-radius:0 0 28px 28px}
+  .narrow .hero-main{display:block;margin:0 24px} .narrow .tools{margin-top:6px} .narrow .tools>.grow{display:block}
+  .narrow .folder .nm{max-width:170px}
 
-  /* ── 필터바 ── */
-  .filterbar{display:flex;align-items:center;gap:4px;height:40px;padding:0 14px;
-             background:#FAFAFB;border-bottom:1px solid #EFEFF1;flex:none}
-  .ft{display:inline-flex;align-items:center;height:30px;padding:0 12px;border-radius:6px;
-      border:none;background:transparent;cursor:default;font-size:12.5px;font-weight:500;
-      color:var(--muted);font-family:inherit}
-  .ft .c{font-size:11px;font-weight:700;color:var(--muted);margin-left:5px}
-  .ft.on{font-weight:700;color:var(--ink);background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.1)}
-  .ft.on .c{color:var(--accent-strong)}
-  .clear{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 10px;border-radius:5px;
-         border:none;background:transparent;color:var(--muted);font-size:12px;font-weight:600;
-         font-family:inherit;cursor:default}
-  .clear:hover{background:#ECECEF;color:var(--ink3)}
+  /* 첫 화면 */
+  .is-empty .hero{flex:0 1 292px;min-height:110px;height:auto;padding:0}
+  .is-empty .hero-main,.is-empty .rail{display:none}
+  .is-empty .art{display:block;width:auto;height:min(200px,calc(100% - 76px));top:calc(50% + 14px);right:auto;left:50%;transform:translate(-50%,-50%)}
+  .is-empty .list{flex:1 0 auto;display:flex}
+  .empty{display:flex;flex:1;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:18px 24px;text-align:center}
+  .empty h2{font-size:34px} .empty .tools{margin:0;justify-content:center;flex-wrap:wrap}
+
+  /* ── 알림 줄 ── */
+  .note{display:none;align-items:center;gap:10px;flex:none;margin:12px 36px 0;padding:8px 10px 8px 18px;border-radius:18px;
+        background:var(--card);border:1px solid var(--hair);font-size:14px}
+  .note.on{display:flex}
+  .note .t{flex:1;min-width:0;min-height:36px;line-height:36px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .narrow .note{margin-inline:24px}
+  .updbar .track{display:none;flex:none;width:110px} .updbar.busy .track{display:block}
+
+  /* ── 거르기 ── */
+  .rail{display:flex;align-items:center;gap:6px;flex:none;padding:20px 40px 6px}
+  .compact .rail{padding-top:12px} .narrow .rail{padding-inline:24px}
+  .ft{gap:12px;background:none;color:var(--muted);font-size:16px} .ft:hover{background:#19181E12;filter:none}
+  .ft.on{background:var(--point-soft);color:var(--point-ink)}
+  .sum{flex:1;min-width:0;padding:0 8px;text-align:right;font-size:14px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .clear{color:var(--muted)}
 
   /* ── 목록 ── */
-  .list{flex:1;overflow-y:auto;min-height:0;background:#fff}
-  .row{display:flex;align-items:center;gap:14px;padding:13px 16px;border-bottom:1px solid #F1F1F3}
-  .row:hover{background:#F7F8FA}
-  .thumb{position:relative;flex:none;width:92px;height:52px;border-radius:5px;overflow:hidden;
-         background:linear-gradient(135deg,#2B3440,#5A6B7B);display:flex;align-items:center;justify-content:center}
+  .list{flex:1;min-height:0;overflow-y:auto;scrollbar-gutter:stable both-edges;padding:0 26px 8px}
+  .narrow .list{padding-inline:10px}
+  .row{display:flex;align-items:center;gap:21px;min-height:110px;padding:14px 6px}
+  .row+.row{border-top:1px solid #19181E1A}
+  .compact .row{min-height:92px;padding-block:10px}
+  .thumb{position:relative;flex:none;display:flex;align-items:center;justify-content:center;width:129px;height:76px;min-height:0;padding:0;
+         border-radius:15px;overflow:hidden;background:var(--soft);color:var(--muted)}
+  .compact .thumb{width:110px;height:66px}
   .thumb img{width:100%;height:100%;object-fit:cover}
-  .thumb-ph{color:rgba(255,255,255,.92);font-size:13px}
-  .thumb-dur{position:absolute;right:5px;bottom:4px;padding:1px 5px;border-radius:4px;
-             background:rgba(0,0,0,.74);color:#fff;font-size:10px;font-weight:700}
-  .row-mid{flex:1;min-width:0;display:flex;flex-direction:column;gap:6px}
-  .row-top{display:flex;align-items:center;gap:8px;min-width:0}
-  .row-title{font-size:13.5px;font-weight:600;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .row-sub{flex:none;padding:1px 6px;border-radius:4px;background:#EEEEF1;color:#6B6B6F;font-size:10.5px;font-weight:700}
-  .row-prog{display:flex;align-items:center;gap:11px}
-  .bar{flex:1;max-width:440px;height:6px;border-radius:3px;background:#E9E9ED;overflow:hidden}
-  .bar-fill{height:100%;border-radius:3px;transition:width .4s ease;width:0}
-  .bar-fill.dl{background-color:var(--accent);
-       background-image:linear-gradient(45deg,rgba(255,255,255,.25) 25%,transparent 25%,transparent 50%,rgba(255,255,255,.25) 50%,rgba(255,255,255,.25) 75%,transparent 75%);
-       background-size:24px 24px;animation:ssk-stripe .7s linear infinite}
-  .bar-fill.done{background:var(--green)}
-  .bar-fill.paused{background:#B8B8BD}
-  .bar-fill.err{background:var(--danger)}
-  .bar-fill.queued{background:transparent}
-  .row-meta{flex:none;font-size:11.5px;font-weight:600;white-space:nowrap}
-  .row-acts{flex:none;display:flex;align-items:center;gap:3px}
-  .act{display:flex;align-items:center;justify-content:center;width:30px;height:30px;border-radius:5px;
-       border:none;background:transparent;color:#6B6B6F;cursor:pointer;font-family:inherit}
-  .act:hover{background:#E8E8EB}
-  .act:disabled{opacity:.4;cursor:default}
-  .act.x{color:#6B6B6F} .act.x:hover{background:#E8E8EB;color:var(--danger)}
+  .row-mid{flex:1;min-width:0;display:flex;flex-direction:column;gap:7px}
+  .row-title{font-size:19px;font-weight:840;letter-spacing:-.055em;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .row:has(:focus-visible) .row-title{white-space:normal;overflow-wrap:anywhere}
+  .row-sub{font-size:14px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .row-prog{display:flex;align-items:center;gap:10px;min-width:0;font-size:14px}
+  .track{position:relative;height:8px;border-radius:9px;overflow:hidden;background:#19181E1A}
+  .row-prog .track{flex:0 1 430px;min-width:60px}
+  .bar-fill{display:block;height:100%;width:0;border-radius:9px;background:var(--point);transition:width .4s ease}
+  .bar-fill.wait{animation:slide 1.3s linear infinite}
+  .row-meta{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .row-prog .row-meta{flex:0 0 auto}
+  .row-meta b{margin-right:9px}
+  .tone-danger{color:var(--danger)} .tone-warn{color:var(--warn)} .tone-muted{color:var(--muted)}
+  .row-meta[role=button]{align-self:flex-start;max-width:100%;cursor:pointer;border-radius:6px} .row-meta[role=button]:hover{text-decoration:underline}
+  .pill{flex:none;padding:5px 10px;border-radius:99px;font-size:14px;font-weight:750;color:var(--success);background:var(--success-soft)}
+  .row-acts{flex:none;display:flex;align-items:center;gap:12px}
+  .act{min-height:44px}
+  .act.remove{width:38px;min-height:38px;padding:0;background:none} .act.remove:hover{background:#19181E12;filter:none}
+  .narrow .row{gap:14px} .narrow .row-acts{gap:6px}
+  .narrow .act.folds{width:44px;padding:0} .narrow .act.folds span{display:none}
+  .none{padding:48px 20px;text-align:center;color:var(--muted)}
 
-  .empty{display:flex;flex-direction:column;align-items:center;justify-content:center;
-         gap:12px;padding:74px 20px;text-align:center}
-  .empty-ic{display:flex;align-items:center;justify-content:center;width:64px;height:64px;
-            border-radius:14px;background:var(--accent-soft)}
-  .empty-t{font-size:15px;font-weight:700;color:var(--ink3)}
-  .empty-d{font-size:13px;color:var(--muted2);line-height:1.6}
-  .empty-d b{color:var(--accent-strong)}
-  :is(button,input,summary,[role=button]):focus-visible{outline:2px solid var(--accent-strong);outline-offset:-2px}
+  /* ── 광고 자리 (작은 창에서도 문구를 자르지 않는다) ── */
+  .adbar{position:relative;display:flex;align-items:center;justify-content:center;flex:none;height:72px;overflow:hidden;
+         background:var(--foot);cursor:pointer}
+  .ad-img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;z-index:2}
+  .adtag{position:absolute;left:18px;z-index:3;padding:1px 6px;border:1px solid #8888;border-radius:5px;background:var(--foot);
+         font-size:13px;font-weight:760;letter-spacing:0;color:#5A5960}
+  .ad-txt{padding:0 70px;text-align:center;font-size:14px;color:#5A5960} .ad-txt b{color:var(--ink)}
+  .adbar:focus-visible{outline-offset:-3px}
+  @media (max-height:699px){ .adbar{height:58px} }
 
-  /* ── 상태바 ── */
-  .statusbar{display:flex;align-items:center;justify-content:space-between;gap:14px;height:26px;
-             padding:0 12px;background:#F0F0F1;border-top:1px solid #E2E2E5;flex:none}
-  .st-left{display:flex;align-items:center;gap:6px;min-width:0;cursor:pointer}
-  .st-left span{font-size:11.5px;color:#6B6B6F;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .st-left:hover span{color:var(--ink3);text-decoration:underline}
-  .st-retry{flex:none;padding:0 8px;height:20px;border:1px solid #C9C9CE;border-radius:5px;background:#fff;
-            font-size:11.5px;font-weight:600;color:var(--ink3);cursor:pointer}
-  .st-right{flex:none;margin-left:auto;font-size:11.5px;color:#6B6B6F;font-weight:600}
-
-  /* ── 모달 ── */
-  .overlay{position:fixed;inset:0;z-index:60;display:none;align-items:center;justify-content:center;
-           padding:24px;background:rgba(20,20,22,.42)}
+  /* ── 대화상자 ── */
+  .overlay{position:fixed;inset:0;z-index:60;display:none;align-items:center;justify-content:center;padding:16px;background:#19181E73}
   .overlay.on{display:flex;animation:fade .15s ease}
-  .modal{width:560px;max-width:100%;max-height:100%;display:flex;flex-direction:column;
-         background:#fff;border:1px solid #D8D8DB;border-radius:8px;
-         box-shadow:0 24px 60px rgba(0,0,0,.35);overflow:hidden;animation:pop .16s ease}
-  .mscroll{flex:1 1 auto;min-height:0;overflow-y:auto}      /* 길면 안쪽만 스크롤 */
-  .mhead,.savebar,.mfoot{flex:none}                        /* 제목·버튼은 항상 보인다 */
-  .mhead{display:flex;align-items:center;justify-content:space-between;padding:13px 16px;
-         background:#F6F6F7;border-bottom:1px solid #E6E6E9}
-  .mhead .mt{font-size:13.5px;font-weight:700;color:var(--ink)}
-  .mx{display:flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:4px;
-      border:none;background:transparent;color:var(--muted);cursor:default;font-family:inherit}
-  .mx:hover{background:#E6E6E9;color:var(--ink3)}
+  .modal{display:flex;flex-direction:column;width:460px;max-width:100%;max-height:100%;overflow:hidden;
+         border-radius:24px;background:var(--paper);box-shadow:0 12px 40px #26212940;animation:pop .18s ease}
+  .mscroll{flex:1 1 auto;min-height:0;overflow-y:auto;padding:24px}   /* 길면 안쪽만 스크롤 */
+  .mhead,.band,.mfoot{flex:none}                                      /* 제목과 버튼은 늘 보인다 */
+  .mhead{display:flex;align-items:center;justify-content:space-between;padding:18px 14px 0 24px}
+  .mfoot{display:flex;align-items:center;justify-content:flex-end;gap:10px;padding:14px 24px 22px}
+  .modal h2{overflow-wrap:anywhere}
+  .modal p{line-height:1.6;overflow-wrap:anywhere}
+  .band{position:relative;height:112px;padding:23px 26px;overflow:hidden;background:var(--area)}
+  .band img{position:absolute;right:62px;top:18px;width:78px;transform:rotate(-6deg);pointer-events:none}
+  .band b,.band h2{position:relative} .band h2{margin-top:9px}
+  .band .icon{position:absolute;right:10px;top:10px}
+  .sect+.sect{margin-top:20px;padding-top:20px;border-top:1px solid var(--hair)}
+  .sect h3{margin-bottom:10px} .sect .spread h3{margin:0}
+  .sect .small{margin-top:5px;line-height:1.5}
+  .sect label{cursor:pointer}
 
-  /* 분석/다운로드 모달 */
-  .mbody-pad{padding:18px 16px}
-  .vinfo{display:flex;gap:16px;align-items:flex-start}
-  .vthumb{position:relative;flex:none;width:224px;aspect-ratio:16/9;border-radius:6px;overflow:hidden;
-          background:linear-gradient(135deg,#241a12,#6b3d10 55%,var(--accent));
-          display:flex;align-items:center;justify-content:center}
-  .vthumb img{width:100%;height:100%;object-fit:cover}
-  .vplay{width:42px;height:42px;border-radius:50%;background:rgba(255,255,255,.92);
-         display:flex;align-items:center;justify-content:center}
-  .vleft{flex:none;width:224px;display:flex;flex-direction:column;gap:10px}
-  .vtitle{font-size:12.5px;font-weight:700;color:var(--ink2);line-height:1.4;
-          display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-  .vmeta{font-size:11.5px;color:var(--muted)}
-  .vright{flex:1;min-width:0;display:flex;flex-direction:column}
-  .tabs{display:flex;gap:3px;padding:3px;background:#EEEEF0;border-radius:6px;margin-bottom:11px}
-  .seg{flex:1;height:30px;border-radius:5px;border:none;cursor:default;font-size:12.5px;font-weight:700;
-       font-family:inherit;background:transparent;color:var(--muted);transition:all .12s}
-  .seg.on{background:#fff;color:#1B1D21;box-shadow:0 1px 2px rgba(0,0,0,.12)}
-  #mPicker{display:flex;flex-direction:column;gap:8px;max-height:210px;overflow-y:auto;padding-right:4px}
-  .fmtrow{display:flex;gap:6px}
-  .fmtbtn{flex:1;display:flex;flex-direction:column;align-items:flex-start;gap:1px;padding:7px 11px;
-          border-radius:6px;border:1px solid #E4E6E9;background:#fff;cursor:default;font-family:inherit;
-          font-size:12.5px;font-weight:700;color:#1B1D21}
-  .fmtbtn.on{border-color:var(--accent);background:var(--accent-soft)}
-  .fmtbtn .fmtnote{font-size:10px;font-weight:500;color:var(--muted3)}
-  .qrow{display:flex;align-items:center;gap:10px;width:100%;padding:9px 12px;border-radius:6px;
-        cursor:default;text-align:left;border:1px solid #E4E6E9;background:#fff;font-family:inherit}
-  .qrow.on{border-color:var(--accent);background:var(--accent-soft)}
-  .radio{flex:none;display:flex;align-items:center;justify-content:center;width:17px;height:17px;
-         border-radius:50%;border:2px solid #CDD1D6}
-  .radio.on{border-color:var(--accent)}
-  .radio .dot{width:8px;height:8px;border-radius:50%;background:transparent}
-  .radio.on .dot{background:var(--accent)}
-  .qmeta{display:flex;flex-direction:column;align-items:flex-start;gap:1px}
-  .qres{font-size:13px;font-weight:700;color:#1B1D21}
-  .qnote{font-size:10.5px;color:var(--muted3)}
-  .savebar{display:flex;align-items:center;gap:9px;padding:11px 16px;background:#FAFBFB;border-top:1px solid #EEEFF1}
-  .savebar .p{flex:1;min-width:0;font-size:12px;color:#5B6068;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .btn-sec{flex:none;height:30px;padding:0 12px;border-radius:5px;border:1px solid #DFE1E4;background:#fff;
-           color:#3A3F45;font-size:12px;font-weight:600;font-family:inherit;cursor:default}
-  .btn-sec:hover{background:#F2F3F5}
-  .mfoot{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:12px 16px;border-top:1px solid #EEEFF1}
-  .btn-cancel{height:36px;padding:0 16px;border-radius:5px;border:1px solid #DFE1E4;background:#fff;
-              color:#3A3F45;font-size:13px;font-weight:600;font-family:inherit;cursor:default}
-  .btn-cancel:hover{background:#F4F5F7}
-
-  .spinner{width:30px;height:30px;border:3px solid #EAEAEC;border-top-color:var(--accent);
-           border-radius:50%;animation:spin .8s linear infinite}
-  .mload{display:flex;flex-direction:column;align-items:center;gap:13px;padding:40px 0}
-  .mload .t{font-size:12.5px;color:var(--muted)}
+  .mload{display:flex;flex-direction:column;align-items:center;gap:16px;padding:34px 24px 40px;color:var(--muted)}
+  .spinner{width:38px;height:38px;border:5px solid #19181E1A;border-top-color:var(--point);border-radius:50%;animation:spin .8s linear infinite}
   #mErr,#mContent{display:none;flex:1 1 auto;min-height:0;flex-direction:column}
-  .merr .mscroll{padding:20px 18px 16px}
-  .merr .et{font-size:15px;font-weight:700;color:var(--ink);overflow-wrap:anywhere}
-  .merr .ec,.merr .ef{font-size:12.5px;line-height:1.6;color:var(--ink3);margin-top:7px;overflow-wrap:anywhere}
-  .merr .ef{font-weight:600}
-  .merr details{margin-top:14px;font-size:11.5px;color:var(--muted)}
-  .merr summary{cursor:pointer;width:max-content}
-  .merr pre{margin:8px 0 0;padding:10px 11px;max-height:120px;overflow:auto;border-radius:5px;background:#F5F5F7;
-            color:#4A4A4E;font-size:11px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
-  @media (max-width:600px){ .vinfo{flex-direction:column} .vright{width:100%} }   /* 화면 확대 */
+  .merr h3{margin-bottom:10px;line-height:1.3;overflow-wrap:anywhere} .merr .ef{margin-top:6px;font-weight:710}
+  .merr details{margin-top:16px;font-size:14px;color:var(--muted)} .merr summary{width:max-content;min-height:32px;line-height:32px;cursor:pointer;border-radius:8px}
+  .merr pre{max-height:130px;margin:6px 0 0;padding:12px 14px;overflow:auto;border-radius:15px;background:var(--soft);color:var(--ink);
+            font:500 13px/1.5 Pretendard,"Malgun Gothic",sans-serif;letter-spacing:-.01em;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
+  .vinfo{display:flex;gap:24px;align-items:flex-start}
+  .vleft{flex:none;width:240px}
+  .vthumb{display:flex;align-items:center;justify-content:center;width:100%;aspect-ratio:16/9;margin-bottom:12px;border-radius:15px;overflow:hidden;
+          background:var(--soft);color:var(--muted)}
+  .vthumb img{width:100%;height:100%;object-fit:cover} .vthumb .ico{width:34px;height:34px}
+  .vtitle{font-weight:780;line-height:1.35;overflow:hidden;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical}
+  .vmeta{margin-top:5px;font-size:14px;color:var(--muted)}
+  .vright{flex:1;min-width:0;display:flex;flex-direction:column;gap:12px}
+  .tabs{display:flex;gap:4px;padding:4px;border-radius:99px;background:var(--soft)}
+  .seg{flex:1;background:none;color:var(--muted)} .seg.on{background:var(--card);color:var(--ink);box-shadow:0 1px 3px #19181E2E}
+  .plrow label{display:flex;align-items:center;gap:12px;padding:11px 14px;border-radius:15px;background:var(--soft);font-size:14px;line-height:1.45;cursor:pointer}
+  #mPicker{display:flex;flex-direction:column;gap:8px}
+  .fmtrow{display:flex;gap:8px}
+  .fmtbtn,.qrow{border:1px solid #19181E33;border-radius:15px;background:var(--card);text-align:left}
+  .fmtbtn{flex:1;min-width:0;min-height:54px;flex-direction:column;align-items:flex-start;gap:2px;padding:7px 14px;white-space:normal}
+  .fmtnote,.qnote{font-size:13px;font-weight:560;color:var(--muted)}
+  .qrow{width:100%;min-height:44px;justify-content:flex-start;gap:12px;padding:6px 14px}
+  .fmtbtn.on,.qrow.on{border-color:var(--point);box-shadow:inset 0 0 0 1px var(--point)}
+  .radio{flex:none;width:18px;height:18px;border:2px solid var(--edge);border-radius:50%} .radio.on{border:6px solid var(--point)}
+  .savebar{display:flex;align-items:center;gap:9px;flex:none;padding:12px 24px 0;font-size:14px}
+  .savebar .p{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .pathrow{display:flex;gap:8px;align-items:center}
+  .pathrow input{flex:1;font-size:14px}
+  .tos{display:flex;flex-direction:column;gap:12px;margin:0;padding:0;list-style:none;counter-reset:n;font-size:15px;line-height:1.5}
+  .tos li{display:flex;gap:12px;counter-increment:n}
+  .tos li::before{content:counter(n);flex:none;width:24px;height:24px;border-radius:50%;background:var(--soft);color:var(--ink);
+                  font-size:13px;font-weight:800;line-height:24px;text-align:center;letter-spacing:0}
+  .upd-prog,.upd-err{display:none;margin-top:16px} .upd-prog.on,.upd-err.on{display:block}
+  .upd-ptxt{margin-top:8px;font-size:14px}
+  .upd-err{padding:12px 14px;border-radius:15px;background:#FBE4E2;color:var(--danger);font-size:14px;line-height:1.5}
+  .acts{display:flex;gap:10px;flex-wrap:wrap;margin-top:20px}
+  @media (max-width:600px){ .vinfo{flex-direction:column} .vleft,.vright{width:100%} .vleft{display:flex;gap:14px} .vthumb{width:140px;flex:none} }
+  @media (max-height:599px){ .band{height:88px;padding-block:13px} .band h2{margin-top:5px} .band img{top:12px;width:64px}
+                             .mscroll{padding-block:16px} .mfoot{padding-block:10px 14px} .mhead{padding:12px 14px 8px 24px}
+                             .mscroll + *{border-top:1px solid var(--hair)} }
 
-  /* 설정 모달 */
-  .field-lbl{font-size:11px;font-weight:700;color:var(--muted2);letter-spacing:.04em}
-  .pathinput{flex:1;min-width:0;height:34px;border:1px solid #DFE1E4;border-radius:5px;padding:0 11px;
-             font-size:12px;color:#3A3F45;background:#FAFBFB;user-select:text}
-
-  /* 약관 모달 */
-  .tos-item{display:flex;gap:11px;align-items:flex-start;margin-bottom:11px}
-  .tos-num{flex:none;width:20px;height:20px;border-radius:50%;background:var(--accent-soft);color:var(--accent-strong);
-           font-size:11px;font-weight:800;display:flex;align-items:center;justify-content:center;margin-top:1px}
-  .tos-txt{font-size:12.5px;color:#3A3F48;line-height:1.55}
-
-  /* 시작/종료 팝업 광고 — web_ui/popup_start.png · popup_exit.png 있으면 그 이미지(4:3)로 표시.
-     없으면 onerror 로 .noimg 켜져 아래 텍스트 카드(.exit-fallback)로 폴백. 권장 720×540. */
-  .exit-ad{position:relative;display:block;border-radius:10px;overflow:hidden;cursor:default;
-           background:linear-gradient(135deg,#1b2230,#2a3450 55%,#3c4774);box-shadow:0 6px 18px rgba(27,34,48,.28)}
-  .exit-img{display:block;width:100%;aspect-ratio:4/3;object-fit:cover}  /* 사용자 디자인 팝업 */
-  .exit-fallback{display:none;padding:22px}                               /* 이미지 없을 때만 노출 */
-  .exit-ad.noimg .exit-fallback{display:block}
-  .exit-ad .tag{position:absolute;top:10px;right:12px;z-index:2;font-size:8.5px;font-weight:800;letter-spacing:.1em;
-       color:rgba(255,255,255,.42);border:1px solid rgba(255,255,255,.22);border-radius:3px;padding:0 4px}
-  .exit-ad .o{width:38px;height:38px;border-radius:10px;background:linear-gradient(150deg,#ff8a4c,#ff5a2e);
-       display:flex;align-items:center;justify-content:center;color:#fff;font-size:18px;font-weight:900}
-  .exit-ad .h{font-size:19px;font-weight:800;color:#fff;line-height:1.34;margin:14px 0 8px}
-  .exit-ad .d{font-size:12.5px;color:#b9c0d2;line-height:1.5;margin-bottom:18px}
-  .exit-ad .cta{display:inline-flex;align-items:center;height:38px;padding:0 20px;border-radius:999px;
-       background:linear-gradient(150deg,#ff8a4c,#ff5a2e);color:#fff;font-size:13px;font-weight:700}
-
-  /* 하단 OFFCUT 띠배너 (메인 화면) — web_ui/banner.png 있으면 그 이미지로 꽉 채움.
-     표시 크기 840×100 (창 폭에 맞춰 가변). 사용자 디자인 배너 권장 1680×200(2배). */
-  .adbar{position:relative;overflow:hidden;display:flex;align-items:center;gap:14px;margin:0 10px 10px;
-         padding:0 20px;height:100px;border-radius:8px;cursor:default;flex:none;
-         background:linear-gradient(108deg,#1b2230,#28324c 58%,#3a4470);box-shadow:0 2px 8px rgba(27,34,48,.18)}
-  .adbar:hover{filter:brightness(1.06)}
-  .ad-img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;z-index:2}  /* 사용자 디자인 배너: 작은 창에서도 문구를 자르지 않음 */
-  .adtag{position:absolute;top:7px;right:9px;z-index:3;font-size:8px;font-weight:800;letter-spacing:.1em;
-         color:#fff;background:rgba(20,24,34,.78);border-radius:3px;padding:1px 4px}
-  .ad-o{flex:none;width:46px;height:46px;border-radius:10px;background:linear-gradient(150deg,#ff8a4c,#ff5a2e);
-        display:flex;align-items:center;justify-content:center;color:#fff;font-size:22px;font-weight:900;
-        box-shadow:0 3px 10px rgba(255,90,46,.4)}
-  .ad-txt{flex:1;min-width:0}
-  .ad-t1{font-size:14px;font-weight:800;color:#fff;letter-spacing:.03em;display:flex;align-items:center;gap:7px}
-  .ad-pill{font-size:9.5px;font-weight:700;color:#ffb892;background:rgba(255,122,69,.16);border-radius:3px;padding:1px 6px}
-  .ad-t2{font-size:12.5px;color:#cdd3e2;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .ad-cta{flex:none;display:inline-flex;align-items:center;height:34px;padding:0 16px;border-radius:999px;
-          background:var(--accent-strong);color:#fff;font-size:13px;font-weight:700;
-          box-shadow:0 3px 10px rgba(255,90,46,.32)}
-
-  /* 새 버전 알림 배너 (업데이트 체크 → Python 이 updateAvailable() 호출) */
-  .updbar{display:none;align-items:center;gap:10px;margin:8px 10px 0;padding:9px 14px;
-          border-radius:8px;background:var(--accent-soft);border:1px solid #FFD9B8;flex:none}
-  .updbar.on{display:flex}
-  .updbar .t{flex:1;min-width:0;font-size:12.5px;font-weight:600;color:var(--ink3);
-             white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .updbar .go{flex:none;height:28px;padding:0 14px;border-radius:5px;border:none;cursor:default;
-              background:var(--accent-strong);color:#fff;font-size:12px;font-weight:700;font-family:inherit}
-  .updbar .go:hover{filter:brightness(.92)}
-  .updbar .go:disabled{opacity:.5;filter:none}
-  /* 자동 업데이트 진행률 — 받는 동안에만 보인다 */
-  .updbar .bar{flex:none;display:none;width:110px;height:5px;border-radius:3px;
-               background:#FFD9B8;overflow:hidden}
-  .updbar.busy .bar{display:block}
-  .updbar .bar > i{display:block;height:100%;width:0;background:var(--accent);transition:width .2s}
-
-  /* 업데이트 해야합니다 모달 */
-  .upd-ic{width:44px;height:44px;border-radius:12px;background:var(--accent-soft);
-          display:flex;align-items:center;justify-content:center;flex:none}
-  .upd-ver{display:inline-flex;align-items:center;padding:2px 8px;border-radius:99px;
-           background:var(--accent-soft);color:var(--accent-strong);font-size:11.5px;font-weight:700}
-  .upd-prog{display:none;margin-top:14px;padding:11px 12px;border-radius:7px;
-            background:#FAFBFB;border:1px solid #ECEEEF}
-  .upd-prog.on{display:block}
-  .upd-pbar{height:6px;border-radius:3px;background:#E9E9ED;overflow:hidden}
-  .upd-pfill{height:100%;width:0;border-radius:3px;background:var(--accent);transition:width .2s}
-  .upd-ptxt{margin-top:7px;font-size:11.5px;font-weight:600;color:#5E5E62}
-  .upd-err{display:none;margin-top:12px;padding:10px 12px;border-radius:6px;
-           background:#FDF2F2;border:1px solid #F5C6C6;color:var(--danger);font-size:12px;line-height:1.45}
-  .upd-err.on{display:block}
-
-  /* 토스트 */
-  /* 상태줄(26) + 띠배너(100) + 여백(10) 위에 띄워 겹치지 않게 한다 */
-  #toast{position:fixed;left:50%;bottom:146px;transform:translateX(-50%);z-index:90;
-         max-width:80%;padding:10px 16px;border-radius:8px;background:rgba(27,27,29,.92);color:#fff;
-         font-size:12.5px;font-weight:600;box-shadow:0 8px 24px rgba(0,0,0,.3);
-         opacity:0;pointer-events:none;transition:opacity .2s,transform .2s}
+  /* ── 폴더 메뉴 · 토스트 ── */
+  .menu{position:fixed;z-index:50;display:none;flex-direction:column;min-width:170px;padding:8px;border-radius:18px;background:var(--card);box-shadow:0 10px 30px #26212940}
+  .menu.on{display:flex} .menu button{justify-content:flex-start;min-height:40px;padding:0 14px;border-radius:12px;background:none}
+  .menu button:hover{background:var(--soft);filter:none}
+  #toast{position:fixed;left:50%;bottom:110px;z-index:90;max-width:min(80%,640px);width:max-content;padding:14px 18px;border-radius:18px;
+         background:var(--ink);color:#fff;font-size:15px;line-height:1.4;overflow-wrap:anywhere;opacity:0;pointer-events:none;
+         transform:translateX(-50%);transition:opacity .2s,transform .2s}
+  body:has(.overlay.on) #toast{top:20px;bottom:auto}          /* 대화상자의 버튼을 가리지 않게 위로 */
   #toast.on{opacity:1;transform:translateX(-50%) translateY(-4px)}
+  @media (prefers-reduced-motion:reduce){ *{animation-duration:.01ms!important;transition:none!important} .bar-fill.wait{animation:none;width:100%!important;opacity:.55} }
 </style>
 </head>
 <body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+  <symbol id="i-min" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+  <symbol id="i-max" viewBox="0 0 24 24"><path d="M5 5h14v14H5Z"/></symbol>
+  <symbol id="i-restore" viewBox="0 0 24 24"><path d="M4 8h12v12H4ZM8 8V4h12v12h-4"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19L19 5"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><path d="M10 2h4l.8 2.4 2.1 1.2 2.5-.4 2 3.5-1.7 2v2.6l1.7 2-2 3.5-2.5-.4-2.1 1.2L14 22h-4l-.8-2.4-2.1-1.2-2.5.4-2-3.5 1.7-2v-2.6l-1.7-2 2-3.5 2.5.4 2.1-1.2ZM15.5 12a3.5 3.5 0 1 1-7 0a3.5 3.5 0 1 1 7 0"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M2 7Q2 4 5 4h5l3 3h6q3 0 3 3v7q0 3-3 3H5q-3 0-3-3ZM2 10h20"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14l4-4M8 10l-3 3a4.25 4.25 0 0 0 6 6l3-3M10 8l3-3a4.25 4.25 0 0 1 6 6l-3 3"/></symbol>
+  <symbol id="i-paste" viewBox="0 0 24 24"><path d="M9 5H6Q4 5 4 7v12q0 2 2 2h12q2 0 2-2V7q0-2-2-2h-3M9 3h6v4H9ZM9 12h6m-6 4h4"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></symbol>
+  <symbol id="i-retry" viewBox="0 0 24 24"><path d="M3 4v6h6M3 10a9 9 0 1 1 1 7"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M6 4L19 12 6 20Z"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><path d="M6 6h12v12H6Z"/></symbol>
+  <symbol id="i-bin" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7"/></symbol>
+  <symbol id="i-save" viewBox="0 0 24 24"><path d="M12 2v13m-5-5 5 5 5-5M4 16v5h16v-5"/></symbol>
+  <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M14 2 4 14h7l-1 8 10-12h-7Z"/></symbol>
+</defs></svg>
 <div class="app">
 
-  <!-- 타이틀바 -->
-  <div class="titlebar">
-    <div class="tb-left pywebview-drag-region">
-      <div class="logo">🥬</div>
+  <!-- 큰 면: 제목줄 · 링크 · 자주 쓰는 설정 -->
+  <div class="hero">
+    <div class="edge-top" onmousedown="api().win_resize_top()"></div>
+    <img class="art" src="assets/icon-large.svg" alt="">
+    <!-- 끌기는 app-region 이 맡는다. 지원하지 않는 WebView2 에서만 아래 두 이벤트가 온다 -->
+    <header class="titlebar" onmousedown="dragWindow(event)" ondblclick="if(!event.target.closest('button')) api().win_maximize()">
+      <img src="assets/icon.svg" alt="">
       <span class="tb-name" id="appTitle">싹싹김치 비디오 다운로더</span>
+      <span class="grow"></span>
+      <button class="bare set" id="setBtn" onclick="openSettings()"><svg class="ico"><use href="#i-gear"/></svg>설정</button>
+      <span style="flex:none"><button class="cap" aria-label="최소화" title="최소화" onclick="api().win_minimize()"><svg class="ico"><use href="#i-min"/></svg></button><button class="cap" id="capMax" aria-label="최대화" title="최대화" onclick="api().win_maximize()"><svg class="ico"><use id="capMaxIcon" href="#i-max"/></svg></button><button class="cap close" aria-label="닫기" title="닫기" onclick="api().win_close()"><svg class="ico"><use href="#i-x"/></svg></button></span>
+    </header>
+    <div class="hero-main">
+      <h1>비디오 다운로드</h1>
+      <div class="linkbar">
+        <svg class="ico"><use href="#i-link"/></svg>
+        <input id="linkInput" type="text" aria-label="동영상 링크" placeholder="동영상 링크를 입력하세요" autocomplete="off" spellcheck="false"
+               oninput="renderPasteLabel()" onkeydown="if(event.key==='Enter' && !event.isComposing) pasteAnalyze()">
+        <button class="main big js-start" id="pasteBtn" onclick="pasteAnalyze()"><svg class="ico"><use href="#i-paste"/></svg><span id="pasteLbl">링크 붙여넣기</span></button>
+      </div>
+      <div class="tools">
+        <button class="bare js-smart" id="smartBtn" role="switch" aria-checked="false" onclick="toggleSmart()" title="켜면 붙여넣기 즉시 기본 화질로 다운로드합니다"><svg class="ico"><use href="#i-bolt"/></svg>스마트 모드<span class="switch"></span></button>
+        <span class="fmt" id="fmtNow" title="다음 영상에 쓰는 형식과 화질"></span>
+        <span class="grow"></span>
+        <button class="bare folder" aria-haspopup="menu" onclick="toggleFolderMenu(this)"><svg class="ico"><use href="#i-folder"/></svg>저장 폴더<span class="nm js-folder" id="folderName"></span><svg class="ico"><use href="#i-down"/></svg></button>
+      </div>
     </div>
-    <div class="caps">
-      <div class="cap" role="button" tabindex="0" aria-label="최소화" title="최소화" onclick="api().win_minimize()"><svg width="10" height="10" viewBox="0 0 12 12"><rect x="1" y="5.5" width="10" height="1" fill="currentColor"/></svg></div>
-      <div class="cap" role="button" tabindex="0" aria-label="최대화" title="최대화" onclick="api().win_maximize()"><svg width="10" height="10" viewBox="0 0 12 12" fill="none"><rect x="1.8" y="1.8" width="8.4" height="8.4" stroke="currentColor" stroke-width="1.1"/></svg></div>
-      <div class="cap close" role="button" tabindex="0" aria-label="닫기" title="닫기" onclick="api().win_close()"><svg width="10" height="10" viewBox="0 0 12 12"><path d="M1.5 1.5 10.5 10.5M10.5 1.5 1.5 10.5" stroke="currentColor" stroke-width="1.2"/></svg></div>
-    </div>
   </div>
 
-  <!-- 툴바 -->
-  <div class="toolbar">
-    <button class="btn-primary js-start" id="pasteBtn" onclick="pasteAnalyze()">
-      <span id="pasteIcon" style="display:inline-flex"><svg width="16" height="16" viewBox="0 0 24 24" fill="none"><rect x="8" y="3" width="8" height="4" rx="1" stroke="#fff" stroke-width="1.9"/><path d="M16 5h2a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2" stroke="#fff" stroke-width="1.9"/><path d="M12 11v6m0 0 2-2M12 17l-2-2" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
-      <span id="pasteLbl">링크 붙여넣기</span>
-    </button>
-    <div class="grow"></div>
-    <button class="smart" id="smartBtn" onclick="toggleSmart()" title="켜면 붙여넣기 즉시 기본 화질로 다운로드합니다">
-      <svg id="smartIcon" width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="m13 2-9 11h6l-2 9 9-11h-6z" stroke="#9A9A9E" stroke-width="1.6" stroke-linejoin="round"/></svg>
-      <span class="lbl">스마트 모드</span>
-      <span class="switch" id="smartTrack"><span class="knob" id="smartKnob"></span></span>
-    </button>
-    <div class="vdiv"></div>
-    <button class="iconbtn" title="설정" onclick="openSettings()">
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z" stroke="currentColor" stroke-width="1.7"/><path d="M19.4 13.5a1.7 1.7 0 0 0 .34 1.87 2 2 0 1 1-2.83 2.83 1.7 1.7 0 0 0-2.87 1.2V21a2 2 0 1 1-4 0 1.7 1.7 0 0 0-2.83-1.2 2 2 0 1 1-2.83-2.83A1.7 1.7 0 0 0 4.6 14a2 2 0 1 1 0-4 1.7 1.7 0 0 0 1.2-2.83 2 2 0 1 1 2.83-2.83A1.7 1.7 0 0 0 11.46 5.4 2 2 0 1 1 15.4 5.4a1.7 1.7 0 0 0 2.83 1.2 2 2 0 1 1 2.83 2.83A1.7 1.7 0 0 0 19.4 13.5Z" stroke="currentColor" stroke-width="1.4"/></svg>
-    </button>
+  <!-- 필요한 파일(FFmpeg) 준비 상태 -->
+  <div class="note" id="ffNote" role="status">
+    <span class="t" id="ffText"></span>
+    <button class="line" id="stRetry" style="display:none" onclick="retryFfmpeg()"><svg class="ico"><use href="#i-retry"/></svg>다시 받기</button>
   </div>
 
-  <!-- 필터바 -->
-  <div class="filterbar">
-    <button class="ft" id="ftAll" onclick="setFilter('all')">전체<span class="c" id="cAll">0</span></button>
-    <button class="ft" id="ftActive" onclick="setFilter('active')">진행 중<span class="c" id="cActive">0</span></button>
-    <button class="ft" id="ftDone" onclick="setFilter('done')">완료<span class="c" id="cDone">0</span></button>
-    <div class="grow"></div>
-    <button class="clear" onclick="clearDone()">
-      <svg width="13" height="13" viewBox="0 0 24 24" fill="none"><path d="M5 7h14M9 7V5h6v2m-1 0v12a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1V7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      완료 항목 지우기
-    </button>
-  </div>
-
-  <!-- 새 버전 알림 배너 -->
-  <div class="updbar" id="updBar">
+  <!-- 새 버전 알림 -->
+  <div class="note updbar" id="updBar">
     <span class="t" id="updText"></span>
-    <span class="bar"><i id="updFill"></i></span>
-    <button class="go" id="updGo">지금 업데이트</button>
-    <button class="mx" aria-label="닫기" id="updClose" onclick="$('updBar').classList.remove('on')">✕</button>
+    <span class="track"><i class="bar-fill" id="updFill"></i></span>
+    <button class="main" id="updGo">지금 업데이트</button>
+    <button class="icon" aria-label="닫기" id="updClose" onclick="$('updBar').classList.remove('on')"><svg class="ico"><use href="#i-x"/></svg></button>
+  </div>
+
+  <!-- 거르기 -->
+  <div class="rail">
+    <button class="ft" id="ftAll" onclick="setFilter('all')">전체<span id="cAll">0</span></button>
+    <button class="ft" id="ftActive" onclick="setFilter('active')">진행 중<span id="cActive">0</span></button>
+    <button class="ft" id="ftDone" onclick="setFilter('done')">완료<span id="cDone">0</span></button>
+    <span class="sum" id="stSummary"></span>
+    <button class="bare clear" onclick="askClear()"><svg class="ico"><use href="#i-bin"/></svg>완료 항목 지우기</button>
   </div>
 
   <!-- 목록 -->
   <div class="list" id="list"></div>
 
-  <!-- 하단 OFFCUT 띠배너 — web_ui/banner.png 넣으면 자동으로 그 이미지로 교체됨 -->
+  <div class="menu" id="folderMenu" role="menu" aria-label="저장 폴더">
+    <button role="menuitem" onclick="closeFolderMenu();api().open_folder()"><svg class="ico"><use href="#i-folder"/></svg>폴더 열기</button>
+    <button role="menuitem" onclick="closeFolderMenu();pickFolder()"><svg class="ico"><use href="#i-retry"/></svg>폴더 바꾸기</button>
+  </div>
+
+  <!-- 하단 OFFCUT 띠배너. 그림은 web_ui/banner.png 로 앱 안에 들어 있다 -->
   <div class="adbar" role="button" tabindex="0" aria-label="광고: OFFCUT STUDIO 알아보기" onclick="openPromo()">
     <img class="ad-img" src="banner.png" alt="OFFCUT STUDIO 광고 배너" onerror="this.remove()">
     <span class="adtag">AD</span>
-    <div class="ad-o">O</div>
-    <div class="ad-txt">
-      <div class="ad-t1">OFFCUT STUDIO<span class="ad-pill">추천 도구 · AD</span></div>
-      <div class="ad-t2">촬영부터 편집·자막·납품까지, 영상 제작의 모든 것을 한 곳에서</div>
-    </div>
-    <span class="ad-cta">무료로 시작 →</span>
-  </div>
-
-  <!-- 상태바 -->
-  <div class="statusbar">
-    <div class="st-left" id="stLeft" role="button" tabindex="0" aria-label="저장 폴더 열기" onclick="api().open_folder()" title="저장 폴더 열기">
-      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" style="flex:none"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" stroke="#9A9A9E" stroke-width="1.6" stroke-linejoin="round"/></svg>
-      <span id="stPath">준비 확인 중…</span>
-    </div>
-    <button class="st-retry" id="stRetry" style="display:none" onclick="retryFfmpeg()">다시 받기</button>
-    <span class="st-right" id="stSummary"></span>
+    <span class="ad-txt"><b>OFFCUT STUDIO</b> 추천 도구 · AD</span>
   </div>
 </div>
 
-<!-- 분석 / 다운로드 모달 -->
+<!-- 다운로드 창: 분석 · 화질 고르기 · 실패 안내 -->
 <div class="overlay" id="ovPaste" onclick="if(event.target===this)closePaste()">
-  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="pasteTitle">
-    <div class="mhead"><span class="mt" id="pasteTitle">동영상 다운로드</span><button class="mx" aria-label="닫기" onclick="closePaste()">✕</button></div>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="pasteTitle" style="width:680px">
+    <div class="mhead"><h2 id="pasteTitle">동영상 다운로드</h2><button class="icon" aria-label="닫기" onclick="closePaste()"><svg class="ico"><use href="#i-x"/></svg></button></div>
 
-    <div id="mLoading" class="mload"><div class="spinner"></div><div class="t">영상 정보 분석 중…</div><button class="btn-cancel" id="mLoadClose" onclick="closePaste()">창 닫기</button></div>
+    <div id="mLoading" class="mload"><div class="spinner"></div><div>영상 정보 분석 중…</div><button class="mid" id="mLoadClose" onclick="closePaste()">창 닫기</button></div>
     <div id="mErr" class="merr" role="alert">
       <div class="mscroll">
-      <div class="et" id="mErrTitle"></div>
-      <div class="ec" id="mErrCause"></div>
-      <div class="ef" id="mErrFix"></div>
-      <details id="mErrMore"><summary>자세한 오류 내용</summary><pre id="mErrDetail"></pre></details>
+        <h3 id="mErrTitle"></h3>
+        <p id="mErrCause"></p>
+        <p class="ef" id="mErrFix"></p>
+        <details id="mErrMore"><summary>자세한 오류 내용</summary><pre id="mErrDetail"></pre></details>
       </div>
       <div class="mfoot">
-        <button class="btn-cancel" onclick="closePaste()">닫기</button>
-        <button class="btn-primary" id="mErrRetry">다시 시도</button>
+        <button class="mid" onclick="closePaste()">닫기</button>
+        <button class="mid main" id="mErrRetry"><svg class="ico"><use href="#i-retry"/></svg>다시 시도</button>
       </div>
     </div>
 
     <div id="mContent">
-      <div class="mbody-pad mscroll">
+      <div class="mscroll">
         <div class="vinfo">
           <div class="vleft">
-            <div class="vthumb" id="mThumb"><div class="vplay"><svg width="18" height="18" viewBox="0 0 24 24" fill="#15171A"><path d="M8 5.5v13l11-6.5z"/></svg></div></div>
-            <div class="vtitle" id="mTitle"></div>
-            <div class="vmeta" id="mMeta"></div>
+            <div class="vthumb" id="mThumb"></div>
+            <div><div class="vtitle" id="mTitle"></div><div class="vmeta" id="mMeta"></div></div>
           </div>
           <div class="vright">
             <div class="tabs">
               <button class="seg" id="tabVideo" onclick="pickTab('video')">동영상</button>
               <button class="seg" id="tabAudio" onclick="pickTab('audio')">음원만</button>
             </div>
-            <div id="mPlaylistRow" style="display:none;margin:8px 0 4px;padding:8px 10px;border:1px solid #E7E9ED;border-radius:8px;background:#FAFBFC">
-              <label style="display:flex;align-items:flex-start;gap:8px;font-size:12px;line-height:1.45;color:var(--ink3);cursor:pointer">
-                <input id="mPlaylistAll" type="checkbox" onchange="pickPlaylist(this.checked)" style="width:15px;height:15px;margin-top:1px;accent-color:var(--accent)">
-                <span id="mPlaylistText">이 영상이 속한 재생목록 전체 받기</span>
-              </label>
+            <div class="plrow" id="mPlaylistRow" style="display:none">
+              <label><input class="switch" id="mPlaylistAll" type="checkbox" role="switch" onchange="pickPlaylist(this.checked)"><span id="mPlaylistText">이 영상이 속한 재생목록 전체 받기</span></label>
             </div>
             <div id="mPicker"></div>
           </div>
         </div>
       </div>
       <div class="savebar">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" style="flex:none"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" stroke="#85898F" stroke-width="1.6" stroke-linejoin="round"/></svg>
+        <svg class="ico"><use href="#i-folder"/></svg>
         <span class="p" id="mSave"></span>
-        <button class="btn-sec" onclick="changeSaveFromPopup()">찾아보기</button>
+        <button class="line" onclick="changeSaveFromPopup()">폴더 바꾸기</button>
       </div>
       <div class="mfoot">
-        <button class="btn-cancel" onclick="closePaste()">취소</button>
-        <button class="btn-primary js-start" id="mConfirm" onclick="confirmDownload()">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M12 4v11m0 0 4.5-4.5M12 15l-4.5-4.5M5 19h14" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          다운로드
-        </button>
+        <button class="mid" onclick="closePaste()">취소</button>
+        <button class="mid main js-start" id="mConfirm" onclick="confirmDownload()"><svg class="ico"><use href="#i-save"/></svg>다운로드</button>
       </div>
     </div>
   </div>
 </div>
 
-<!-- 설정 모달 -->
+<!-- 설정 -->
 <div class="overlay" id="ovSettings" onclick="if(event.target===this)closeSettings()">
-  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle" style="width:460px">
-    <div class="mhead"><span class="mt" id="settingsTitle">설정</span><button class="mx" aria-label="닫기" onclick="closeSettings()">✕</button></div>
-    <div class="mbody-pad mscroll">
-      <div class="field-lbl">저장 위치</div>
-      <div style="display:flex;gap:7px;margin-top:8px;align-items:center">
-        <input id="setPath" type="text" class="pathinput" aria-label="저장 위치" readonly>
-        <button class="btn-sec" style="height:34px;padding:0 16px" onclick="pickFolder()">찾기</button>
-        <button class="btn-sec" style="height:34px;padding:0 16px" onclick="api().open_folder()">열기</button>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle" style="width:520px">
+    <div class="band"><img src="assets/icon-large.svg" alt=""><b>싹싹김치 비디오 다운로더</b><h2 id="settingsTitle">설정</h2><button class="icon" aria-label="닫기" onclick="closeSettings()"><svg class="ico"><use href="#i-x"/></svg></button></div>
+    <div class="mscroll">
+      <div class="sect">
+        <h3>저장 폴더</h3>
+        <div class="pathrow">
+          <input id="setPath" type="text" aria-label="저장 폴더" readonly>
+          <button class="line" onclick="pickFolder()">바꾸기</button>
+          <button class="line" onclick="api().open_folder()">열기</button>
+        </div>
       </div>
-      <div style="margin-top:18px;padding-top:15px;border-top:1px solid #EEF0F2">
-        <label style="display:flex;align-items:flex-start;gap:9px;cursor:default">
-          <input id="setCookies" type="checkbox" onchange="setCookieOptIn()"
-                 style="width:16px;height:16px;margin-top:1px;accent-color:var(--accent)">
-          <span>
-            <span style="display:block;font-size:12.5px;font-weight:700;color:var(--ink3)">로그인이 필요한 영상에 브라우저 쿠키 사용</span>
-            <span style="display:block;font-size:11.5px;line-height:1.5;color:var(--muted2);margin-top:3px">기본값은 사용 안 함입니다. 직접 켠 경우에만 로그인 오류 뒤 로컬 브라우저 쿠키를 읽습니다.</span>
-          </span>
-        </label>
+      <div class="sect">
+        <h3>로그인이 필요한 영상</h3>
+        <label class="spread"><span>브라우저 쿠키 사용</span><input class="switch" id="setCookies" type="checkbox" role="switch" onchange="setCookieOptIn()"></label>
+        <p class="small muted">기본값은 사용 안 함입니다. 직접 켠 경우에만 로그인 오류 뒤 로컬 브라우저 쿠키를 읽습니다.</p>
       </div>
-      <div style="margin-top:18px;padding-top:15px;border-top:1px solid #EEF0F2">
-        <label style="display:flex;align-items:flex-start;gap:9px;cursor:default">
-          <input id="setUpdateAuto" type="checkbox" onchange="setUpdateAutoCheck()"
-                 style="width:16px;height:16px;margin-top:1px;accent-color:var(--accent)">
-          <span>
-            <span style="display:block;font-size:12.5px;font-weight:700;color:var(--ink3)">앱 시작 시 업데이트 확인</span>
-            <span style="display:block;font-size:11.5px;line-height:1.5;color:var(--muted2);margin-top:3px">끄면 시작 시 업데이트 서버에 접속하지 않습니다. 아래 버튼으로는 언제든 직접 확인할 수 있습니다.</span>
-          </span>
-        </label>
-      </div>
-      <div style="margin-top:18px;padding-top:15px;border-top:1px solid #EEF0F2;display:flex;align-items:center;justify-content:space-between">
-        <span style="font-size:12px;color:var(--muted2)">현재 버전 <b id="setVer" style="color:var(--ink3)"></b></span>
-        <button class="btn-sec" style="height:30px;padding:0 14px" id="setUpdateCheck" onclick="checkUpdates()">업데이트 확인</button>
+      <div class="sect">
+        <div class="spread"><h3>업데이트</h3><button class="line" id="setUpdateCheck" onclick="checkUpdates()"><svg class="ico"><use href="#i-retry"/></svg>지금 확인</button></div>
+        <label class="spread" style="margin-top:12px"><span>시작할 때 확인</span><input class="switch" id="setUpdateAuto" type="checkbox" role="switch" onchange="setUpdateAutoCheck()"></label>
+        <p class="small muted">끄면 시작할 때 업데이트 서버에 접속하지 않습니다. 지금 확인은 언제든 쓸 수 있습니다.</p>
       </div>
     </div>
-    <div class="mfoot"><button class="btn-primary" id="setDone" onclick="closeSettings()">완료</button></div>
+    <div class="mfoot"><small class="grow">현재 버전 <b id="setVer"></b></small><button class="mid main" id="setDone" onclick="closeSettings()">완료</button></div>
+  </div>
+</div>
+
+<!-- 완료 항목 지우기 확인 -->
+<div class="overlay" id="ovClear" onclick="if(event.target===this)closeOverlay('ovClear')">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="clearHead" aria-describedby="clearText">
+    <div class="mscroll"><h2 id="clearHead">목록에서 지울까요?</h2>
+      <p style="margin-top:14px"><span id="clearText"></span><br>저장한 파일은 그대로 남습니다.</p></div>
+    <div class="mfoot"><button class="mid" id="clearKeep" onclick="closeOverlay('ovClear')">취소</button><button class="mid main" onclick="confirmClear()">목록에서 지우기</button></div>
   </div>
 </div>
 
 <!-- 다운로드 중단 확인 -->
 <div class="overlay" id="ovStop" onclick="if(event.target===this)closeStop()">
-  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="stopHead" aria-describedby="stopTitle" style="width:404px">
-    <div class="mscroll" style="padding:20px">
-      <div id="stopHead" style="font-size:15px;font-weight:700;color:var(--ink)">다운로드를 중단할까요?</div>
-      <div id="stopTitle" style="font-size:12.5px;font-weight:600;color:var(--ink3);margin-top:8px;overflow-wrap:anywhere"></div>
-      <div style="font-size:12px;color:var(--muted);margin-top:6px;line-height:1.55">지금까지 받은 부분은 지워지고 목록에서도 빠집니다. 이미 완료한 파일은 그대로 남습니다.</div>
-    </div>
-    <div class="mfoot">
-      <button class="btn-cancel" id="stopKeep" onclick="closeStop()">계속 받기</button>
-      <button class="btn-primary" onclick="confirmStop()">중단하기</button>
-    </div>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="stopHead" aria-describedby="stopTitle">
+    <div class="mscroll"><h2 id="stopHead">다운로드를 중단할까요?</h2>
+      <p id="stopTitle" style="margin-top:14px;font-weight:760"></p>
+      <p style="margin-top:6px">지금까지 받은 부분은 지워지고 목록에서도 빠집니다. 이미 완료한 파일은 그대로 남습니다.</p></div>
+    <div class="mfoot"><button class="mid" id="stopKeep" onclick="closeStop()">계속 받기</button><button class="mid main" onclick="confirmStop()">중단하기</button></div>
   </div>
 </div>
 
 <!-- 진행 중 작업 종료 확인 (광고 없음) -->
 <div class="overlay" id="ovExit" onclick="if(event.target===this)closeOverlay('ovExit')">
-  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="exitHead" aria-describedby="exitSub" style="width:404px">
-    <div style="padding:20px 20px 0;text-align:center">
-      <div id="exitHead" style="font-size:15px;font-weight:700;color:var(--ink)">이용해 주셔서 감사합니다</div>
-      <div style="font-size:12px;color:var(--muted2);margin-top:4px" id="exitSub">다음에 또 만나요</div>
-    </div>
-    <div style="padding:18px 20px 20px">
-      <div style="display:flex;gap:8px;margin-top:14px">
-        <button class="btn-cancel" style="flex:1;height:38px;display:none" id="exitStay"
-                onclick="closeOverlay('ovExit')">계속 사용</button>
-        <button class="btn-cancel" style="flex:1;height:38px" id="exitQuit" onclick="closeExit()">닫기</button>
-      </div>
-    </div>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="exitHead" aria-describedby="exitSub">
+    <div class="mscroll"><h2 id="exitHead">앱을 종료할까요?</h2><p id="exitSub" style="margin-top:14px"></p></div>
+    <div class="mfoot"><button class="mid" id="exitStay" onclick="closeOverlay('ovExit')">계속 사용</button><button class="mid main" onclick="closeExit()">그래도 종료</button></div>
   </div>
 </div>
 
-<!-- 업데이트 안내 모달 -->
-<div class="overlay" id="ovUpdate" style="z-index:65;background:rgba(20,20,22,.48)" onclick="if(event.target===this)closeUpdateModal()">
-  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="updHead" style="width:420px">
-    <div class="mscroll" style="padding:22px 22px 16px">
-      <div style="display:flex;align-items:center;gap:12px">
-        <div class="upd-ic">
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none"><path d="M12 4v10m0 0 4-4m-4 4-4-4M5 19h14" stroke="#fe780b" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        </div>
-        <div style="min-width:0;flex:1">
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <span id="updHead" style="font-size:16px;font-weight:800;color:var(--ink)">업데이트 해야합니다</span>
-            <span class="upd-ver" id="updModalVer"></span>
-          </div>
-          <div style="font-size:12px;color:var(--muted);margin-top:2px">새 버전이 준비되었습니다</div>
-        </div>
-      </div>
-      <div id="updModalDesc" style="margin-top:14px;font-size:12.5px;color:#3A3F48;line-height:1.58">
-        최신 고화질 다운로드 지원과 오류 수정을 위해 새 버전으로 업데이트해 주세요. 설치가 끝나면 자동으로 다시 실행됩니다.
-      </div>
+<!-- 업데이트 안내 -->
+<div class="overlay" id="ovUpdate" style="z-index:65" onclick="if(event.target===this)closeUpdateModal()">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="updHead">
+    <div class="band"><img src="assets/icon-large.svg" alt=""><b>비디오 다운로더 <span id="updModalVer"></span></b><h2 id="updHead">새 버전이 나왔어요</h2></div>
+    <div class="mscroll">
+      <h3 id="updNotesHead" style="margin-bottom:10px">바뀐 점</h3>
+      <p id="updModalDesc"></p>
+      <p class="small muted" style="margin-top:8px"><span id="updModalFrom"></span> 업데이트. 설치는 '지금 업데이트'를 눌렀을 때만 시작되며, 끝나면 자동으로 다시 실행됩니다.</p>
       <div class="upd-prog" id="updModalProg">
-        <div class="upd-pbar"><div class="upd-pfill" id="updModalFill"></div></div>
+        <div class="track"><div class="bar-fill" id="updModalFill"></div></div>
         <div class="upd-ptxt" id="updModalStatus">새 버전 준비 중…</div>
       </div>
-      <div class="upd-err" id="updModalErr"></div>
-    </div>
-    <div style="display:flex;gap:8px;padding:0 16px 10px;background:#FAFBFB">
-      <button class="btn-sec" style="flex:1;height:32px;font-size:11.5px" id="updSnooze" onclick="snoozeUpdate()">7일 동안 안 보기</button>
-      <button class="btn-sec" style="flex:1;height:32px;font-size:11.5px" id="updSkip" onclick="skipUpdate()">이 버전 건너뛰기</button>
-    </div>
-    <div class="mfoot" style="background:#FAFBFB">
-      <button class="btn-cancel" id="updModalLater" onclick="closeUpdateModal()">나중에</button>
-      <button class="btn-primary" id="updModalGo" style="height:36px;padding:0 18px" onclick="startAppUpdate()">지금 업데이트</button>
+      <div class="upd-err" id="updModalErr" role="alert"></div>
+      <div class="acts">
+        <button class="big main" id="updModalGo" onclick="startAppUpdate()">지금 업데이트</button>
+        <button class="big" id="updModalLater" onclick="closeUpdateModal()">나중에</button>
+      </div>
+      <div class="spread" style="margin-top:14px">
+        <button class="bare" id="updSnooze" onclick="snoozeUpdate()">7일 동안 안 보기</button>
+        <button class="bare muted" id="updSkip" onclick="skipUpdate()">이 버전 건너뛰기</button>
+      </div>
     </div>
   </div>
 </div>
 
-<!-- 이용 안내 모달 -->
-<div class="overlay" id="ovTos" style="z-index:70;background:rgba(20,20,22,.5)">
-  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="tosHead" style="width:484px">
-    <div style="flex:none;padding:18px 20px 14px;border-bottom:1px solid #EEF0F2">
-      <div id="tosHead" style="font-size:14.5px;font-weight:700;color:var(--ink)">이용 안내</div>
-      <div style="font-size:12px;color:var(--muted);margin-top:5px;line-height:1.5">본 프로그램은 사용자가 접근 권한을 가진 영상을 저장하기 위한 도구입니다. 아래 내용은 안내이며 사용 조건에 대한 동의가 아닙니다.</div>
+<!-- 이용 안내 -->
+<div class="overlay" id="ovTos" style="z-index:70">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="tosHead" style="width:560px">
+    <div class="band"><img src="assets/icon-large.svg" alt=""><b>싹싹김치 비디오 다운로더</b><h2 id="tosHead">이용 안내</h2></div>
+    <div class="mscroll">
+      <p style="margin-bottom:18px">본 프로그램은 사용자가 접근 권한을 가진 영상을 저장하기 위한 도구입니다. 아래 내용은 안내이며 사용 조건에 대한 동의가 아닙니다.</p>
+      <ol class="tos">
+        <li><span>저작권 준수 책임은 전적으로 <b>사용자 본인</b>에게 있습니다. 저작권자의 허락 없이 보호되는 콘텐츠를 다운로드·복제·배포하면 법에 저촉될 수 있습니다.</span></li>
+        <li><span>YouTube 등 각 사이트의 이용약관을 준수해야 합니다.</span></li>
+        <li><span>DRM(기술적 보호조치)이 적용된 콘텐츠는 지원하지 않습니다.</span></li>
+        <li><span>본 프로그램은 '있는 그대로(AS-IS)' 제공되며, 사용으로 인한 직·간접적 손해에 대해 제작자는 법이 허용하는 범위에서 책임지지 않습니다.</span></li>
+        <li><span>본 프로그램은 자유 소프트웨어이며 GPL-3.0-only에 따라 사용·수정·재배포할 수 있습니다. 전문과 소스 위치는 설치 폴더의 docs 안에 있습니다. 싹싹김치 이름·로고와 광고 이미지는 BRAND-ASSETS.md를 따릅니다.</span></li>
+      </ol>
     </div>
-    <div class="mscroll" style="padding:14px 20px">
-      <div class="tos-item"><span class="tos-num">1</span><div class="tos-txt">저작권 준수 책임은 전적으로 <b style="color:var(--ink)">사용자 본인</b>에게 있습니다. 저작권자의 허락 없이 보호되는 콘텐츠를 다운로드·복제·배포하면 법에 저촉될 수 있습니다.</div></div>
-      <div class="tos-item"><span class="tos-num">2</span><div class="tos-txt">YouTube 등 각 사이트의 이용약관을 준수해야 합니다.</div></div>
-      <div class="tos-item"><span class="tos-num">3</span><div class="tos-txt">DRM(기술적 보호조치)이 적용된 콘텐츠는 지원하지 않습니다.</div></div>
-      <div class="tos-item"><span class="tos-num">4</span><div class="tos-txt">본 프로그램은 '있는 그대로(AS-IS)' 제공되며, 사용으로 인한 직·간접적 손해에 대해 제작자는 법이 허용하는 범위에서 책임지지 않습니다.</div></div>
-      <div class="tos-item"><span class="tos-num">5</span><div class="tos-txt">본 프로그램은 자유 소프트웨어이며 GPL-3.0-only에 따라 사용·수정·재배포할 수 있습니다. 전문과 소스 위치는 설치 폴더의 docs 안에 있습니다. 싹싹김치 이름·로고와 광고 이미지는 BRAND-ASSETS.md를 따릅니다.</div></div>
-    </div>
-    <div style="flex:none;padding:14px 20px 16px;border-top:1px solid #EEF0F2;background:#FBFBFC">
-      <div style="display:flex;gap:8px">
-        <button class="btn-cancel" onclick="api().win_close()">종료</button>
-        <button class="btn-primary" style="flex:1;height:38px;justify-content:center" id="tosOk" onclick="acceptTos()">확인</button>
-      </div>
-    </div>
+    <div class="mfoot"><button class="mid" onclick="api().win_close()">종료</button><button class="mid main" id="tosOk" onclick="acceptTos()">확인</button></div>
   </div>
 </div>
 
@@ -573,7 +477,6 @@
 
 <script>
 'use strict';
-const ACCENT = '#fe780b';
 const api = () => window.pywebview.api;
 function $(id){ return document.getElementById(id); }
 function escapeHtml(value){
@@ -592,6 +495,9 @@ function safeImageUrl(value){
     return u.protocol === 'https:' && !u.username && !u.password ? u.href : '';
   } catch(e) { return ''; }
 }
+/** 화면 안에 넣어 둔 아이콘. 이름은 코드에 적힌 것만 쓴다. */
+function icon(name){ return `<svg class="ico${name === 'play' || name === 'stop' ? ' fill' : ''}"><use href="#i-${name}"/></svg>`; }
+function folderOf(path){ return String(path || '').split(/[\\/]/).filter(Boolean).pop() || ''; }
 function newJobId(){
   if(window.crypto && typeof window.crypto.randomUUID === 'function')
     return 'd' + window.crypto.randomUUID();
@@ -642,15 +548,56 @@ async function boot(){
   const [ffText, , ffRetry] = S.init.ffmpeg_status || [];
   if(!S.init.ffmpeg_ok || ffRetry){ S.ffmpegMsg = ffText || '필요한 파일 준비 중…'; S.ffmpegRetry = !!ffRetry; }
   (Array.isArray(S.init.history) ? S.init.history : []).forEach(restoreJob);
+  if(S.init.maximized) windowState(true);
   renderSmart(); renderFilters(); renderList(); renderStatus();
   if(!S.init.tos_accepted) openOverlay('ovTos', 'tosOk');
-
 }
 // pywebview 브리지 준비 레이스 양쪽 대비
 (function(){ if(window.pywebview && window.pywebview.api) boot();
   else window.addEventListener('pywebviewready', boot); })();
 
 /* ── 모달 공통: 배경 비활성화 · 포커스 가두기 · 닫은 뒤 되돌리기 ── */
+/* ── 창: 제목줄 끌기와 최대화 표시 ── */
+function dragWindow(e){ if(e.button === 0 && e.detail < 2 && !e.target.closest('button')) api().win_move(); }
+function windowState(maxed){        // Python → JS
+  document.body.classList.toggle('maxed', maxed);
+  $('capMaxIcon').setAttribute('href', maxed ? '#i-restore' : '#i-max');
+  $('capMax').title = maxed ? '이전 크기로' : '최대화';
+  $('capMax').setAttribute('aria-label', $('capMax').title);
+}
+
+/* ── 저장 폴더 메뉴 ── */
+let folderButton = null;
+function closeFolderMenu(){
+  if(!folderButton) return;
+  $('folderMenu').classList.remove('on');
+  const back = folderButton; folderButton = null;
+  back.setAttribute('aria-expanded', 'false');
+  if($('folderMenu').contains(document.activeElement)) back.focus();
+}
+function toggleFolderMenu(button){
+  if(folderButton){ closeFolderMenu(); return; }
+  const menu = $('folderMenu'), at = button.getBoundingClientRect();
+  folderButton = button;
+  button.setAttribute('aria-expanded', 'true');
+  menu.classList.add('on');
+  const below = at.bottom + 6 + menu.offsetHeight <= window.innerHeight;
+  menu.style.top = (below ? at.bottom + 6 : at.top - 6 - menu.offsetHeight) + 'px';
+  menu.style.left = Math.max(8, Math.min(at.left, window.innerWidth - menu.offsetWidth - 8)) + 'px';
+  menu.querySelector('button').focus();
+}
+document.addEventListener('click', e => {
+  if(folderButton && !folderButton.contains(e.target) && !$('folderMenu').contains(e.target)) closeFolderMenu();
+});
+document.addEventListener('keydown', e => {
+  if(!folderButton) return;
+  const items = [...$('folderMenu').querySelectorAll('button')], at = items.indexOf(document.activeElement);
+  if(e.key === 'ArrowDown' || e.key === 'ArrowUp') items[(at + (e.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length].focus();
+  else if(e.key === 'Escape' || e.key === 'Tab') closeFolderMenu();
+  else return;
+  e.preventDefault();
+});
+
 const OV_LAYER = { ovTos: 70, ovUpdate: 65 };   // CSS z-index 와 같은 순서
 const overlays = [];                            // {id, back} 연 순서
 function topOverlay(){
@@ -694,7 +641,10 @@ function closeOverlay(id){
   const scope = top ? $(top.id) : document.querySelector('.app');
   if(back && back.isConnected && scope.contains(back)) back.focus();
   else if(top) focusOverlay(top.id);
-  else $('pasteBtn').focus();
+  else startButton()?.focus();
+}
+function startButton(){             // 첫 화면과 목록 화면에서 시작 버튼의 자리가 다르다
+  return [...document.querySelectorAll('.js-start')].find(b => b.id !== 'mConfirm' && b.getClientRects().length);
 }
 document.addEventListener('keydown', e => {
   const top = topOverlay();
@@ -716,12 +666,8 @@ function toast(msg){
 
 /* ── 스마트 모드 ── */
 function renderSmart(){
-  const on = S.smart;
-  $('smartTrack').style.background = on ? 'var(--accent-strong)' : '#8A8A8E';
-  $('smartKnob').style.left = on ? '17px' : '2px';
-  const ic = $('smartIcon');
-  ic.setAttribute('fill', on ? ACCENT : 'none');
-  ic.querySelector('path').setAttribute('stroke', on ? ACCENT : '#9A9A9E');
+  $('smartBtn').setAttribute('aria-checked', String(S.smart));
+  document.querySelectorAll('.js-smart').forEach(b => b.setAttribute('aria-checked', String(S.smart)));
 }
 async function toggleSmart(){
   const requested = !S.smart;
@@ -740,7 +686,7 @@ async function toggleSmart(){
   S.smart = actual;
   S.init.smart_mode = actual;
   renderSmart();
-  toast(S.smart ? '스마트 모드 ON — 붙여넣기 즉시 기본 화질로 다운로드' : '스마트 모드 OFF — 붙여넣기 시 화질 선택 팝업');
+  toast(S.smart ? '스마트 모드를 켰습니다. 붙여넣으면 바로 기본 화질로 받습니다' : '스마트 모드를 껐습니다. 붙여넣으면 화질을 고릅니다');
 }
 
 /* ── 붙여넣기 → 분석 ── */
@@ -749,7 +695,11 @@ let starting = false;
 function setStarting(on){
   starting = on;
   document.querySelectorAll('.js-start').forEach(b => { b.disabled = on; });
-  $('pasteLbl').textContent = on ? '준비 중…' : '링크 붙여넣기';
+  renderPasteLabel();
+}
+function typedLink(){ return ($('linkInput').value || '').trim(); }
+function renderPasteLabel(){        // 칸에 적은 주소가 있으면 그것을 받는다
+  $('pasteLbl').textContent = starting ? '준비 중…' : typedLink() ? '영상 받기' : '링크 붙여넣기';
 }
 async function startOnce(task){
   if(starting){ toast('먼저 누른 작업을 준비하고 있습니다'); return; }
@@ -757,15 +707,17 @@ async function startOnce(task){
   try { await task(); }
   finally {
     setStarting(false);
-    if(!topOverlay() && document.activeElement === document.body) $('pasteBtn').focus();
+    if(!topOverlay() && document.activeElement === document.body) startButton()?.focus();
   }
 }
 function pasteAnalyze(){
   return startOnce(async () => {
-    let t = '';
-    try { t = await api().read_clipboard(); } catch(e) {}
+    const typed = typedLink();
+    let t = typed;
+    if(!typed) try { t = await api().read_clipboard(); } catch(e) {}
     t = (t||'').trim();
-    if(!/^https?:\/\//i.test(t)){ toast('클립보드에 영상 링크(http/https)가 없습니다'); return; }
+    if(!/^https?:\/\//i.test(t)){ toast(typed ? 'http 또는 https로 시작하는 영상 링크를 넣어 주세요' : '클립보드에 영상 링크(http/https)가 없습니다'); return; }
+    if(typed){ $('linkInput').value = ''; renderPasteLabel(); }
     await startFromUrl(t);
   });
 }
@@ -785,7 +737,7 @@ const ERROR_GUIDE = [
   ['rate_limit', /429|too many/i, '짧은 시간에 요청이 많아 사이트가 잠시 막았습니다.', '몇 분 기다린 뒤 다시 시도해 주세요.'],
   ['login', /로그인|멤버십|sign in|log ?in|private/i, '로그인해야 볼 수 있는 영상입니다.', '볼 수 있는 계정이라면 설정에서 브라우저 쿠키 사용을 켠 뒤 다시 시도해 주세요.'],
   ['output', /저장 폴더|디스크|no space|permission denied/i, '저장 폴더에 파일을 쓸 수 없습니다.', '폴더 권한과 남은 공간을 확인하거나 설정에서 다른 폴더를 골라 주세요.'],
-  ['ffmpeg', /ffmpeg/i, '영상을 합치고 변환하는 FFmpeg가 아직 준비되지 않았습니다.', '화면 맨 아래에 다시 받기가 보이면 누르고, 준비가 끝나면 다시 시도해 주세요.'],
+  ['ffmpeg', /ffmpeg/i, '영상을 합치고 변환하는 FFmpeg가 아직 준비되지 않았습니다.', '화면 위쪽에 다시 받기가 보이면 누르고, 준비가 끝나면 다시 시도해 주세요.'],
   ['busy', /분석 작업이 많|대기 중인 작업이/, '동시에 진행 중인 작업이 많습니다.', '진행 중인 작업이 끝난 뒤 다시 시도해 주세요.'],
   ['expired', /만료/, '분석한 지 오래되어 정보가 만료되었습니다.', '다시 시도를 누르면 새로 분석합니다.'],
   ['forbidden', /403|forbidden/i, '사이트가 다운로드 요청을 거부했습니다.', '잠시 뒤 다시 시도해 주세요. 계속되면 앱 업데이트를 확인해 주세요.'],
@@ -836,6 +788,7 @@ async function startJob(r, quality, fmt, options){
     if(persistChoice){
       S.init.quality = quality;
       S.init.format = fmt;
+      renderStatus();
     }
     if(options.retryOf){
       let removal = null;
@@ -928,14 +881,14 @@ function fillModal(r){
   $('mLoading').style.display='none'; $('mErr').style.display='none'; $('mContent').style.display='flex';
   $('mTitle').textContent = r.title || '';
   $('mMeta').textContent = r.meta || '';
-  $('mSave').textContent = '저장: ' + (r.save_short || S.saveDir || '');
+  $('mSave').textContent = '저장 폴더 ' + (r.save_short || S.saveDir || '');
   const th = $('mThumb');
-  const PLAY = '<div class="vplay"><svg width="18" height="18" viewBox="0 0 24 24" fill="#15171A"><path d="M8 5.5v13l11-6.5z"/></svg></div>';
+  const PLAY = icon('play');
   const thumbUrl = safeImageUrl(r.thumbnail);
   if(thumbUrl){
     th.innerHTML = '';
     const im = document.createElement('img');
-    im.onerror = () => { th.innerHTML = PLAY; };  // 핫링크 차단 시 ▶ 자리표시자로 폴백
+    im.onerror = () => { th.innerHTML = PLAY; };  // 핫링크 차단 시 재생 모양 자리표시자로 폴백
     im.src = thumbUrl;
     th.appendChild(im);
   } else {
@@ -948,7 +901,7 @@ function fillModal(r){
     plRow.style.display = '';
     plBox.disabled = false;
     plBox.checked = S.modalPlaylist === true;
-    plText.textContent = '이 영상만 받기(기본) 대신 이 영상이 속한 재생목록 전체 받기';
+    plText.textContent = '이 영상이 속한 재생목록 전체 받기 (끄면 이 영상만 받습니다)';
   } else if(r.is_playlist){
     plRow.style.display = '';
     plBox.disabled = true;
@@ -1008,8 +961,8 @@ function renderPicker(){
 }
 function qrowHTML(val, res, note, sel){
   return `<button class="qrow${sel?' on':''}" data-val="${escapeHtml(val)}">
-    <span class="radio${sel?' on':''}"><span class="dot"></span></span>
-    <div class="qmeta"><span class="qres">${escapeHtml(res)}</span><span class="qnote">${escapeHtml(note)}</span></div>
+    <span class="radio${sel?' on':''}"></span>
+    <span class="qres">${escapeHtml(res)}</span><span class="qnote">${escapeHtml(note)}</span>
   </button>`;
 }
 function pickFormat(f){ S.modalFormat = f; S.modalChoiceTouched = true; renderPicker(); }
@@ -1027,7 +980,7 @@ function pickTab(tab){
 }
 async function changeSaveFromPopup(){
   const d = await api().pick_folder();
-  if(d){ S.saveDir = d; $('mSave').textContent = '저장: ' + d; renderStatus(); }
+  if(d){ S.saveDir = d; $('mSave').textContent = '저장 폴더 ' + d; renderStatus(); }
 }
 function confirmDownload(){
   return startOnce(async () => {
@@ -1114,12 +1067,7 @@ function showExit(){        // Python → JS (창 닫기 시). 진행 중 다운
   const t = tally();
   const busy = t.active > 0;
   if(!busy){ closeExit(); return; }
-  $('exitSub').textContent = busy
-    ? `⚠ 진행 중인 다운로드 ${t.active}개가 있습니다 — 종료하면 중단됩니다`
-    : '다음에 또 만나요';
-  $('exitSub').style.color = busy ? 'var(--danger)' : 'var(--muted2)';
-  $('exitStay').style.display = busy ? '' : 'none';
-  $('exitQuit').textContent = busy ? '그래도 종료' : '닫기';
+  $('exitSub').textContent = `진행 중인 다운로드 ${t.active}개가 있습니다. 종료하면 중단됩니다.`;
   openOverlay('ovExit', 'exitStay');
 }
 function closeExit(){ api().exit_confirmed(); }
@@ -1201,6 +1149,13 @@ function confirmStop(){
   const id = stopId; closeStop();
   if(id && S.jobs[id] && isActive(S.jobs[id])) return removeJob(id);  // 그사이 끝난 작업은 목록에 남긴다
 }
+function askClear(){
+  const n = tally().done;
+  if(!n){ toast('지울 완료 항목이 없습니다'); return; }
+  $('clearText').textContent = `완료한 영상 ${n}개를 목록에서 지웁니다.`;
+  openOverlay('ovClear', 'clearKeep');
+}
+function confirmClear(){ closeOverlay('ovClear'); return clearDone(); }
 async function clearDone(){     // 성공한 항목만. 실패·취소는 원인을 보고 하나씩 지운다.
   const rm = S.order.filter(id => S.jobs[id].status === 'done');
   if(!rm.length){ toast('지울 완료 항목이 없습니다'); return; }
@@ -1238,8 +1193,13 @@ function renderFilters(){
   $('ftDone').className = 'ft' + (S.filter==='done'?' on':'');
 }
 function renderStatus(){
-  $('stPath').textContent = S.ffmpegMsg || S.saveDir || '';
-  $('stLeft').title = S.ffmpegMsg || '저장 폴더 열기';      // 좁은 창에서 잘린 이유를 볼 수 있게
+  $('ffNote').classList.toggle('on', !!S.ffmpegMsg);
+  $('ffText').textContent = S.ffmpegMsg;
+  $('ffText').title = S.ffmpegMsg;                          // 좁은 창에서 잘린 이유를 볼 수 있게
+  [$('folderName'), ...document.querySelectorAll('.js-folder')].forEach(el => {
+    el.textContent = folderOf(S.saveDir); el.title = S.saveDir; });
+  const fmt = S.init.format, audio = (S.init.quality||'').includes('음성만');
+  $('fmtNow').textContent = !fmt ? '' : audio && S.smart ? subBadge('', fmt).trim() : subBadge(S.init.quality, fmt).replace(' ', ' · ');
   $('stRetry').style.display = S.ffmpegRetry ? '' : 'none';
   const t = tally();
   const results = [['완료', t.done], ['실패', t.failed], ['취소', t.cancelled], ['중단', t.interrupted]]
@@ -1252,55 +1212,70 @@ function renderStatus(){
 }
 function renderList(){
   const list = $('list');
+  layout();
   const vis = S.order.filter(id => visible(S.jobs[id]));
-  if(!vis.length){ list.innerHTML = emptyHTML(); return; } // emptyHTML은 고정 로컬 마크업
+  if(!vis.length){ list.innerHTML = emptyHTML(); renderSmart(); renderStatus(); return; } // emptyHTML은 고정 로컬 마크업
   list.replaceChildren(...vis.map(id => rowElement(S.jobs[id])));
 }
+/** 항목이 4개부터, 또는 창이 작으면 위쪽 면을 접어 목록에 자리를 준다. */
+function layout(){
+  const c = document.body.classList, w = window.innerWidth, h = window.innerHeight, empty = !S.order.length;
+  c.toggle('is-empty', empty);
+  c.toggle('compact', !empty && (S.order.length >= 4 || w < 1000 || h < 680));
+  c.toggle('narrow', w < 1000);
+}
+window.addEventListener('resize', () => { closeFolderMenu(); layout(); });
 function emptyHTML(){
   if(S.order.length === 0){
     return `<div class="empty">
-      <div class="empty-ic"><svg width="30" height="30" viewBox="0 0 24 24" fill="none"><path d="M12 4v11m0 0 4.5-4.5M12 15l-4.5-4.5M5 19h14" stroke="${ACCENT}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
-      <div class="empty-t">다운로드가 없습니다</div>
-      <div class="empty-d">영상 주소를 복사한 뒤 <b>링크 붙여넣기</b>를 누르세요.</div>
-      <button class="btn-primary js-start" ${starting?'disabled':''} onclick="pasteAnalyze()">링크 붙여넣기</button>
+      <h2>첫 영상을 받아볼까요?</h2>
+      <p class="muted">받고 싶은 영상의 링크를 복사한 다음 붙여넣으세요.</p>
+      <button class="main big js-start" ${starting?'disabled':''} onclick="pasteAnalyze()">${icon('paste')}링크 붙여넣기</button>
+      <div class="tools">
+        <button class="bare js-smart" role="switch" onclick="toggleSmart()" title="켜면 붙여넣기 즉시 기본 화질로 다운로드합니다">${icon('bolt')}스마트 모드<span class="switch"></span></button>
+        <button class="bare folder" aria-haspopup="menu" onclick="toggleFolderMenu(this)">${icon('folder')}저장 폴더<span class="nm js-folder"></span>${icon('down')}</button>
+      </div>
     </div>`;
   }
-  return `<div class="empty"><div class="empty-d">${S.filter==='done'?'완료된 항목이 없습니다':'진행 중인 항목이 없습니다'}</div></div>`;
+  return `<div class="none">${S.filter==='done'?'완료된 항목이 없습니다':'진행 중인 항목이 없습니다'}</div>`;
 }
-function barClass(st){
-  if(st==='done') return 'done';
-  if(st==='error') return 'err';
-  if(st==='cancelled' || st==='interrupted') return 'paused';
-  if(st==='queued') return 'queued';
-  return 'dl'; // downloading / merging / retry
+function left(j){             // 남은 시간
+  const s = Number(j.speed) > 0 && j.total > j.done ? Math.ceil((j.total - j.done) / j.speed) : 0;
+  if(!s) return '';
+  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
+  return h ? `${h}시간 ${m}분 남음` : m ? `${m}분 ${s % 60}초 남음` : `${s}초 남음`;
 }
+/** 항목의 상태 글. label=굵게 보일 상태, note=이유와 안내, meta=한 줄로 이은 글, tone=글자색, pill=완료 표시 */
 function metaFor(j){
-  if(j.stopping && isActive(j)) return { meta: '중단하는 중…', color: 'var(--muted)' };
+  const size = [j.res, j.size].filter(Boolean).join(' · ');
+  const say = (tone, label, note, more) => ({ tone, label, note: note || '', size, pill: false,
+    meta: [label, note, size].filter(Boolean).join(' · '), ...more });
+  if(j.stopping && isActive(j)) return say('muted', '중단하는 중…');
   switch(j.status){
     case 'done': {
-      const res = j.res ? ' · '+j.res : '';
-      const size = j.size ? ' · '+j.size : '';
-      const tail = res + size;
-      if(j.fileMissing || j.fileExists === false)
-        return { meta: '파일 없음 · 다시 받기' + size, color: 'var(--warn)' };
-      const part = j.statusText && j.statusText !== '완료' ? ' · ' + j.statusText : '';      // 재생목록 일부 실패
-      if(j.damaged) return { meta: '⚠ 파일이 손상됐을 수 있음, 다시 받아 주세요' + part + tail, color: 'var(--warn)' };
-      if(j.compatFailed) return { meta: '⚠ 호환 MP4 변환 실패, 원본 형식으로 저장' + (j.warn ? ' · 요청 화질보다 낮음' : '') + part + tail, color: 'var(--warn)' };
-      if(j.warn) return { meta: '⚠ 요청 화질보다 낮음' + part + tail, color: 'var(--warn)' };
-      const base = j.statusText || (j.fileCount > 1 ? `${j.fileCount}개 파일 저장` : '완료');
-      return { meta: base + (j.withoutFfmpeg ? ' · 표지·제목 정보 없이 저장' : '') + tail, color: 'var(--green)' };
+      const part = j.statusText && j.statusText !== '완료' ? j.statusText : '';      // 재생목록 일부 실패
+      const note = (...parts) => parts.filter(Boolean).join(' · ');
+      if(j.fileMissing || j.fileExists === false) return say('warn', '파일 없음', '옮기거나 지운 파일입니다');
+      if(j.damaged) return say('warn', '파일이 손상됐을 수 있음', note('재생해 보고 다시 받아 주세요', part));
+      if(j.compatFailed) return say('warn', '호환 MP4 변환 실패', note('원본 형식으로 저장', j.warn && '요청 화질보다 낮음', part));
+      if(j.warn) return say('warn', '요청 화질보다 낮음', part);
+      return say('muted', part || (j.fileCount > 1 ? `${j.fileCount}개 파일 저장` : '완료'),
+        j.withoutFfmpeg ? '표지·제목 정보 없이 저장' : '', { pill: true });
     }
-    case 'error': return { meta: '실패 · 자세히 보기', color: 'var(--danger)' };
-    case 'cancelled': return { meta: '■ 취소됨 · 다시 받기', color: 'var(--muted)' };
-    case 'interrupted': return { meta: '■ 중단됨 · 다시 받기', color: 'var(--muted)' };
-    case 'queued': return { meta: '대기 중', color: 'var(--muted)' };
-    case 'merging': return { meta: '🔄 합치는 중…', color: '#5E5E62' };
-    case 'retry': return { meta: '⟳ ' + (j.statusText||'재시도 중…'), color: '#5E5E62' };
-    default: {
-      const sp = Number(j.speed) > 0 ? ` · ${Number(j.speed).toFixed(1)} MB/s` : '';
-      return { meta: `${Math.round(Number(j.pct)||0)}%${sp}`, color: '#5E5E62' };
-    }
+    case 'error': return say('danger', '받기 실패', explainError(j.statusText, j.errorKind).cause);
+    case 'cancelled': return say('muted', '취소됨');
+    case 'interrupted': return say('muted', '중단됨', '앱이 꺼져 끝까지 받지 못했습니다');
+    case 'queued': return say('muted', '대기 중');
+    case 'merging': return say('', '합치는 중…');
+    case 'retry': return say('', j.statusText || '재시도 중…');
+    default: return say('', `${Math.round(Number(j.pct)||0)}%`,
+      [Number(j.speed) > 0 ? `${Number(j.speed).toFixed(1)} MB/s` : '', left(j)].filter(Boolean).join(' · '));
   }
+}
+/** 제목 아래 줄: 형식 · 화질 · 크기 */
+function subFor(j, info){
+  const got = j.status === 'downloading' && j.total > 0 ? `${Number(j.done).toFixed(1)} / ${Number(j.total).toFixed(0)} MB` : '';
+  return [j.sub, isActive(j) ? got : info.size].filter(Boolean).join(' · ');
 }
 function markFileMissing(id, message){
   const j = S.jobs[id];
@@ -1334,14 +1309,21 @@ async function openJob(id){
   }
   markFileMissing(id, (result && result.error) || '저장된 파일이나 폴더를 찾을 수 없습니다');
 }
-function actionButton(action, id, title, svg){
+/** 목록의 버튼. 좁은 창에서는 글자를 접고 아이콘만 남긴다(이름은 aria-label 로 남는다). */
+function actionButton(action, id, title, label, name, look){
   const button = document.createElement('button');
-  button.className = action === 'remove' ? 'act x' : 'act';
+  button.className = `act ${look || ''} ${label && action !== 'retry' ? 'folds' : ''}`;
   button.dataset.act = action;
   button.dataset.id = String(id);
   button.title = title;
   button.setAttribute('aria-label', title);
-  button.innerHTML = svg; // 호출부의 고정 SVG만 사용
+  const svg = icon(name);
+  button.innerHTML = svg; // 코드에 적힌 아이콘만 사용
+  if(label){
+    const text = document.createElement('span');
+    text.textContent = label;
+    button.appendChild(text);
+  }
   if(action === 'remove') button.onclick = () => askStop(id);
   else if(action === 'retry') button.onclick = () => retryJob(id);
   else if(action === 'folder') button.onclick = () => openJob(id);
@@ -1349,98 +1331,80 @@ function actionButton(action, id, title, svg){
   return button;
 }
 function rowElement(j){
-  const row = document.createElement('div');
-  row.className = 'row';
+  const info = metaFor(j), active = isActive(j);
+  const missing = j.fileMissing || j.fileExists === false;
+  const div = (className, text) => {
+    const el = document.createElement('div');
+    el.className = className;
+    if(text !== undefined) el.textContent = String(text);
+    return el;
+  };
+  const row = div('row');
   row.dataset.id = String(j.id);
 
-  const thumb = document.createElement('div');
-  thumb.className = 'thumb';
+  const thumb = div('thumb');
   const thumbUrl = safeImageUrl(j.thumb);
+  const svg = icon('play');
+  thumb.innerHTML = svg;
   if(thumbUrl){
     const image = document.createElement('img');
     image.src = thumbUrl;
-    image.onerror = () => image.remove();
-    thumb.appendChild(image);
-  } else {
-    const placeholder = document.createElement('span');
-    placeholder.className = 'thumb-ph';
-    placeholder.textContent = '▶';
-    thumb.appendChild(placeholder);
-  }
-  if(j.dur){
-    const duration = document.createElement('span');
-    duration.className = 'thumb-dur';
-    duration.textContent = String(j.dur);
-    thumb.appendChild(duration);
+    image.alt = '';
+    image.onerror = () => { thumb.innerHTML = svg; };
+    thumb.replaceChildren(image);
   }
 
-  const mid = document.createElement('div');
-  mid.className = 'row-mid';
-  const top = document.createElement('div');
-  top.className = 'row-top';
-  const title = document.createElement('span');
-  title.className = 'row-title';
-  title.textContent = String(j.title || '');
-  top.appendChild(title);
-  if(j.sub){
-    const sub = document.createElement('span');
-    sub.className = 'row-sub';
-    sub.textContent = String(j.sub);
-    top.appendChild(sub);
-  }
+  const mid = div('row-mid');
+  const title = div('row-title', j.title || '');
+  title.title = String(j.title || '');
+  mid.append(title);
+  const sub = subFor(j, info);
+  if(sub) mid.append(div('row-sub', sub));
 
-  const progress = document.createElement('div');
-  progress.className = 'row-prog';
-  const bar = document.createElement('div');
-  bar.className = 'bar';
-  const fill = document.createElement('div');
-  fill.className = `bar-fill ${barClass(j.status)}`;
-  const rawPct = Number(j.pct);
-  const width = j.status === 'done' ? 100 : (j.status === 'merging' ? 99 :
-    (Number.isFinite(rawPct) ? Math.max(0, Math.min(100, rawPct)) : 0));
-  fill.style.width = width + '%';
-  bar.appendChild(fill);
-  const metaInfo = metaFor(j);
-  const meta = document.createElement('span');
-  meta.className = 'row-meta';
-  meta.style.color = metaInfo.color;
-  meta.textContent = String(metaInfo.meta);
-  progress.append(bar, meta);
-  mid.append(top, progress);
+  const meta = div('row-meta tone-' + info.tone);
+  fillMeta(meta, info);
+  meta.title = info.meta;
+  if(active && j.status !== 'queued'){
+    const progress = div('row-prog'), track = div('track'), fill = div('bar-fill');
+    if(j.status === 'downloading') fill.style.width = barWidth(j);
+    else { fill.className = 'bar-fill wait'; fill.style.width = '40%'; }
+    track.append(fill);
+    progress.append(track, meta);
+    mid.append(progress);
+  } else if(!info.pill || info.label !== '완료' || info.note) mid.append(meta);
 
-  const actions = document.createElement('div');
-  actions.className = 'row-acts';
+  const actions = div('row-acts');
   if(j.status === 'done'){
+    if(info.pill) actions.append(div('pill', '완료'));
     thumb.style.cursor = 'pointer';
     thumb.title = '재생';
     thumb.onclick = () => playJob(j.id);
-    meta.style.cursor = 'pointer';
-    meta.title = '저장 폴더에서 파일 보기';
-    meta.onclick = () => openJob(j.id);
-    actions.appendChild(actionButton('folder', j.id, '저장 폴더에서 파일 보기', '<svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>'));
-    actions.appendChild(actionButton('play', j.id, '재생', '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.5v13l11-6.5z"/></svg>'));
-    if(j.fileMissing || j.fileExists === false)
-      actions.appendChild(actionButton('retry', j.id, '다시 다운로드', '<svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>'));
+    if(missing || j.damaged) actions.append(actionButton('retry', j.id, '다시 다운로드', '다시 받기', 'retry', 'line'));
+    actions.append(actionButton('folder', j.id, '저장 폴더에서 파일 보기', '폴더 열기', 'folder'));
+    if(!missing) actions.append(actionButton('play', j.id, '재생', '재생', 'play'));
   }
   if(j.status === 'error' || j.status === 'cancelled' || j.status === 'interrupted'){
     if(j.status === 'error'){
       const guide = explainError(j.statusText, j.errorKind);
-      meta.title = guide.cause + ' ' + guide.fix;
-      meta.style.cursor = 'pointer';
+      meta.title = guide.cause + ' ' + guide.fix + ' (누르면 자세히 보기)';
       meta.setAttribute('role', 'button');
       meta.tabIndex = 0;
       meta.onclick = () => showJobError(j.id);
     }
-    actions.appendChild(actionButton('retry', j.id, '다시 시도', '<svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>'));
+    actions.append(actionButton('retry', j.id, '다시 받기', '다시 받기', 'retry', 'line'));
   }
-  const removeSvg = isActive(j)
-    ? '<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>'
-    : '<svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M6 6l12 12M18 6 6 18" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
-  const remove = actionButton('remove', j.id, isActive(j) ? '다운로드 중단' : '목록에서 제거', removeSvg);
+  const remove = active ? actionButton('remove', j.id, '다운로드 중단', '중단', 'stop')
+    : actionButton('remove', j.id, '목록에서 제거', '', 'x', 'remove');
   remove.disabled = !!j.stopping;
-  actions.appendChild(remove);
+  actions.append(remove);
   row.append(thumb, mid, actions);
   return row;
+}
+function barWidth(j){ return Math.max(0, Math.min(100, Number(j.pct) || 0)) + '%'; }
+function fillMeta(el, info){
+  const label = document.createElement('b');
+  label.textContent = info.label;
+  el.replaceChildren(label, info.note);
 }
 function rowEl(id){
   return Array.from($('list').querySelectorAll('.row')).find(row => row.dataset.id === String(id)) || null;
@@ -1455,12 +1419,12 @@ function dlProgress(id, p){
   j.status = 'downloading'; j.pct = p.pct; j.done = p.done; j.total = p.total; j.speed = p.speed;
   const row = rowEl(id);
   if(!row){ renderStatus(); if(!wasActive) renderFilters(); return; }  // 필터로 숨겨진 경우
-  const fill = row.querySelector('.bar-fill');
-  if(fill){ if(!fill.classList.contains('dl')) fill.className = 'bar-fill dl'; fill.style.width = p.pct + '%'; }
-  const meta = row.querySelector('.row-meta');
-  if(meta){ const m = metaFor(j); meta.style.color = m.color; meta.textContent = m.meta; }
+  if(!wasActive){ renderList(); renderFilters(); renderStatus(); return; }
+  const info = metaFor(j), sub = row.querySelector('.row-sub');
+  row.querySelector('.bar-fill').style.width = barWidth(j);
+  fillMeta(row.querySelector('.row-meta'), info);
+  if(sub) sub.textContent = subFor(j, info);
   renderStatus();
-  if(!wasActive) renderFilters();
 }
 function dlMerging(id){ const j = S.jobs[id]; if(!j) return; j.status='merging'; renderList(); renderStatus(); }
 function dlStatus(id, text){ const j = S.jobs[id]; if(!j) return; j.status='retry'; j.statusText=text; renderList(); renderStatus(); }
@@ -1491,7 +1455,7 @@ function retryFfmpeg(){
   api().retry_ffmpeg();
 }
 /* ── 자동 업데이트 팝업 & 배너 ──────────────────────────────────
-   updateAvailable() 로 '업데이트 해야합니다' 모달과 상단 배너가 함께 준비되고,
+   updateAvailable() 로 '새 버전이 나왔어요' 창과 상단 배너가 함께 준비되고,
    '지금 업데이트' 를 누르면 Python 이 서명 검증된 설치본을 받아 재설치한다.
    진행 상황은 appUpdate() 로 되돌아오며, 실패 시 브라우저 다운로드 폴백을 남긴다. */
 let updUrl = '';        // 브라우저 폴백용 릴리스 페이지 주소
@@ -1526,7 +1490,7 @@ function updateAvailable(ver, url, notes, forced){   // Python → JS (업데이
   updBusy = false;
   const current = S.init.version ? `v${S.init.version}` : '현재 버전';
   const versionLine = `${current} → v${ver}`;
-  $('updText').textContent = `새 버전 v${ver} (${versionLine})` + (notes ? ` — ${notes}` : '');
+  $('updText').textContent = `새 버전 v${ver} (${versionLine})` + (notes ? `: ${notes}` : '');
   $('updText').title = notes || '';
   $('updGo').disabled = false;
   $('updGo').textContent = '지금 업데이트';
@@ -1537,9 +1501,9 @@ function updateAvailable(ver, url, notes, forced){   // Python → JS (업데이
   $('updBar').classList.add('on');
 
   $('updModalVer').textContent = ver ? `v${ver}` : '';
-  $('updModalDesc').textContent = notes
-    ? `${versionLine} 업데이트가 있습니다. 변경 내용: ${notes}`
-    : `${versionLine} 업데이트가 있습니다. 최신 고화질 다운로드 지원과 오류 수정을 위해 새 버전으로 업데이트해 주세요. 설치는 '지금 업데이트'를 눌렀을 때만 시작되며, 끝나면 자동으로 다시 실행됩니다.`;
+  $('updNotesHead').style.display = notes ? '' : 'none';
+  $('updModalDesc').textContent = notes || '최신 고화질 다운로드 지원과 오류 수정을 위해 새 버전으로 업데이트해 주세요.';
+  $('updModalFrom').textContent = versionLine;
   $('updSnooze').disabled = false;
   $('updSkip').disabled = false;
   $('updModalProg').classList.remove('on');
@@ -1579,13 +1543,13 @@ const UPD_LABEL = {
   resolving:   '새 버전 확인 중',
   downloading: '새 버전 받는 중',
   verifying:   '파일 확인 중',
-  launching:   '설치 중 — 끝나면 새 버전이 다시 열립니다',
+  launching:   '설치 중. 끝나면 새 버전이 다시 열립니다',
 };
 function appUpdate(stage, pct, message){     // Python → JS (자동 업데이트 진행 상황)
   if(stage === 'error'){
     updBusy = false;
     $('updBar').classList.remove('busy');
-    $('updText').textContent = `자동 업데이트 실패 — ${message}`;
+    $('updText').textContent = `자동 업데이트 실패: ${message}`;
     $('updText').title = message || '';
     $('updGo').disabled = !updUrl;
     $('updGo').textContent = '브라우저로 받기';
@@ -1631,16 +1595,18 @@ document.addEventListener('keydown', e => {
 document.addEventListener('keydown', e => {
   if(e.key !== 'Escape') return;
   const close = { ovStop: closeStop, ovPaste: closePaste, ovSettings: closeSettings,
-                  ovUpdate: closeUpdateModal, ovExit: () => closeOverlay('ovExit') }[topOverlay()?.id];
+                  ovUpdate: closeUpdateModal, ovExit: () => closeOverlay('ovExit'),
+                  ovClear: () => closeOverlay('ovClear') }[topOverlay()?.id];
   if(close) close();                            // 이용 안내는 선택해야 닫힌다
 });
 
 /* ── 전역 붙여넣기: 창 어디서든 Ctrl+V 로 바로 분석 ── */
 document.addEventListener('paste', e => {
   if(document.querySelector('.overlay.on')) return;             // 모달(약관 포함) 열림 → 무시
-  if(e.target && e.target.tagName === 'INPUT') return;          // 입력칸은 기본 동작 유지
+  if(e.target && e.target.tagName === 'INPUT' && e.target.id !== 'linkInput') return;   // 다른 입력칸은 기본 동작 유지
   const t = ((e.clipboardData && e.clipboardData.getData('text')) || '').trim();
   if(!/^https?:\/\//i.test(t)) return;
+  if(e.preventDefault) e.preventDefault();                      // 링크 칸에 글자를 남기지 않는다
   startOnce(() => startFromUrl(t));
 });
 </script>

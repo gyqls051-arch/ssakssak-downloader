@@ -18,12 +18,12 @@ VSVersionInfo(
         StringTable(
           '041204B0',
           [StringStruct('CompanyName', '싹싹김치'),
-           StringStruct('FileDescription', '싹싹김치 다운로더'),
+           StringStruct('FileDescription', '싹싹김치 비디오 다운로더'),
            StringStruct('FileVersion', '1.11.9.0'),
            StringStruct('InternalName', 'SsakSsakKimchiDownloader'),
            StringStruct('LegalCopyright', 'Copyright (C) 2026 싹싹김치. GPL-3.0-only'),
            StringStruct('OriginalFilename', 'SsakSsakKimchiDownloader.exe'),
-           StringStruct('ProductName', '싹싹김치 다운로더'),
+           StringStruct('ProductName', '싹싹김치 비디오 다운로더'),
            StringStruct('ProductVersion', '1.11.9.0')])
       ]),
     VarFileInfo([VarStruct('Translation', [1042, 1200])])

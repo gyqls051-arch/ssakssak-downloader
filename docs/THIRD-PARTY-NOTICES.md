@@ -33,4 +33,6 @@ Python: PSF License. PyInstaller bootloader에는 상용·독점 프로그램 �
 
 FFmpeg: autobuild-2026-12-15-12-47 / ffmpeg-n9.1-36-g6a99270c64-win64-lgpl-9.1.zip; LGPL-3.0-or-later 빌드(--enable-version3, --enable-gpl 없음). 앱 EXE에 링크하거나 포함하지 않고, 처음 실행할 때 이 저장소의 ffmpeg-mirror-n9.1-20261215 릴리스에 보관한 고정 자산을 검증한 뒤 별도 프로그램으로 실행합니다. FFmpeg와 포함 라이브러리의 대응 소스는 같은 릴리스의 ffmpeg-n9.1-36-g6a99270c64-win64-lgpl-sources-1of2.tar와 -2of2.tar에 있습니다(목록과 빌드 방법은 1of2 안의 README-SOURCES.txt). FFmpeg 소스 commit: https://github.com/FFmpeg/FFmpeg/commit/6a99270c64693cc15df80e2fc8ce6b1628a954b5 . 빌드 스크립트 commit: https://github.com/FFmpeg-Builds/FFmpeg-Builds/commit/0b392d468c422feddf541738819e53fcc5a857c4 . LGPLv3 원문은 docs/licenses/ffmpeg-license-0.txt, LGPLv3가 참조하는 GPLv3 원문은 docs/licenses/ffmpeg-license-1.txt에 있습니다.
 
-UI WebView2: Microsoft Edge WebView2 Runtime을 사용하며 해당 런타임은 시스템 설치본을 이용합니다. 새 아이콘의 Lucide 원문 라이선스는 APP-ICON-LICENSE.txt에 있습니다.
+UI WebView2: Microsoft Edge WebView2 Runtime을 사용하며 해당 런타임은 시스템 설치본을 이용합니다.
+
+글꼴: Pretendard 1.3.9 (Copyright (c) 2021 Kil Hyung-jin)를 고치지 않고 앱 화면에 넣었습니다(web_ui/assets/PretendardVariable.woff2). SIL Open Font License 1.1로 배포되며 원문은 docs/licenses/pretendard/LICENSE.txt에 있습니다. 출처: https://github.com/orioncactus/pretendard/tree/v1.3.9

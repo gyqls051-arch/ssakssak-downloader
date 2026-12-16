@@ -6,7 +6,7 @@
 | 항목 | 파일 | 안내 |
 |---|---|---|
 | 싹싹김치 이름 | (문구) | 상표로 쓸 권리는 주지 않습니다. 출처를 밝히거나 프로그램을 가리키는 데는 쓸 수 있습니다. |
-| 싹싹김치 로고(앱 아이콘) | `app.svg`, `app.png`, `app.ico` | 로고로 쓸 권리는 주지 않습니다. 화살표 그림은 Lucide(ISC) 원작을 바탕으로 했고, 그 부분에는 [APP-ICON-LICENSE.txt](APP-ICON-LICENSE.txt)가 그대로 적용됩니다. |
+| 싹싹김치 로고(앱 아이콘) | `app.svg`, `app.png`, `app.ico`, `web_ui/assets/icon*`, `installer_art/` | 로고로 쓸 권리는 주지 않습니다. |
 | OFFCUT 배너 · 팝업 이미지 | `web_ui/banner.png`, `web_ui/popup_start.png`, `web_ui/popup_exit.png` | 이미지와 OFFCUT 이름 · 로고의 권리는 각 권리자에게 있습니다. |
 
 ## 할 수 있는 것

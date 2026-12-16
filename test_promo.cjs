@@ -13,9 +13,10 @@ test('idle exit is immediate; downloads retain confirmation',()=>{
   assert.equal(closed,active===0?1:0);assert.equal(shown,active>0);
  }
 });
-test('startup update modal shows 업데이트 해야합니다 prompt',()=>{
+test('startup update modal says a new version is out and installs only on request',()=>{
  assert.match(html,/id="ovUpdate"/);
- assert.match(html,/업데이트 해야합니다/);
+ assert.match(html,/id="updHead">새 버전이 나왔어요</);assert.match(html,/id="updModalGo"[^>]*>지금 업데이트</);
+ assert.match(html,/설치는 '지금 업데이트'를 눌렀을 때만 시작/);
  const code=html.slice(html.indexOf('let updUrl ='),html.indexOf('/* ── 키보드:'));
  const elements={};
  const makeEl=()=>({textContent:'',title:'',disabled:false,style:{},onclick:null,
@@ -55,7 +56,10 @@ test('every failure explains cause and next step; stop asks first',()=>{
 });
 test('innerHTML receives only fixed markup or escaped values',()=>{
  const uses=[...html.matchAll(/(\w+)\.innerHTML = ([^;]+);/g)].map(m=>m[2]).sort();
- assert.deepEqual(uses,["''",'PLAY','PLAY','emptyHTML()','html','svg']);
+ assert.deepEqual(uses,["''",'PLAY','PLAY','emptyHTML()','html','svg','svg','svg']);
+ // svg 는 코드에 이름이 적힌 아이콘뿐이다.
+ assert.match(html,/function icon\(name\)\{ return `<svg class="ico\$\{name === 'play' \|\| name === 'stop' \? ' fill' : ''\}"><use href="#i-\$\{name\}"\/><\/svg>`; \}/);
+ for(const m of html.matchAll(/(?<![\w.])icon\(([^)]*)\)/g))assert.match(m[1],/^('[a-z]+'|name|look)$/,m[0]);
  const picker=html.slice(html.indexOf('function renderPicker()'),html.indexOf('function pickFormat'));
  const holes=[...picker.matchAll(/\$\{([^}]+)\}/g)].map(m=>m[1]);
  for(const hole of holes)assert.match(hole,/^(escapeHtml\(\w+\)|short|on\?' on':''|sel\?' on':'')$/);

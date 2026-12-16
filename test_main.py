@@ -2906,3 +2906,71 @@ def test_a_second_launch_exits_without_starting_the_app(monkeypatch):
     monkeypatch.setattr(main, "Api", lambda: pytest.fail("두 번째 창을 만들면 안 된다"))
     main.main()
     assert asked == [1]
+
+
+# ------------- 창과 포장 (2026-12-16 새 화면) -------------
+
+def test_window_fills_the_title_bar_but_never_leaves_the_screen():
+    import window_frame
+    assert window_frame.client_top(146, 177, False, 8) == 146      # 보통 창: 제목줄 자리까지 화면
+    assert window_frame.client_top(-8, 23, True, 8) == 0           # 최대화: 화면 위로 나간 만큼 들인다
+    assert window_frame.client_top(-12, 31, True, 12) == 0         # 150% 배율
+
+
+def _native_window(state):
+    calls = []
+    window = types.SimpleNamespace(native=types.SimpleNamespace(WindowState=state),
+                                   maximize=lambda: calls.append("maximize"),
+                                   restore=lambda: calls.append("restore"))
+    return window, calls
+
+
+@pytest.mark.parametrize("state,expected", [("Normal", "maximize"), ("Maximized", "restore")])
+def test_maximize_button_follows_the_real_window_not_a_memory(api, state, expected):
+    """제목줄 두 번 누르기 · 창 나누기로 바뀐 뒤에도 버튼이 거꾸로 움직이지 않는다."""
+    api._window, calls = _native_window(state)
+    api._maxed = state != "Maximized"                 # 기억은 틀려 있다
+    api.win_maximize()
+    assert calls == [expected]
+
+
+def test_maximized_state_reaches_the_page(monkeypatch, api):
+    sent = []
+    monkeypatch.setattr(api, "_js_call", lambda *args: sent.append(args))
+    api._on_maximized(True)
+    assert sent == [("windowState", True)] and api.get_init()["maximized"] is True
+
+
+def test_packaging_shows_one_korean_name_and_keeps_the_install_identity():
+    import window_frame
+    root = main.Path(__file__).parent
+    iss = (root / "installer.iss").read_text(encoding="utf-8-sig")
+    # 바뀌면 기존 사용자의 업데이트와 설정이 끊기는 값.
+    assert "AppId={{B4C1E7D2-5A83-4F6E-9C21-7E0D34A8F5B9}" in iss
+    assert "DefaultDirName={autopf}\\SsakSsakKimchiDownloader" in iss
+    assert '#define MyAppExeName "SsakSsakKimchiDownloader.exe"' in iss
+    assert "OutputBaseFilename=SsakSsakKimchiDownloader-Setup-v{#MyAppVersion}" in iss
+    # 보이는 이름은 앱 · 설치 · 파일 속성이 같고, 옛 이름의 바로가기는 지운다.
+    assert f'#define MyAppName "{main.APP_TITLE}"' in iss
+    version = (root / "version_info.txt").read_text(encoding="utf-8")
+    for field in ("FileDescription", "ProductName"):
+        assert f"StringStruct('{field}', '{main.APP_TITLE}')" in version
+    for place in ("autoprograms", "autodesktop"):
+        assert f'Type: files; Name: "{{{place}}}\\{{#MyOldAppName}}.lnk"' in iss
+    # 작업 표시줄 이름은 바로가기와 실행 중인 앱이 같아야 한 칸으로 묶인다.
+    assert f'#define MyAppUserModelID "{window_frame.APP_USER_MODEL_ID}"' in iss
+    assert iss.count('AppUserModelID: "{#MyAppUserModelID}"') == 2
+
+
+def test_every_bundled_picture_and_font_exists_with_its_licence():
+    root = main.Path(__file__).parent
+    assert list(root.glob("installer_art/inno-side-*.bmp")) and list(root.glob("installer_art/inno-small-*.bmp"))
+    for name in ("icon.svg", "icon-large.svg", "icon-128.png", "PretendardVariable.woff2"):
+        assert (root / "web_ui/assets" / name).stat().st_size > 500
+    assert (root / "app.ico").read_bytes()[:4] == b"\0\0\1\0"
+    licence = (root / "docs/licenses/pretendard/LICENSE.txt").read_text(encoding="utf-8")
+    assert "SIL OPEN FONT LICENSE Version 1.1" in licence
+    assert "Pretendard 1.3.9" in (root / "docs/THIRD-PARTY-NOTICES.md").read_text(encoding="utf-8")
+    for build in ("build.bat", "build_unsigned.py"):
+        text = (root / build).read_text(encoding="utf-8")
+        assert "pretendard" in text and "APP-ICON-LICENSE" not in text

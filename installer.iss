@@ -1,5 +1,5 @@
 ﻿; ============================================================
-;  싹싹김치 다운로더 - canonical signed Inno Setup script
+;  싹싹김치 비디오 다운로더 - canonical signed Inno Setup script
 ;  build_installer.bat만 공식 릴리스 진입점으로 사용한다.
 ;  내부 앱 EXE는 build\app에 생성되며 공개 배포하면 안 된다.
 ;  ※ 이 파일은 반드시 UTF-8(BOM) 인코딩으로 저장해야 한글이 안 깨짐.
@@ -16,7 +16,11 @@
 #define PotBundleDir "potprovider"
 #endif
 
-#define MyAppName "싹싹김치 다운로더"
+#define MyAppName "싹싹김치 비디오 다운로더"
+; 2026-12-16 전 설치본이 만든 바로가기 이름. 이름이 두 개로 남지 않게 지운다.
+#define MyOldAppName "싹싹김치 다운로더"
+; 작업 표시줄이 앱을 알아보는 이름. window_frame.py 의 APP_USER_MODEL_ID 와 같아야 한다.
+#define MyAppUserModelID "SsakKimchi.VideoDownloader"
 #define MyAppPublisher "싹싹김치"
 #define MyAppURL "https://github.com/gyqls051-arch/ssakssak-downloader"
 #define MyAppExeName "SsakSsakKimchiDownloader.exe"
@@ -48,6 +52,9 @@ OutputDir=dist
 ; updater와 GitHub release가 공유하는 유일한 공개 실행 자산 이름.
 OutputBaseFilename=SsakSsakKimchiDownloader-Setup-v{#MyAppVersion}
 SetupIconFile=app.ico
+; 화면 배율(100 · 125 · 150 · 200%)마다 맞는 그림을 설치 프로그램이 고른다.
+WizardImageFile=installer_art\inno-side-*.bmp
+WizardSmallImageFile=installer_art\inno-small-*.bmp
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName}
 Compression=lzma2
@@ -74,9 +81,10 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 ; 설치된 파일은 번들과 정확히 같아야 한다.
 Type: filesandordirs; Name: "{app}\potprovider\server"
 Type: filesandordirs; Name: "{app}\potprovider\plugin"
+Type: files; Name: "{autoprograms}\{#MyOldAppName}.lnk"
+Type: files; Name: "{autodesktop}\{#MyOldAppName}.lnk"
 
 [Files]
-Source: "APP-ICON-LICENSE.txt"; DestDir: "{app}\docs"; Flags: ignoreversion
 ; 서명·버전 검증을 마친 내부 앱. 이 raw EXE 자체는 배포 금지.
 Source: "build\app\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 ; 유튜브 PO Token 공급자 (Node.js 런타임 + 토큰 서버 + yt-dlp 플러그인).
@@ -97,8 +105,8 @@ Source: "build\release-metadata\requirements-release-win.lock"; DestDir: "{app}\
 Source: "build\release-metadata\bundle-release-lock.json"; DestDir: "{app}\docs"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; AppUserModelID: "{#MyAppUserModelID}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; AppUserModelID: "{#MyAppUserModelID}"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

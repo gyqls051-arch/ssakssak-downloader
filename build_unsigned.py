@@ -31,7 +31,7 @@ def main():
  args=[sys.executable,"-m","PyInstaller","--noconfirm","--onefile","--windowed","--name","SsakSsakKimchiDownloader",
        "--icon",str(ROOT/"app.ico"),"--version-file",str(ROOT/"version_info.txt"),
        "--distpath",str(ROOT/"build/app"),"--workpath",str(ROOT/"build/pyinstaller-manual"),"--specpath",str(ROOT/"build/spec")]
- for src,dest in [("web_ui","web_ui"),("app.ico","."),("APP-ICON-LICENSE.txt",".")]:args.extend(["--add-data",str(ROOT/src)+";"+dest])
+ for src,dest in [("web_ui","web_ui"),("app.ico","."),("docs/licenses/pretendard","docs/licenses/pretendard")]:args.extend(["--add-data",str(ROOT/src)+";"+dest])
  for package in ["webview","pythonnet","clr_loader"]:args.extend(["--collect-all",package])
  args.extend(["--hidden-import","clr","--collect-submodules","mutagen","--exclude-module","playwright","--exclude-module","curl_cffi",str(ROOT/"main.py")])
  subprocess.run(args,cwd=ROOT,check=True)
