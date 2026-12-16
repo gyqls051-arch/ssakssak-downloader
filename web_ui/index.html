@@ -246,7 +246,7 @@
          padding:0 20px;height:100px;border-radius:8px;cursor:default;flex:none;
          background:linear-gradient(108deg,#1b2230,#28324c 58%,#3a4470);box-shadow:0 2px 8px rgba(27,34,48,.18)}
   .adbar:hover{filter:brightness(1.06)}
-  .ad-img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:2}  /* 사용자 디자인 배너 */
+  .ad-img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;z-index:2}  /* 사용자 디자인 배너: 작은 창에서도 문구를 자르지 않음 */
   .adtag{position:absolute;top:7px;right:9px;z-index:3;font-size:8px;font-weight:800;letter-spacing:.1em;
          color:#fff;background:rgba(20,24,34,.78);border-radius:3px;padding:1px 4px}
   .ad-o{flex:none;width:46px;height:46px;border-radius:10px;background:linear-gradient(150deg,#ff8a4c,#ff5a2e);
@@ -359,11 +359,11 @@
 
   <!-- 하단 OFFCUT 띠배너 — web_ui/banner.png 넣으면 자동으로 그 이미지로 교체됨 -->
   <div class="adbar" role="button" tabindex="0" aria-label="광고: OFFCUT STUDIO 알아보기" onclick="openPromo()">
-    <img class="ad-img" src="banner.png" alt="" onerror="this.remove()">
+    <img class="ad-img" src="banner.png" alt="OFFCUT STUDIO 광고 배너" onerror="this.remove()">
     <span class="adtag">AD</span>
     <div class="ad-o">O</div>
     <div class="ad-txt">
-      <div class="ad-t1">OFFCUT STUDIO<span class="ad-pill">제휴</span></div>
+      <div class="ad-t1">OFFCUT STUDIO<span class="ad-pill">추천 도구 · AD</span></div>
       <div class="ad-t2">촬영부터 편집·자막·납품까지, 영상 제작의 모든 것을 한 곳에서</div>
     </div>
     <span class="ad-cta">무료로 시작 →</span>
@@ -412,6 +412,12 @@
               <button class="seg" id="tabVideo" onclick="pickTab('video')">동영상</button>
               <button class="seg" id="tabAudio" onclick="pickTab('audio')">음원만</button>
             </div>
+            <div id="mPlaylistRow" style="display:none;margin:8px 0 4px;padding:8px 10px;border:1px solid #E7E9ED;border-radius:8px;background:#FAFBFC">
+              <label style="display:flex;align-items:flex-start;gap:8px;font-size:12px;line-height:1.45;color:var(--ink3);cursor:pointer">
+                <input id="mPlaylistAll" type="checkbox" onchange="pickPlaylist(this.checked)" style="width:15px;height:15px;margin-top:1px;accent-color:var(--accent)">
+                <span id="mPlaylistText">이 영상이 속한 재생목록 전체 받기</span>
+              </label>
+            </div>
             <div id="mPicker"></div>
           </div>
         </div>
@@ -453,9 +459,19 @@
           </span>
         </label>
       </div>
+      <div style="margin-top:18px;padding-top:15px;border-top:1px solid #EEF0F2">
+        <label style="display:flex;align-items:flex-start;gap:9px;cursor:default">
+          <input id="setUpdateAuto" type="checkbox" onchange="setUpdateAutoCheck()"
+                 style="width:16px;height:16px;margin-top:1px;accent-color:var(--accent)">
+          <span>
+            <span style="display:block;font-size:12.5px;font-weight:700;color:var(--ink3)">앱 시작 시 업데이트 확인</span>
+            <span style="display:block;font-size:11.5px;line-height:1.5;color:var(--muted2);margin-top:3px">끄면 시작 시 업데이트 서버에 접속하지 않습니다. 아래 버튼으로는 언제든 직접 확인할 수 있습니다.</span>
+          </span>
+        </label>
+      </div>
       <div style="margin-top:18px;padding-top:15px;border-top:1px solid #EEF0F2;display:flex;align-items:center;justify-content:space-between">
         <span style="font-size:12px;color:var(--muted2)">현재 버전 <b id="setVer" style="color:var(--ink3)"></b></span>
-        <button class="btn-sec" style="height:30px;padding:0 14px" onclick="checkUpdates()">업데이트 확인</button>
+        <button class="btn-sec" style="height:30px;padding:0 14px" id="setUpdateCheck" onclick="checkUpdates()">업데이트 확인</button>
       </div>
     </div>
     <div class="mfoot"><button class="btn-primary" id="setDone" onclick="closeSettings()">완료</button></div>
@@ -518,6 +534,10 @@
         <div class="upd-ptxt" id="updModalStatus">새 버전 준비 중…</div>
       </div>
       <div class="upd-err" id="updModalErr"></div>
+    </div>
+    <div style="display:flex;gap:8px;padding:0 16px 10px;background:#FAFBFB">
+      <button class="btn-sec" style="flex:1;height:32px;font-size:11.5px" id="updSnooze" onclick="snoozeUpdate()">7일 동안 안 보기</button>
+      <button class="btn-sec" style="flex:1;height:32px;font-size:11.5px" id="updSkip" onclick="skipUpdate()">이 버전 건너뛰기</button>
     </div>
     <div class="mfoot" style="background:#FAFBFB">
       <button class="btn-cancel" id="updModalLater" onclick="closeUpdateModal()">나중에</button>
@@ -605,6 +625,9 @@ const S = {
   modalTab: 'video',
   modalQuality: null,
   modalFormat: null,
+  modalPlaylist: false,
+  modalChoiceTouched: false,
+  retryOf: '',
 };
 
 /* ── 부팅 ── */
@@ -614,10 +637,11 @@ async function boot(){
   document.title = S.init.app_title || '싹싹김치 비디오 다운로더';
   $('setVer').textContent = 'v' + (S.init.version || '');
   S.saveDir = S.init.save_dir || '';
-  S.smart = localStorage.getItem('ssk_smart') === '1';
+  S.smart = S.init.smart_mode === true;
   // 화면이 뜨기 전에 끝난 설치 결과도 놓치지 않는다
   const [ffText, , ffRetry] = S.init.ffmpeg_status || [];
   if(!S.init.ffmpeg_ok || ffRetry){ S.ffmpegMsg = ffText || '필요한 파일 준비 중…'; S.ffmpegRetry = !!ffRetry; }
+  (Array.isArray(S.init.history) ? S.init.history : []).forEach(restoreJob);
   renderSmart(); renderFilters(); renderList(); renderStatus();
   if(!S.init.tos_accepted) openOverlay('ovTos', 'tosOk');
 
@@ -699,9 +723,22 @@ function renderSmart(){
   ic.setAttribute('fill', on ? ACCENT : 'none');
   ic.querySelector('path').setAttribute('stroke', on ? ACCENT : '#9A9A9E');
 }
-function toggleSmart(){
-  S.smart = !S.smart;
-  localStorage.setItem('ssk_smart', S.smart ? '1' : '0');
+async function toggleSmart(){
+  const requested = !S.smart;
+  S.smart = requested;
+  renderSmart();
+  let result = null;
+  try { result = await api().set_smart_mode(requested); }
+  catch(e) { result = {ok:false}; }
+  const actual = result && typeof result.enabled === 'boolean' ? result.enabled : requested;
+  if(!result || result.ok === false){
+    S.smart = !requested;
+    renderSmart();
+    toast((result && result.error) || '스마트 모드 설정을 저장하지 못했습니다');
+    return;
+  }
+  S.smart = actual;
+  S.init.smart_mode = actual;
   renderSmart();
   toast(S.smart ? '스마트 모드 ON — 붙여넣기 즉시 기본 화질로 다운로드' : '스마트 모드 OFF — 붙여넣기 시 화질 선택 팝업');
 }
@@ -772,23 +809,45 @@ async function smartDownload(url){
   const r = await analyzeUrl(url);
   if(!r.ok){ openPaste(); showModalError('영상 정보를 가져오지 못했습니다', r, () => analyzeInModal(url)); return; }
   const q = smartQuality(r), f = S.init.format || (S.init.formats && S.init.formats[0]);
-  if(await startJob(r, q, f)) toast('다운로드 시작 · ' + r.title);
+  if(await startJob(r, q, f, {playlist: r.is_playlist === true, persistChoice: false}))
+    toast('다운로드 시작 · ' + r.title);
 }
 // 목록에 먼저 올려 초기 이벤트를 놓치지 않는다. 시작하지 못하면 되돌리고 이유를 보여 준다.
-async function startJob(r, quality, fmt){
+async function startJob(r, quality, fmt, options){
+  options = options || {};
   const id = newJobId();
-  addJob(id, r.title, r.thumbnail, subBadge(quality, fmt), r.url);
+  const playlist = options.playlist === true;
+  addJob(id, r.title, r.thumbnail, subBadge(quality, fmt), r.url, quality, fmt, playlist);
+  const persistChoice = options.persistChoice === true;
   const call = (async () => {
-    try { return (await api().start_download(id, r.url, quality, fmt, r.analysis_id || '')) || { ok:false, error:'' }; }
+    try {
+      return (await api().start_download(
+        id, r.url, quality, fmt, r.analysis_id || '', playlist, persistChoice,
+        r.title || '', r.thumbnail || '')) || { ok:false, error:'' };
+    }
     catch(e) { return { ok:false, error:String((e && e.message) || e) }; }
   })();
   S.jobs[id].starting = call;
   const res = await call;
   if(S.jobs[id]) S.jobs[id].starting = null;
-  if(res.ok) return true;
+  if(res.ok){
+    // 사용자가 직접 고른 값만 같은 실행의 다음 팝업 기본값에 반영한다.
+    // 영상에 없는 화질을 분석기가 임시로 낮춘 값은 이 다운로드에만 쓴다.
+    if(persistChoice){
+      S.init.quality = quality;
+      S.init.format = fmt;
+    }
+    if(options.retryOf){
+      let removal = null;
+      try { removal = await api().forget_item(options.retryOf); } catch(e) {}
+      if(removal && removal.ok && !removal.finished) dropJob(options.retryOf);
+      else toast('새 다운로드는 시작했지만 옛 항목을 지우지 못했습니다');
+    }
+    return true;
+  }
   dropJob(id);
   openPaste();
-  showModalError('다운로드를 시작하지 못했습니다', res, () => analyzeInModal(r.url));
+  showModalError('다운로드를 시작하지 못했습니다', res, () => analyzeInModal(r.url, options));
   return false;
 }
 function smartQuality(r){
@@ -808,7 +867,8 @@ function dropAnalysis(){
   const id = analyzeReq; analyzeReq = '';
   try { Promise.resolve(api().cancel_analysis(id)).catch(() => {}); } catch(e) {}
 }
-async function analyzeInModal(url){
+async function analyzeInModal(url, options){
+  options = options || {};
   dropAnalysis();
   const seq = analyzeSeq;
   analyzeReq = newJobId();
@@ -816,11 +876,17 @@ async function analyzeInModal(url){
   const r = await analyzeUrl(url, analyzeReq);
   if(seq !== analyzeSeq) return;                // 창이 닫혔거나 다른 일에 쓰이는 중
   analyzeReq = '';
-  if(!r.ok){ showModalError('영상 정보를 가져오지 못했습니다', r, () => analyzeInModal(url)); return; }
+  if(!r.ok){ showModalError('영상 정보를 가져오지 못했습니다', r, () => analyzeInModal(url, options)); return; }
   S.analyze = r;
-  S.modalTab = (r.quality||'').includes('음성만') ? 'audio' : 'video';   // 지난번 선택과 같은 탭
-  S.modalFormat = S.init.format || (S.init.formats && S.init.formats[0]);
-  S.modalQuality = r.quality;
+  S.retryOf = options.retryOf || '';
+  S.modalChoiceTouched = false;
+  const formats = S.init.formats || [];
+  S.modalFormat = formats.includes(options.fmt) ? options.fmt
+    : (S.init.format || formats[0]);
+  const fallbackQuality = (r.quality||'').includes('음성만') ? '음성만 (MP3)' : r.quality;
+  S.modalQuality = (r.qualities || []).includes(options.quality) ? options.quality : fallbackQuality;
+  S.modalTab = (S.modalQuality||'').includes('음성만') ? 'audio' : 'video';   // 지난번 선택과 같은 탭
+  S.modalPlaylist = options.playlist === true || r.is_playlist === true;
   fillModal(r);
 }
 
@@ -843,10 +909,13 @@ function showModalError(title, failure, retry){    // failure = {error, error_ki
 function retryJob(id){
   const j = S.jobs[id]; if(!j || isActive(j)) return;
   return startOnce(async () => {
-    dropAnalysis();
-    const seq = analyzeSeq;                     // 정리를 기다리는 동안 창을 닫거나 다른 일에 쓰면 바뀐다
-    if(!await removeJob(id) || seq !== analyzeSeq) return;
-    openPaste(); analyzeInModal(j.url);
+    openPaste();
+    await analyzeInModal(j.url, {
+      retryOf: id,
+      quality: j.quality,
+      fmt: j.fmt,
+      playlist: j.downloadPlaylist === true,
+    });
   });
 }
 function showJobError(id){
@@ -871,6 +940,26 @@ function fillModal(r){
     th.appendChild(im);
   } else {
     th.innerHTML = PLAY;
+  }
+  const plRow = $('mPlaylistRow');
+  const plBox = $('mPlaylistAll');
+  const plText = $('mPlaylistText');
+  if(r.playlist_mixed){
+    plRow.style.display = '';
+    plBox.disabled = false;
+    plBox.checked = S.modalPlaylist === true;
+    plText.textContent = '이 영상만 받기(기본) 대신 이 영상이 속한 재생목록 전체 받기';
+  } else if(r.is_playlist){
+    plRow.style.display = '';
+    plBox.disabled = true;
+    plBox.checked = true;
+    S.modalPlaylist = true;
+    plText.textContent = `재생목록 전체를 받습니다${r.playlist_count ? ` (영상 ${r.playlist_count}개)` : ''}`;
+  } else {
+    plRow.style.display = 'none';
+    plBox.checked = false;
+    plBox.disabled = false;
+    S.modalPlaylist = false;
   }
   renderPicker();
   focusOverlay('ovPaste', 'mConfirm');
@@ -923,10 +1012,12 @@ function qrowHTML(val, res, note, sel){
     <div class="qmeta"><span class="qres">${escapeHtml(res)}</span><span class="qnote">${escapeHtml(note)}</span></div>
   </button>`;
 }
-function pickFormat(f){ S.modalFormat = f; renderPicker(); }
-function pickQuality(q){ S.modalQuality = q; renderPicker(); }
+function pickFormat(f){ S.modalFormat = f; S.modalChoiceTouched = true; renderPicker(); }
+function pickQuality(q){ S.modalQuality = q; S.modalChoiceTouched = true; renderPicker(); }
+function pickPlaylist(on){ S.modalPlaylist = on === true; }
 function pickTab(tab){
   S.modalTab = tab;
+  S.modalChoiceTouched = true;
   if(tab === 'audio') S.modalQuality = '음성만 (MP3)';
   else {
     const vids = (S.analyze.qualities || []).filter(q => !q.includes('음성만'));
@@ -944,7 +1035,14 @@ function confirmDownload(){
     const isAudio = S.modalTab === 'audio';
     const quality = isAudio ? '음성만 (MP3)' : S.modalQuality;
     const fmt = S.modalFormat || (S.init.formats && S.init.formats[0]);
-    if(await startJob(r, quality, fmt) && S.analyze === r) closePaste();
+    const options = {
+      playlist: S.modalPlaylist === true,
+      persistChoice: S.modalChoiceTouched === true,
+      retryOf: S.retryOf || '',
+      quality,
+      fmt,
+    };
+    if(await startJob(r, quality, fmt, options) && S.analyze === r) closePaste();
   });
 }
 
@@ -958,13 +1056,39 @@ function subBadge(quality, fmt){
 function openSettings(){
   $('setPath').value = S.saveDir;
   $('setCookies').checked = S.init.cookie_opt_in === true;
+  $('setUpdateAuto').checked = S.init.update_auto_check !== false;
   openOverlay('ovSettings', 'setDone');
 }
 function closeSettings(){ closeOverlay('ovSettings'); }
 async function pickFolder(){ const d = await api().pick_folder(); if(d){ S.saveDir = d; $('setPath').value = d; renderStatus(); } }
 async function checkUpdates(){
-  const found = await api().check_updates();
-  if(found) closeSettings(); else toast('최신 버전을 사용 중입니다');
+  const button = $('setUpdateCheck');
+  button.disabled = true;
+  let result = null;
+  try { result = await api().check_updates(); }
+  catch(e) { result = {ok:false, kind:'error', error:String((e && e.message) || e)}; }
+  button.disabled = false;
+  if(result && result.kind === 'new_version'){ closeSettings(); return; }
+  if(result && result.kind === 'uptodate'){ toast(`최신 버전을 사용 중입니다 (v${S.init.version || result.version || ''})`); return; }
+  if(result && result.kind === 'busy'){ toast(result.error || '다른 업데이트 작업이 진행 중입니다'); return; }
+  toast((result && result.error) || '업데이트 정보를 확인하지 못했습니다. 인터넷 연결을 확인해 주세요');
+}
+async function setUpdateAutoCheck(){
+  const checkbox = $('setUpdateAuto');
+  const requested = checkbox.checked === true;
+  checkbox.disabled = true;
+  let result = null;
+  try { result = await api().set_update_auto_check(requested); }
+  catch(e) { result = {ok:false}; }
+  checkbox.disabled = false;
+  const actual = result && typeof result.enabled === 'boolean' ? result.enabled : !requested;
+  checkbox.checked = actual;
+  if(!result || result.ok === false){
+    toast((result && result.error) || '업데이트 확인 설정을 저장하지 못했습니다');
+    return;
+  }
+  S.init.update_auto_check = actual;
+  toast(actual ? '앱 시작 시 업데이트를 확인합니다' : '앱 시작 시 업데이트 서버에 접속하지 않습니다');
 }
 async function setCookieOptIn(){
   const checkbox = $('setCookies');
@@ -1006,10 +1130,38 @@ async function acceptTos(){
 }
 
 /* ── 작업(다운로드 항목) 관리 ── */
-function addJob(id, title, thumb, sub, url){
-  S.jobs[id] = { id, url: url||'', title: title||'', thumb: thumb||'', sub: sub||'', status:'queued',
-                 pct:0, done:0, total:0, speed:0, size:'', file:'', statusText:'' };
+function restoreJob(raw){
+  if(!raw || typeof raw.id !== 'string' || S.jobs[raw.id]) return;
+  const status = typeof raw.status === 'string' ? raw.status : 'error';
+  S.jobs[raw.id] = {
+    id: raw.id,
+    url: raw.url || '',
+    title: raw.title || '',
+    thumb: raw.thumb || '',
+    sub: raw.sub || '',
+    quality: raw.quality || '',
+    fmt: raw.fmt || '',
+    downloadPlaylist: raw.downloadPlaylist === true,
+    status,
+    pct: Number.isFinite(Number(raw.pct)) ? Number(raw.pct) : (status === 'done' ? 100 : 0),
+    done: 0, total: 0, speed: 0,
+    size: raw.size || '', file: raw.file || '', files: raw.files || [],
+    fileCount: raw.fileCount || 0,
+    res: raw.res || '', warn: raw.warn === true, damaged: raw.damaged === true,
+    compatFailed: raw.compat_failed === true, withoutFfmpeg: raw.without_ffmpeg === true,
+    statusText: raw.statusText || '', errorKind: raw.errorKind || '',
+    fileExists: raw.fileExists !== false,
+    fileMissing: raw.fileExists === false,
+  };
+  S.order.push(raw.id);
+}
+function addJob(id, title, thumb, sub, url, quality, fmt, playlist){
+  S.jobs[id] = { id, url: url||'', title: title||'', thumb: thumb||'', sub: sub||'',
+                 quality: quality||'', fmt: fmt||'', downloadPlaylist: playlist === true,
+                 status:'queued', pct:0, done:0, total:0, speed:0, size:'', file:'',
+                 files:[], fileCount:0, statusText:'', fileExists:true, fileMissing:false };
   S.order.unshift(id);
+  if(S.filter === 'done') S.filter = 'all';   // 새로 시작한 진행 항목이 완료 필터 뒤에 숨지 않게 한다
   renderList(); renderFilters(); renderStatus();
 }
 function dropJob(id){           // 화면 목록에서만 뺀다
@@ -1067,15 +1219,16 @@ function visible(j){
 /* ── 렌더 ── */
 // 목록 집계 한 곳에서 (renderFilters·renderStatus 공용)
 function tally(){
-  let active = 0, queued = 0, downloading = 0, speed = 0, done = 0, failed = 0, cancelled = 0;
+  let active = 0, queued = 0, downloading = 0, speed = 0, done = 0, failed = 0, cancelled = 0, interrupted = 0;
   for(const id of S.order){
     const j = S.jobs[id];
     if(j.status === 'done') done++;
     else if(j.status === 'error') failed++;
     else if(j.status === 'cancelled') cancelled++;
+    else if(j.status === 'interrupted') interrupted++;
     else if(isActive(j)){ active++; if(j.status === 'queued') queued++; if(j.status === 'downloading'){ downloading++; speed += (j.speed||0); } }
   }
-  return { all: S.order.length, active, queued, done, failed, cancelled, downloading, speed };
+  return { all: S.order.length, active, queued, done, failed, cancelled, interrupted, downloading, speed };
 }
 function renderFilters(){
   const t = tally();
@@ -1089,7 +1242,7 @@ function renderStatus(){
   $('stLeft').title = S.ffmpegMsg || '저장 폴더 열기';      // 좁은 창에서 잘린 이유를 볼 수 있게
   $('stRetry').style.display = S.ffmpegRetry ? '' : 'none';
   const t = tally();
-  const results = [['완료', t.done], ['실패', t.failed], ['취소', t.cancelled]]
+  const results = [['완료', t.done], ['실패', t.failed], ['취소', t.cancelled], ['중단', t.interrupted]]
     .filter(([, count]) => count > 0).map(([name, count]) => `${name} ${count}`);
   let summary = results.join(' · ');
   if(t.active > 0) summary = [...(t.downloading > 0 ? [`${t.speed.toFixed(1)} MB/s`] : []),
@@ -1117,7 +1270,7 @@ function emptyHTML(){
 function barClass(st){
   if(st==='done') return 'done';
   if(st==='error') return 'err';
-  if(st==='cancelled') return 'paused';
+  if(st==='cancelled' || st==='interrupted') return 'paused';
   if(st==='queued') return 'queued';
   return 'dl'; // downloading / merging / retry
 }
@@ -1127,14 +1280,19 @@ function metaFor(j){
     case 'done': {
       const res = j.res ? ' · '+j.res : '';
       const size = j.size ? ' · '+j.size : '';
-      if(j.damaged) return { meta: '⚠ 파일이 손상됐을 수 있음, 다시 받아 주세요' + res + size, color: 'var(--warn)' };
-      if(j.compatFailed) return { meta: '⚠ 호환 MP4 변환 실패, 원본 형식으로 저장' + (j.warn ? ' · 요청 화질보다 낮음' : '') + res + size, color: 'var(--warn)' };
-      if(j.warn) return { meta: '⚠ 요청 화질보다 낮음' + res + size, color: 'var(--warn)' };
-      if(j.withoutFfmpeg) return { meta: '완료 · 표지·제목 정보 없이 저장' + res + size, color: 'var(--green)' };
-      return { meta: '완료' + res + size, color: 'var(--green)' };
+      const tail = res + size;
+      if(j.fileMissing || j.fileExists === false)
+        return { meta: '파일 없음 · 다시 받기' + size, color: 'var(--warn)' };
+      const part = j.statusText && j.statusText !== '완료' ? ' · ' + j.statusText : '';      // 재생목록 일부 실패
+      if(j.damaged) return { meta: '⚠ 파일이 손상됐을 수 있음, 다시 받아 주세요' + part + tail, color: 'var(--warn)' };
+      if(j.compatFailed) return { meta: '⚠ 호환 MP4 변환 실패, 원본 형식으로 저장' + (j.warn ? ' · 요청 화질보다 낮음' : '') + part + tail, color: 'var(--warn)' };
+      if(j.warn) return { meta: '⚠ 요청 화질보다 낮음' + part + tail, color: 'var(--warn)' };
+      const base = j.statusText || (j.fileCount > 1 ? `${j.fileCount}개 파일 저장` : '완료');
+      return { meta: base + (j.withoutFfmpeg ? ' · 표지·제목 정보 없이 저장' : '') + tail, color: 'var(--green)' };
     }
     case 'error': return { meta: '실패 · 자세히 보기', color: 'var(--danger)' };
-    case 'cancelled': return { meta: '■ 취소됨', color: 'var(--muted)' };
+    case 'cancelled': return { meta: '■ 취소됨 · 다시 받기', color: 'var(--muted)' };
+    case 'interrupted': return { meta: '■ 중단됨 · 다시 받기', color: 'var(--muted)' };
     case 'queued': return { meta: '대기 중', color: 'var(--muted)' };
     case 'merging': return { meta: '🔄 합치는 중…', color: '#5E5E62' };
     case 'retry': return { meta: '⟳ ' + (j.statusText||'재시도 중…'), color: '#5E5E62' };
@@ -1143,6 +1301,38 @@ function metaFor(j){
       return { meta: `${Math.round(Number(j.pct)||0)}%${sp}`, color: '#5E5E62' };
     }
   }
+}
+function markFileMissing(id, message){
+  const j = S.jobs[id];
+  if(j){ j.fileMissing = true; j.fileExists = false; }
+  renderList();
+  if(message) toast(message);
+}
+async function playJob(id){
+  let result = null;
+  try { result = await api().play_item(id); }
+  catch(e) { result = {ok:false, error:'파일을 열지 못했습니다'}; }
+  const j = S.jobs[id];
+  if(result && result.ok){
+    if(j){ j.fileMissing = false; j.fileExists = true; renderList(); }
+    return;
+  }
+  markFileMissing(id, (result && result.error) || '파일을 찾을 수 없습니다. 이동 또는 삭제되었을 수 있습니다');
+}
+async function openJob(id){
+  let result = null;
+  try { result = await api().open_item(id); }
+  catch(e) { result = {ok:false, error:'폴더를 열지 못했습니다'}; }
+  const j = S.jobs[id];
+  if(result && result.ok && result.missing !== true){
+    if(j){ j.fileMissing = false; j.fileExists = true; renderList(); }
+    return;
+  }
+  if(result && result.ok && result.missing === true){
+    markFileMissing(id, result.error || '파일이 없어 저장 폴더를 열었습니다');
+    return;
+  }
+  markFileMissing(id, (result && result.error) || '저장된 파일이나 폴더를 찾을 수 없습니다');
 }
 function actionButton(action, id, title, svg){
   const button = document.createElement('button');
@@ -1154,8 +1344,8 @@ function actionButton(action, id, title, svg){
   button.innerHTML = svg; // 호출부의 고정 SVG만 사용
   if(action === 'remove') button.onclick = () => askStop(id);
   else if(action === 'retry') button.onclick = () => retryJob(id);
-  else if(action === 'folder') button.onclick = () => api().open_item(id);
-  else if(action === 'play') button.onclick = () => api().play_item(id);
+  else if(action === 'folder') button.onclick = () => openJob(id);
+  else if(action === 'play') button.onclick = () => playJob(id);
   return button;
 }
 function rowElement(j){
@@ -1223,14 +1413,16 @@ function rowElement(j){
   if(j.status === 'done'){
     thumb.style.cursor = 'pointer';
     thumb.title = '재생';
-    thumb.onclick = () => api().play_item(j.id);
+    thumb.onclick = () => playJob(j.id);
     meta.style.cursor = 'pointer';
     meta.title = '저장 폴더에서 파일 보기';
-    meta.onclick = () => api().open_item(j.id);
+    meta.onclick = () => openJob(j.id);
     actions.appendChild(actionButton('folder', j.id, '저장 폴더에서 파일 보기', '<svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>'));
     actions.appendChild(actionButton('play', j.id, '재생', '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.5v13l11-6.5z"/></svg>'));
+    if(j.fileMissing || j.fileExists === false)
+      actions.appendChild(actionButton('retry', j.id, '다시 다운로드', '<svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>'));
   }
-  if(j.status === 'error' || j.status === 'cancelled'){
+  if(j.status === 'error' || j.status === 'cancelled' || j.status === 'interrupted'){
     if(j.status === 'error'){
       const guide = explainError(j.statusText, j.errorKind);
       meta.title = guide.cause + ' ' + guide.fix;
@@ -1275,10 +1467,16 @@ function dlStatus(id, text){ const j = S.jobs[id]; if(!j) return; j.status='retr
 function dlDone(id, info){
   const j = S.jobs[id]; if(!j) return;
   j.status='done'; j.pct=100; j.speed=0; j.size=(info&&info.size)||''; j.file=(info&&info.file)||'';
+  j.files=(info&&info.files)||[]; j.fileCount=(info&&info.fileCount)||(j.file?1:0);
   j.res=(info&&info.res)||''; j.warn=!!(info&&info.warn); j.compatFailed=!!(info&&info.compat_failed);
   j.damaged=!!(info&&info.damaged); j.withoutFfmpeg=!!(info&&info.without_ffmpeg);
+  j.statusText=(info&&info.summary)||''; j.errorKind='';
+  j.fileExists=true; j.fileMissing=false;
   renderList(); renderFilters(); renderStatus();
-  toast(j.damaged ? '영상은 저장했지만 파일이 손상됐을 수 있습니다. 재생해 보고 다시 받아 주세요' : j.compatFailed ? '영상은 저장했지만 호환 MP4 변환에 실패했습니다. 재생이 안 되면 다른 플레이어로 열어 주세요' : '다운로드 완료 · ' + j.title);
+  const part = j.statusText && j.statusText !== '완료' ? j.statusText : '';
+  toast(j.damaged ? '영상은 저장했지만 파일이 손상됐을 수 있습니다. 재생해 보고 다시 받아 주세요' + (part ? ' · ' + part : '')
+    : j.compatFailed ? '영상은 저장했지만 호환 MP4 변환에 실패했습니다. 재생이 안 되면 다른 플레이어로 열어 주세요' + (part ? ' · ' + part : '')
+    : (part || '다운로드 완료') + ' · ' + j.title);
 }
 function dlError(id, msg, kind){ const j = S.jobs[id]; if(!j) return; j.status='error'; j.statusText=msg; j.errorKind=kind||''; renderList(); renderFilters(); renderStatus(); }
 function dlCancelled(id){ const j = S.jobs[id]; if(!j) return; j.status='cancelled'; renderList(); renderFilters(); renderStatus(); }
@@ -1297,15 +1495,38 @@ function retryFfmpeg(){
    '지금 업데이트' 를 누르면 Python 이 서명 검증된 설치본을 받아 재설치한다.
    진행 상황은 appUpdate() 로 되돌아오며, 실패 시 브라우저 다운로드 폴백을 남긴다. */
 let updUrl = '';        // 브라우저 폴백용 릴리스 페이지 주소
+let updVersion = '';    // 건너뛰기 대상 버전
 let updBusy = false;    // 다운로드·설치 진행 중 여부
 function closeUpdateModal(){
   if(updBusy) return;
   closeOverlay('ovUpdate');
 }
+async function snoozeUpdate(){
+  let result = null;
+  try { result = await api().snooze_update(); }
+  catch(e) { result = {ok:false}; }
+  if(!result || result.ok === false){ toast((result && result.error) || '설정을 저장하지 못했습니다'); return; }
+  $('updBar').classList.remove('on');
+  closeUpdateModal();
+  toast('7일 동안 이 업데이트 알림을 보지 않습니다');
+}
+async function skipUpdate(){
+  if(!updVersion){ toast('건너뛸 버전을 알 수 없습니다'); return; }
+  let result = null;
+  try { result = await api().skip_update_version(updVersion); }
+  catch(e) { result = {ok:false}; }
+  if(!result || result.ok === false){ toast((result && result.error) || '설정을 저장하지 못했습니다'); return; }
+  $('updBar').classList.remove('on');
+  closeUpdateModal();
+  toast(`v${updVersion} 알림을 건너뜁니다. 더 새 버전이 나오면 다시 알립니다`);
+}
 function updateAvailable(ver, url, notes, forced){   // Python → JS (업데이트 체크 결과)
   updUrl = url || '';
+  updVersion = ver || '';
   updBusy = false;
-  $('updText').textContent = `업데이트 해야합니다 (v${ver})` + (notes ? ` — ${notes}` : '');
+  const current = S.init.version ? `v${S.init.version}` : '현재 버전';
+  const versionLine = `${current} → v${ver}`;
+  $('updText').textContent = `새 버전 v${ver} (${versionLine})` + (notes ? ` — ${notes}` : '');
   $('updText').title = notes || '';
   $('updGo').disabled = false;
   $('updGo').textContent = '지금 업데이트';
@@ -1317,8 +1538,10 @@ function updateAvailable(ver, url, notes, forced){   // Python → JS (업데이
 
   $('updModalVer').textContent = ver ? `v${ver}` : '';
   $('updModalDesc').textContent = notes
-    ? `새 버전이 출시되었습니다. ${notes}`
-    : '최신 고화질 다운로드 지원과 오류 수정을 위해 새 버전으로 업데이트해 주세요. 설치가 끝나면 자동으로 다시 실행됩니다.';
+    ? `${versionLine} 업데이트가 있습니다. 변경 내용: ${notes}`
+    : `${versionLine} 업데이트가 있습니다. 최신 고화질 다운로드 지원과 오류 수정을 위해 새 버전으로 업데이트해 주세요. 설치는 '지금 업데이트'를 눌렀을 때만 시작되며, 끝나면 자동으로 다시 실행됩니다.`;
+  $('updSnooze').disabled = false;
+  $('updSkip').disabled = false;
   $('updModalProg').classList.remove('on');
   $('updModalErr').classList.remove('on');
   $('updModalErr').textContent = '';
@@ -1345,6 +1568,8 @@ async function startAppUpdate(){
   $('updModalLater').disabled = true;
   $('updModalGo').disabled = true;
   $('updModalGo').textContent = '업데이트 중…';
+  $('updSnooze').disabled = true;
+  $('updSkip').disabled = true;
 
   const r = await api().start_app_update();
   if(r && r.ok === false) appUpdate('error', 0, r.error || '업데이트를 시작하지 못했습니다');
@@ -1370,6 +1595,8 @@ function appUpdate(stage, pct, message){     // Python → JS (자동 업데이�
     $('updModalErr').textContent = message || '자동 업데이트에 실패했습니다.';
     $('updModalErr').classList.add('on');
     $('updModalLater').disabled = false;
+    $('updSnooze').disabled = false;
+    $('updSkip').disabled = false;
     if(updUrl){
       $('updModalGo').disabled = false;
       $('updModalGo').textContent = '브라우저로 받기';

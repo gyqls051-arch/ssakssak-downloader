@@ -21,7 +21,7 @@ test('startup update modal shows 업데이트 해야합니다 prompt',()=>{
  const makeEl=()=>({textContent:'',title:'',disabled:false,style:{},onclick:null,
   classes:new Set(),classList:{add(c){this.s.add(c);},remove(c){this.s.delete(c);}}});
  const opened=[];
- const ctx={openOverlay:id=>opened.push(id),closeOverlay(){},api:()=>({start_app_update:async()=>({ok:true}),open_url:()=>{}}),
+ const ctx={S:{init:{version:'1.11.1'}},openOverlay:id=>opened.push(id),closeOverlay(){},toast(){},api:()=>({start_app_update:async()=>({ok:true}),open_url:()=>{}}),
   $:id=>{if(!elements[id]){const e=makeEl();e.classList.s=e.classes;elements[id]=e;}return elements[id];}};
  vm.createContext(ctx);vm.runInContext(code,ctx);
  ctx.updateAvailable('1.11.2','https://github.com/gyqls051-arch/ssakssak-downloader/releases/tag/v1.11.2','',false);
@@ -60,4 +60,19 @@ test('innerHTML receives only fixed markup or escaped values',()=>{
  const holes=[...picker.matchAll(/\$\{([^}]+)\}/g)].map(m=>m[1]);
  for(const hole of holes)assert.match(hole,/^(escapeHtml\(\w+\)|short|on\?' on':''|sel\?' on':'')$/);
  assert.doesNotMatch(html,/insertAdjacentHTML|outerHTML|document\.write|\beval\(/);
+});
+test('offline banner fallback has fixed OFFCUT image, AD marking and accessible alt text',()=>{
+ const start=html.indexOf('<div class="adbar"');
+ const end=html.indexOf('</div>\n\n<!-- 다운로드',start);
+ const banner=html.slice(start,end);
+ assert.match(banner,/src="banner\.png"/);
+ assert.match(banner,/alt="OFFCUT STUDIO 광고 배너"/);
+ assert.match(banner,/aria-label="광고: OFFCUT STUDIO 알아보기"/);
+ assert.match(banner,/<span class="adtag">AD<\/span>/);
+ assert.match(banner,/추천 도구 · AD/);
+ assert.doesNotMatch(banner,/제휴|자매|우리 (?:제품|서비스)|계열사/);
+ assert.match(banner,/onclick="openPromo\(\)"/);
+ assert.match(html,/\.ad-img\{[^}]*object-fit:contain/);
+ const py=fs.readFileSync(__dirname+'/main.py','utf8');
+ assert.match(py,/PROMO_URL\s*=\s*"https:\/\/www\.offcut\.dev\/"/);
 });
