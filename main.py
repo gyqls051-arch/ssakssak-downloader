@@ -768,26 +768,23 @@ def _secure_ytdl_class():
                 problems = {broken_download(Path(p)) for p in
                             merging or [infodict.get("filepath") or ""]} - {""}
                 # 시간 단위만 깨진 파일은 뒤에서 _ensure_mp4_compatible 이 고쳐 본다.
-                self._ssak_damaged |= "truncated" in problems or bool(merging and problems)
-                infodict["__ssak_broken"] = bool(problems and not merging)
+                self._ssak_damaged |= bool(problems - {"timescale"} or merging and problems)
+                self._ssak_bad_timescale |= "timescale" in problems
+                infodict["__ssak_broken"] = bool(problems - {"unreadable"} and not merging)
                 if problems:
                     log.warning("broken download: %s", sorted(problems))
             if (infodict["__ssak_broken"] and isinstance(pp, FFmpegPostProcessor)
                     and not isinstance(pp, FFmpegExtractAudioPP)):
                 return infodict             # 원본을 그대로 남긴다
-            # MKV 표지는 ffprobe 로 기존 첨부를 확인해야 하는데 앱은 ffmpeg.exe 만 설치한다.
-            # 표지만 빼고 영상·메타데이터는 저장한다(MP4·MP3 는 ffprobe 없이 된다).
-            if (isinstance(pp, EmbedThumbnailPP)
-                    and infodict.get("ext") in ("mkv", "mka")
-                    and not pp.probe_available):
-                log.info("ffprobe 가 없어 MKV 표지 삽입을 건너뜁니다")
-                return infodict
             if not isinstance(pp, EmbedThumbnailPP):
                 return super().run_pp(pp, infodict)
+            if infodict.get("ext") in ("mkv", "mka"):
+                # yt-dlp 는 ffprobe 로 기존 첨부를 찾는데 앱은 ffmpeg.exe 만 확인하고 실행한다.
+                pp.get_stream_number = functools.partial(_mkv_stream_number, pp)
             try:
                 _readable_cover(pp, infodict)
                 return super().run_pp(pp, infodict)
-            except (yt_dlp.utils.PostProcessingError, OSError) as e:
+            except (yt_dlp.utils.PostProcessingError, OSError, subprocess.SubprocessError) as e:
                 # 표지 그림 하나 때문에 다 받은 영상을 버리지 않는다.
                 log.warning("cover skipped: %s", redact_urls_in_text(e)[:200])
                 return infodict
@@ -815,6 +812,20 @@ def _readable_cover(pp, infodict: dict) -> None:
     os.remove(source)
 
 
+def _mkv_stream_number(pp, path: str, keys, mimetype: str) -> tuple[int | None, int]:
+    """yt-dlp get_stream_number 대신: 같은 종류의 첨부 그림 번호와 전체 스트림 수를 ffmpeg 로 읽는다."""
+    res = subprocess.run(
+        [pp.executable, "-hide_banner", "-i", os.path.abspath(path)],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+        errors="replace", timeout=60, check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    streams = re.split(r"(?m)^ *Stream #0:\d+", res.stderr)[1:]
+    if not streams:
+        raise yt_dlp.utils.PostProcessingError("MKV 스트림을 읽지 못했습니다")
+    tag = re.compile(rf"(?mi)^ *mimetype *: *{re.escape(mimetype)} *$")
+    return next((i for i, s in enumerate(streams) if tag.search(s)), None), len(streams)
+
+
 def _is_set(cancel: threading.Event | None) -> bool:
     return cancel is not None and cancel.is_set()
 
@@ -834,13 +845,19 @@ def _guarded_youtube_dl(opts: dict, cancel: threading.Event | None = None):
     })
     # 확인한 FFmpeg 가 없으면 없는 경로를 준다. 비워 두면 yt-dlp 가 PATH 에서, 캐시 폴더를
     # 주면 그 안의 거부된 파일을 찾아 자동 보정(비율·m4a 등)에 실행한다.
-    secured["ffmpeg_location"] = secured.get("ffmpeg_location") or NO_FFMPEG
+    # 폴더 대신 실행 파일을 주고, 실행도 그 파일만 허용한다(_track_ytdlp_children).
+    folder = secured.get("ffmpeg_location")
+    secured["ffmpeg_location"] = (
+        str(Path(folder) / ("ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"))
+        if folder else NO_FFMPEG)
+    if folder:
+        _YTDLP_EXECUTABLES.add(secured["ffmpeg_location"])
     if hasattr(yt_dlp, "__path__"):
         from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
         FFmpegPostProcessor._ffmpeg_location.set(secured["ffmpeg_location"])
     ydl = _secure_ytdl_class()(secured)
     ydl._ssak_cancel = cancel
-    ydl._ssak_damaged = False
+    ydl._ssak_damaged = ydl._ssak_bad_timescale = False
     return ydl
 
 
@@ -929,7 +946,8 @@ def legacy_ffmpeg_path() -> Path:
 def remove_stale_ffmpeg_parts() -> None:
     """설치 중에 앱이 꺼져 남은 임시 파일을 지운다. 다른 창이 받는 중일 수 있어 오래된 것만 본다."""
     root = legacy_ffmpeg_path().parent.parent
-    for pattern in ("ffmpeg-*.zip.part", "bin/ffmpeg-*.part.exe", "*/bin/ffmpeg-*.part.exe"):
+    for pattern in ("ffmpeg-*.zip.part", "*/ffmpeg-*.zip.part",
+                    "bin/ffmpeg-*.part.exe", "*/bin/ffmpeg-*.part.exe"):
         for path in root.glob(pattern):
             with contextlib.suppress(OSError):
                 if time.time() - path.stat().st_mtime > 3600:
@@ -1108,10 +1126,12 @@ def _kill_process_tree(proc: subprocess.Popen) -> None:
 
 
 _YTDLP_CHILDREN: weakref.WeakSet[subprocess.Popen] = weakref.WeakSet()
+_YTDLP_EXECUTABLES: set[str] = set()     # yt-dlp 가 실행해도 되는 파일(앱이 확인한 ffmpeg)
 
 
 def _track_ytdlp_children() -> None:
-    """yt-dlp 가 직접 띄우는 ffmpeg(병합·변환)를 종료 때 정리할 수 있게 기록한다."""
+    """yt-dlp 가 직접 띄우는 ffmpeg(병합·변환)를 종료 때 정리할 수 있게 기록하고,
+    앱이 확인하지 않은 실행 파일(옆에 놓인 ffprobe, PATH 의 다른 도구)은 띄우지 못하게 한다."""
     popen = getattr(yt_dlp.utils, "Popen", None)
     if popen is None or getattr(popen, "_ssak_tracked", False):
         return
@@ -1119,6 +1139,9 @@ def _track_ytdlp_children() -> None:
 
     @functools.wraps(original)
     def tracked(self, *args, **kwargs):
+        command = args[0] if args else kwargs.get("args")
+        if not isinstance(command, (list, tuple)) or command[0] not in _YTDLP_EXECUTABLES:
+            raise PermissionError("앱이 확인하지 않은 실행 파일은 실행하지 않습니다")
         original(self, *args, **kwargs)
         _YTDLP_CHILDREN.add(self)
 
@@ -2054,6 +2077,9 @@ class Mp4Tracks:
     truncated: bool              # 파일이 상자 크기보다 짧게 끝남
 
 
+MP4_MOOV_MAX_BYTES = 256 * 1024 * 1024   # 하루짜리 60fps 영상도 100MB 안팎이다
+
+
 def _mp4_boxes(f, pos: int, end: int):
     """[pos, end) 안의 MP4 상자를 (종류, 내용 시작, 끝) 으로 차례로 준다."""
     while pos + 8 <= end:
@@ -2079,6 +2105,8 @@ def read_mp4_tracks(path: Path) -> Mp4Tracks | None:
         with open(path, "rb") as f:
             top = list(_mp4_boxes(f, 0, end))
             start, stop = next((a, b) for kind, a, b in top if kind == b"moov")
+            if min(stop, end) - start > MP4_MOOV_MAX_BYTES:     # 깨진 크기 값. 통째로 읽지 않는다
+                return None
             f.seek(start)
             moov = f.read(stop - start)
         m = io.BytesIO(moov)
@@ -2113,12 +2141,18 @@ def read_mp4_tracks(path: Path) -> Mp4Tracks | None:
 
 
 def broken_download(path: Path) -> str:
-    """방금 받은 파일이 잘렸으면 "truncated", MP4 시간 단위가 깨졌으면 "timescale"."""
+    """방금 받은 파일이 잘렸으면 "truncated", MP4 시간 단위가 깨졌으면 "timescale",
+    MP4 인데 트랙 정보를 읽을 수 없으면 "unreadable"."""
     tracks = read_mp4_tracks(path)
     if tracks is not None:
         return "truncated" if tracks.truncated else "timescale" if tracks.bad_timescale else ""
     try:
-        with open(path, "rb") as f:      # WebM: 첫 상자(EBML) 다음의 Segment 크기를 견준다
+        with open(path, "rb") as f:
+            if f.read(8)[4:] == b"ftyp":
+                kinds = {kind for kind, _, _ in _mp4_boxes(f, 0, path.stat().st_size)}
+                # HEIC·AVIF 그림도 ftyp 로 시작하지만 맨 바깥에 meta 가 있다.
+                return "unreadable" if kinds & {b"moov", b"mdat"} and b"meta" not in kinds else ""
+            f.seek(0)                    # WebM: 첫 상자(EBML) 다음의 Segment 크기를 견준다
             for magic in (b"\x1a\x45\xdf\xa3", b"\x18\x53\x80\x67"):
                 if f.read(4) != magic:
                     return ""
@@ -2197,6 +2231,7 @@ class Downloader:
         self._cancel_event = threading.Event()
         # 이번 다운로드 전용 임시 폴더 (run() 이 만들고, 성공/일반 실패 때 지운다).
         self._tmpdir: str | None = None
+        self._manifest_ydl = None       # 2단계에서 받은 yt-dlp. 손상 표시를 여기서 읽는다
         # 최종 저장 확정에 실패하면 유일한 완성본이 든 작업 폴더를 보존한다.
         self._preserve_tmpdir = False
         # 최종 저장 폴더 (후처리 훅이 임시 경로를 최종 경로로 바꿀 때 쓴다).
@@ -2677,6 +2712,14 @@ class Downloader:
                 with contextlib.suppress(OSError):
                     tmp_conv.unlink(missing_ok=True)
 
+    def _note_damage(self, cfg: DownloadConfig, ydl) -> None:
+        """받은 직후에 본 손상과, 고쳐지지 않고 남은 시간 단위 0 을 damaged 로 알린다."""
+        repairs = cfg.ffmpeg_dir and cfg.container == "mp4" and not cfg.is_audio_only
+        self.damaged |= bool(
+            getattr(ydl, "_ssak_damaged", False)
+            or getattr(ydl, "_ssak_bad_timescale", False) and (not repairs or any(
+                broken_download(p) == "timescale" for p in Path(self._tmpdir).iterdir())))
+
     @staticmethod
     def _direct_format(cfg: DownloadConfig, ctx: dict):
         """yt-dlp 포맷 선택 함수: 합치기·변환 없이 그대로 저장할 수 있는 파일 하나만 고른다.
@@ -2735,7 +2778,7 @@ class Downloader:
                 with _guarded_youtube_dl({**base, **extra}) as ydl:
                     ydl.download([cfg.url])
                 self._ensure_mp4_compatible(cfg)
-                self.damaged |= getattr(ydl, "_ssak_damaged", False)
+                self._note_damage(cfg, ydl)
                 self._harvest(cfg.out_dir)
                 self._on_done(True, None)
                 return
@@ -2779,6 +2822,7 @@ class Downloader:
             try:
                 if self._try_stage2(cfg, base):
                     self._ensure_mp4_compatible(cfg)
+                    self._note_damage(cfg, self._manifest_ydl)
                     self._harvest(cfg.out_dir)
                     self._on_done(True, None)
                     return
@@ -2974,6 +3018,7 @@ class Downloader:
             manifest_url = validate_public_http_url(manifest_url)
             with _guarded_youtube_dl(opts) as ydl:
                 ydl.download([manifest_url])
+            self._manifest_ydl = ydl
             return True
         except yt_dlp.utils.DownloadCancelled:
             raise

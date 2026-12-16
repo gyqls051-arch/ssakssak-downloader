@@ -689,7 +689,8 @@ def test_process_tree_is_killed(tmp_path):
     assert str(child) not in listed
 
 
-def test_shutdown_kills_ffmpeg_started_by_ytdlp():
+def test_shutdown_kills_ffmpeg_started_by_ytdlp(monkeypatch):
+    monkeypatch.setattr(main, "_YTDLP_EXECUTABLES", {NODE})
     main._track_ytdlp_children()
     main._track_ytdlp_children()          # 두 번 불러도 한 번만 감싼다
     proc = main.yt_dlp.utils.Popen([NODE, "-e", "setInterval(() => {}, 1000)"])

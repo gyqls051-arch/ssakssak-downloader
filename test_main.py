@@ -1108,6 +1108,7 @@ def _webm(size, body, width=8):
 @pytest.mark.parametrize("data, problem", [
     (_mp4(), ""), (_mp4(cut=50), "truncated"), (_mp4(scales=(0, 1)), "timescale"),
     (_webm(100, 100), ""), (_webm(100, 60), "truncated"), (_webm(100, 60, 1), "truncated"),
+    (_mp4()[:200], "unreadable"), (b"\0\0\0\x0cftypavif\0\0\0\x08meta\0\0\0\x08mdat", ""),
     (_webm((1 << 56) - 1, 60), ""), (b"", ""), (b"ID3 something else", ""), (b"\x1a\x45\xdf\xa3", "")])
 def test_a_download_cut_short_is_recognised(tmp_path, data, problem):
     (tmp_path / "a").write_bytes(data)
@@ -1133,6 +1134,57 @@ def test_a_broken_download_is_checked_before_it_is_rewritten(monkeypatch, tmp_pa
         for cls in (FFmpegMergerPP, FFmpegMetadataPP):
             ydl.run_pp(cls(ydl), info)
     assert ydl._ssak_damaged is kept and len(ran) == 2
+
+
+@pytest.mark.parametrize("stage2", [False, True])
+@pytest.mark.parametrize("data, container, audio, ffmpeg, damaged", [
+    (_mp4(), "mkv", False, True, False),
+    (_mp4(scales=(0, 1)), "mp4", False, False, True),      # 고칠 FFmpeg 가 없다
+    (_mp4(scales=(0, 1)), "mkv", False, True, True),       # MP4 가 아니면 고치지 않는다
+    (_mp4(scales=(0, 1)), "mp3", True, True, True),
+    (_mp4(scales=(0, 1)), "mp4", False, True, True),       # 변환이 고치지 못하고 남겼다
+    (_mp4(cut=50), "mkv", False, True, True),
+    (_mp4()[:200], "mp4", False, False, True)])
+def test_damage_that_is_left_is_always_reported(
+        monkeypatch, tmp_path, stage2, data, container, audio, ffmpeg, damaged):
+    def download(self, urls):
+        if stage2 and urls != ["https://cdn.example/m.m3u8"]:
+            raise main.yt_dlp.utils.DownloadError("unsupported")
+        media = main.Path(self.params["paths"]["home"]) / "a.mp4"
+        media.write_bytes(data)
+        self.run_pp(main.yt_dlp.postprocessor.MoveFilesAfterDownloadPP(self),
+                    {"ext": "mp4", "filepath": str(media)})
+
+    if stage2 and not ffmpeg:
+        pytest.skip("2단계는 FFmpeg 가 있을 때만 받는다")
+    monkeypatch.setattr(main.yt_dlp.YoutubeDL, "download", download)
+    monkeypatch.setattr(main, "validate_public_http_url", lambda url, **kw: url)
+    monkeypatch.setattr(Downloader, "_scan_manifest", staticmethod(lambda url: "https://cdn.example/m.m3u8"))
+    done = []
+    dl = Downloader(on_progress=lambda d: None, on_done=lambda ok, e: done.append((ok, e)))
+    monkeypatch.setattr(dl, "_ensure_mp4_compatible", lambda cfg: None)
+    dl.run(DownloadConfig(url="https://example.com/v", out_dir=str(tmp_path / "out"), format_str="best",
+                          is_audio_only=audio, container=container, embed_metadata=False,
+                          ffmpeg_dir=str(tmp_path) if ffmpeg else None))
+    assert done == [(True, None)] and dl.damaged is damaged
+
+
+def test_a_repaired_timescale_is_not_reported(tmp_path):
+    (tmp_path / "a.mp4").write_bytes(_mp4())
+    dl = _dl()
+    dl._tmpdir, dl.damaged = str(tmp_path), False
+    dl._note_damage(DownloadConfig(
+        url="https://s.com/v", out_dir="", format_str="FMT", is_audio_only=False, container="mp4",
+        ffmpeg_dir=str(tmp_path)), type("Ydl", (), {"_ssak_damaged": False, "_ssak_bad_timescale": True}))
+    assert dl.damaged is False
+
+
+def test_a_huge_moov_is_not_read_into_memory(monkeypatch, tmp_path):
+    media = tmp_path / "a.mp4"
+    media.write_bytes(_mp4())
+    assert main.read_mp4_tracks(media) is not None
+    monkeypatch.setattr(main, "MP4_MOOV_MAX_BYTES", 100)
+    assert main.read_mp4_tracks(media) is None and main.broken_download(media) == "unreadable"
 
 
 def test_a_chatty_ffmpeg_does_not_hang_the_conversion(monkeypatch, tmp_path):
@@ -1178,8 +1230,46 @@ def test_ytdlp_never_looks_for_an_unverified_ffmpeg(monkeypatch, tmp_path):
             assert not pp.FFmpegPostProcessor().available          # yt-dlp 안에는 ydl 없이 묻는 곳도 있다
     assert not any(asked)
     with main._guarded_youtube_dl({"quiet": True, "ffmpeg_location": str(tmp_path)}) as ydl:
-        pp.FFmpegFixupStretchedPP(ydl).available
-    assert [main.Path(a).parent for a in asked if a][:1] == [tmp_path]
+        assert not pp.FFmpegFixupStretchedPP(ydl).available        # 폴더에 ffmpeg.exe 가 없다
+    assert not any(asked)
+
+
+def test_only_the_verified_ffmpeg_is_ever_started(monkeypatch, tmp_path):
+    """확인한 ffmpeg.exe 옆이나 PATH 에 다른 실행 파일이 있어도 yt-dlp 가 띄우지 못한다."""
+    from yt_dlp.postprocessor import ffmpeg as pp
+    from yt_dlp.utils import Popen, check_executable
+    monkeypatch.setattr(main.sys, "platform", "win32")
+    monkeypatch.setattr(main, "_YTDLP_EXECUTABLES", set())
+    started = []
+    monkeypatch.setattr(main.subprocess.Popen, "__init__",
+                        lambda self, args, *a, **kw: (started.append(args), (_ for _ in ()).throw(OSError()))[1])
+    for name in ("ffmpeg.exe", "ffmpeg", "ffprobe.exe", "ffprobe"):
+        (tmp_path / name).write_bytes(b"MZ")
+    with main._guarded_youtube_dl({"quiet": True, "ffmpeg_location": str(tmp_path)}) as ydl:
+        for tool in (pp.FFmpegPostProcessor(ydl), pp.FFmpegPostProcessor()):
+            assert not tool.probe_available and not tool.available
+    for name in ("AtomicParsley", "deno", str(tmp_path / "ffprobe.exe")):
+        assert not check_executable(name)
+    with pytest.raises(PermissionError):
+        Popen("ffprobe", shell=True)
+    assert {cmd[0] for cmd in started} == {str(tmp_path / "ffmpeg.exe")}
+
+
+@pytest.mark.parametrize("listing, expected", [
+    ("  Stream #0:0: Video: h264\n  Stream #0:1(eng): Audio: aac\n", (None, 2)),
+    ("  Stream #0:0: Video: h264\n    Metadata:\n      title: mimetype : image/jpeg\n"
+     "  Stream #0:1: Video: mjpeg (attached pic)\n    Metadata:\n      filename        : cover.jpg\n"
+     "      mimetype        : image/jpeg\n  Stream #0:2: Audio: aac\n", (1, 3))])
+def test_mkv_streams_are_counted_with_ffmpeg(monkeypatch, listing, expected):
+    ran = []
+    monkeypatch.setattr(main.subprocess, "run", lambda cmd, **kw: (
+        ran.append(cmd[0]), main.subprocess.CompletedProcess(cmd, 1, "", listing))[1])
+    pp = type("PP", (), {"executable": "ffmpeg"})
+    assert main._mkv_stream_number(pp, "a.mkv", ("tags", "mimetype"), "image/jpeg") == expected
+    assert ran == ["ffmpeg"]
+    listing = ""
+    with pytest.raises(main.yt_dlp.utils.PostProcessingError):
+        main._mkv_stream_number(pp, "a.mkv", (), "image/jpeg")
 
 
 @pytest.mark.parametrize("kind, kept", [("unknown", True), ("pinned", False), ("legacy", False)])
@@ -1205,8 +1295,10 @@ def test_leftover_install_files_are_removed_once_they_are_old(monkeypatch, tmp_p
     root, new = main.legacy_ffmpeg_path().parent.parent, main.ffmpeg_cache_dir()
     new.mkdir(parents=True)
     (root / "bin").mkdir()
-    old = [root / "ffmpeg-a.zip.part", root / "bin" / "ffmpeg-b.part.exe", new / "ffmpeg-c.part.exe"]
-    keep = [root / "ffmpeg-fresh.zip.part", new / "ffmpeg.exe", new / "my.part.exe"]
+    old = [root / "ffmpeg-a.zip.part", new.parent / "ffmpeg-d.zip.part",      # 뒤의 것이 지금 쓰는 위치
+           root / "bin" / "ffmpeg-b.part.exe", new / "ffmpeg-c.part.exe"]
+    keep = [new.parent / "ffmpeg-fresh.zip.part", new / "ffmpeg.exe", new / "my.part.exe",
+            new.parent / "my.zip.part"]
     for path in old + keep:
         path.write_bytes(b"x")
         if path != keep[0]:
@@ -1912,7 +2004,7 @@ def test_cancelled_analysis_starts_no_thumbnail_request(monkeypatch, playlist):
 
 
 def test_mkv_with_a_cover_is_saved_without_ffprobe(monkeypatch, tmp_path):
-    """앱에는 ffmpeg.exe 만 있다. MKV 표지만 빠지고 영상·메타데이터는 첫 시도에 저장된다."""
+    """앱에는 ffmpeg.exe 만 있다. ffprobe 없이도 첫 시도에 메타데이터와 표지를 넣어 저장한다."""
     from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
     tools, out = tmp_path / "bin", tmp_path / "out"
     tools.mkdir()
@@ -1933,6 +2025,7 @@ def test_mkv_with_a_cover_is_saved_without_ffprobe(monkeypatch, tmp_path):
             "thumbnails": [{"id": "0", "url": "https://cdn.example/c.png", "filepath": str(home / "clip.png")}]})
 
     monkeypatch.setattr(FFmpegPostProcessor, "real_run_ffmpeg", fake_ffmpeg)
+    monkeypatch.setattr(main, "_mkv_stream_number", lambda pp, path, keys, mimetype: (None, 2))
     monkeypatch.setattr(main.yt_dlp.YoutubeDL, "download", download)
     monkeypatch.setattr(Downloader, "_try_stage2", lambda self, c, b: False)
     done = []
@@ -1941,19 +2034,22 @@ def test_mkv_with_a_cover_is_saved_without_ffprobe(monkeypatch, tmp_path):
                        is_audio_only=False, container="mkv", ffmpeg_dir=str(tools)))
     assert done == [(True, None)] and len(attempts) == 1
     assert [p.name for p in out.iterdir()] == ["clip.mkv"]
-    assert (out / "clip.mkv").read_bytes() == b"tagged video" and len(ffmpeg_runs) == 1
+    assert (out / "clip.mkv").read_bytes() == b"tagged video" and len(ffmpeg_runs) == 2
+    assert "-attach" in ffmpeg_runs[1][0][1] and "-metadata:s:2" in ffmpeg_runs[1][0][1]
 
 
-@pytest.mark.parametrize("ext, ffprobe, embedded", [
-    ("mkv", False, False), ("mkv", True, True), ("mp4", False, True), ("mp3", False, True)])
-def test_only_mkv_without_ffprobe_skips_the_cover(monkeypatch, ext, ffprobe, embedded):
+def test_a_stuck_stream_count_only_skips_the_mkv_cover(monkeypatch):
     from yt_dlp.postprocessor import EmbedThumbnailPP
-    ran = []
-    monkeypatch.setattr(EmbedThumbnailPP, "probe_available", ffprobe)
-    monkeypatch.setattr(EmbedThumbnailPP, "run", lambda self, info: (ran.append(1), ([], info))[1])
+
+    def stuck(*a, **kw):
+        raise main.subprocess.TimeoutExpired("ffmpeg", 60)
+
+    monkeypatch.setattr(main.subprocess, "run", stuck)
+    monkeypatch.setattr(EmbedThumbnailPP, "executable", "ffmpeg")
+    monkeypatch.setattr(EmbedThumbnailPP, "run", lambda self, info: self.get_stream_number("a.mkv", (), "image/png"))
+    info = {"ext": "mkv"}
     with main._guarded_youtube_dl({"quiet": True}) as ydl:
-        ydl.run_pp(EmbedThumbnailPP(ydl), {"ext": ext})
-    assert bool(ran) is embedded
+        assert ydl.run_pp(EmbedThumbnailPP(ydl), info) is info
 
 
 def test_bundle_search_ignores_a_relative_meipass(monkeypatch, tmp_path):
