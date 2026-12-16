@@ -300,6 +300,11 @@ test('the page cannot choose the promo address',()=>{
  assert.match(script,/function openPromo\(\)\{ api\(\)\.open_promo\(\); \}/);assert.doesNotMatch(script,/promo_url/);
 });
 
+test('a damaged download says so instead of looking finished',async()=>{
+ const ui=await open({},{smart:true});const [id]=await startJobs(ui,1);
+ ui.ctx.dlDone(id,{size:'1 MB',file:'a.mp4',compat_failed:true,damaged:true});
+ assert.match(ui.ctx.metaFor(ui.S.jobs[id]).meta,/손상됐을 수 있음/);assert.match(ui.toast(),/다시 받아/);
+});
 // ---------------- FFmpeg 준비 ----------------
 test('a failed FFmpeg install shows why and can be retried without a restart',async()=>{
  const ui=await open({},{ffmpeg_ok:false,ffmpeg_status:['인터넷 연결이 끊겼습니다',false,true]});   // 화면보다 먼저 실패한 경우
