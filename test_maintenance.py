@@ -17,7 +17,6 @@ class PublishRecoveryTests(unittest.TestCase):
             setup=folder/'SsakSsakKimchiDownloader-Setup-v1.11.0.exe';setup.write_bytes(b'tested bytes')
             manifest={'payload':{'source':'a'*40}}
             (folder/'publisher-manifest.json').write_text(json.dumps(manifest))
-            (folder/'engine-manifest.json').write_text(json.dumps({'payload':{},'signature':'x'}))
             release=SimpleNamespace(name=setup.name,version='1.11.0')
             record={'id':423150362,'tag_name':'v1.11.0','target_commitish':'a'*40,'draft':True,
                     'assets':[{'name':p.name,'size':p.stat().st_size,'digest':'sha256:'+hashlib.sha256(p.read_bytes()).hexdigest()} for p in folder.iterdir()]}
@@ -26,7 +25,7 @@ class PublishRecoveryTests(unittest.TestCase):
                 calls.append(args)
                 if any('/releases?' in a for a in args):return json.dumps([record] if existing else []).encode()
                 return json.dumps(record).encode()
-            with patch.object(m,'ROOT',root),patch.object(m.subprocess,'check_output',side_effect=api),patch.object(m,'run') as mutate,patch.object(m,'update_channel') as channel,patch.object(trust,'verify_manifest',return_value=release),patch.object(trust,'verify_engine_manifest'),patch.object(trust,'verify_file'),patch.object(release_gate,'publication_failures',return_value=[]),patch.object(m,'require_mirrored_sources') as sources,patch.object(m,'ffmpeg_pins',return_value={'tag':'ffmpeg-mirror-x'}):
+            with patch.object(m,'ROOT',root),patch.object(m.subprocess,'check_output',side_effect=api),patch.object(m,'run') as mutate,patch.object(m,'update_channel') as channel,patch.object(trust,'verify_manifest',return_value=release),patch.object(trust,'verify_file'),patch.object(release_gate,'publication_failures',return_value=[]),patch.object(m,'require_mirrored_sources') as sources,patch.object(m,'ffmpeg_pins',return_value={'tag':'ffmpeg-mirror-x'}):
                 m.publish()
             sources.assert_called_once_with()               # 공개된 미러만 인정한다
             posts=[c for c in calls if 'POST' in c]
@@ -37,6 +36,7 @@ class PublishRecoveryTests(unittest.TestCase):
                 for text in ('GPL-3.0-only','/tree/v1.11.0','a'*40,'/releases/tag/ffmpeg-mirror-x','BRAND-ASSETS.md'):self.assertIn(text,body)
             self.assertEqual(mutate.call_args.args[0:5],('gh','api','-X','PATCH','repos/'+m.REPO+'/releases/423150362'))
             channel.assert_called_once()
+            self.assertEqual(len(channel.call_args.args),2)
 
     def test_existing_draft_reused_without_duplicate_release(self):self.exercise(True)
 
@@ -89,7 +89,7 @@ class SourceBeforeBinaryTests(unittest.TestCase):
         self.binary,self.source,self.source2=b'ffmpeg binary zip',b'ffmpeg source archive',b'ffmpeg more sources'
         digest=lambda raw:hashlib.sha256(raw).hexdigest()
         (self.folder/'ff.zip').write_bytes(self.binary)
-        (self.root/'main.py').write_text('FFMPEG_RELEASE_TAG = "ffmpeg-mirror"\nFFMPEG_UPSTREAM_TAG = "up"\nFFMPEG_ASSET_NAME = "ff.zip"\n'
+        (self.root/'main.py').write_text('EXTERNAL_ENGINE_LOADING_ENABLED = False\nFFMPEG_RELEASE_TAG = "ffmpeg-mirror"\nFFMPEG_UPSTREAM_TAG = "up"\nFFMPEG_ASSET_NAME = "ff.zip"\n'
             f'FFMPEG_ARCHIVE_SIZE = {len(self.binary)}\nFFMPEG_ARCHIVE_SHA256 = "{digest(self.binary)}"\n',encoding='utf-8')
         self.entries=[{'asset':n,'size':len(raw),'sha256':digest(raw)} for n,raw in (('src-1of2.tar',self.source),('src-2of2.tar',self.source2))]
         self.binary_sha256=digest(self.binary)
@@ -175,52 +175,63 @@ class SourceBeforeBinaryTests(unittest.TestCase):
         self.assertTrue(self.releases[0]['draft']);self.assertEqual(len(self.calls),1)
 
 
-class EngineManifestTests(unittest.TestCase):
-    """서명 엔진 채널은 release lock 과 PyPI 의 exact wheel 계약만 담는다."""
-    def exercise(self,requires=None,ejs_version='0.9.0',yt_hash='a'*64,ejs_hash='b'*64,metadata_yt_hash=None):
+class RefreshChannelTests(unittest.TestCase):
+    """stable.json 재서명은 어떤 legacy engine 채널 상태에도 의존하지 않는다."""
+    ENGINE_URL='https://raw.githubusercontent.com/gyqls051-arch/ssakssak-downloader/main/updates/engine.json'
+
+    class FakeRenewalKey:
+        def sign(self,data):return b'renewal signature'
+        def public_key(self):return self
+        def public_bytes_raw(self):return bytes.fromhex(trust.PUBLIC_KEY)
+
+    def exercise(self,engine_error=None,lock_text=None):
+        import base64
+        import urllib.error  # noqa: F401 - error objects document the scenarios below
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
         with TemporaryDirectory() as temporary:
             root=Path(temporary)
-            (root/'requirements-release-win.lock').write_text('\n'.join([
-                'yt-dlp==2099.1.1 --hash=sha256:'+yt_hash,
-                'yt-dlp-ejs==0.9.0 --hash=sha256:'+ejs_hash,
-                'bgutil-ytdlp-pot-provider==1.3.1 --hash=sha256:'+'c'*64]))
-            if requires is None:requires=['yt-dlp-ejs==0.9.0; extra == "pin"']
-            def meta(package,version,hash_,dist):
-                filename=package.replace('-','_')+'-'+version+'-py3-none-any.whl'
-                return {'info':{'version':version,'requires_dist':dist,'requires_python':'>=3.11','license_expression':'Unlicense AND MIT AND ISC' if package=='yt-dlp-ejs' else 'Unlicense'},
-                        'urls':[{'packagetype':'bdist_wheel','filename':filename,'yanked':False,'size':100,
-                                 'url':'https://files.pythonhosted.org/packages/aa/'+filename,
-                                 'digests':{'sha256':hash_}}]}
+            if lock_text is not None:(root/'requirements-release-win.lock').write_text(lock_text,encoding='utf-8')
+            payload={'schema':1,'product':trust.PRODUCT,'version':'1.11.9','issued':1000,'expires':1000+7*86400,
+                     'size':10,'sha256':'a'*64,'source':'d'*40}
+            data={'payload':payload,'signature':'previously accepted'}
+            latest={'tag_name':'v1.11.9','assets':[{'name':'SsakSsakKimchiDownloader-Setup-v1.11.9.exe','size':10,'digest':'sha256:'+'a'*64}]}
+            queries=[]
             def api(url):
-                if url=='https://pypi.org/pypi/yt-dlp/2099.1.1/json':return meta('yt-dlp','2099.1.1',metadata_yt_hash or yt_hash,requires)
-                if url=='https://pypi.org/pypi/yt-dlp-ejs/0.9.0/json':return meta('yt-dlp-ejs',ejs_version,ejs_hash,[])
+                queries.append(url)
+                if url==trust.CHANNEL_URL:return data
+                if url==self.ENGINE_URL:
+                    if engine_error is not None:raise engine_error
+                    raise AssertionError('legacy engine channel must not be queried')
                 raise AssertionError(url)
-            with patch.object(m,'ROOT',root),patch.object(m,'api',side_effect=api):
-                return m.engine_body('d'*40)
+            def output(args,**kwargs):
+                if args[:2]==['gh','api'] and args[2].endswith('/releases/latest'):return json.dumps(latest)
+                raise AssertionError('unexpected command: '+repr(args))
+            with patch.object(m,'ROOT',root),patch.object(m,'api',side_effect=api),patch.object(m.subprocess,'check_output',side_effect=output),patch.object(m,'update_channel') as channel,patch.object(trust,'verify_manifest') as verify,patch.dict(m.os.environ,{'PUBLISHER_UPDATE_KEY':base64.b64encode(b'k'*32).decode()}),patch.object(Ed25519PrivateKey,'from_private_bytes',return_value=self.FakeRenewalKey()):
+                m.refresh()
+            verify.assert_called_once()
+            self.assertEqual(queries,[trust.CHANNEL_URL])
+            channel.assert_called_once()
+            self.assertEqual(len(channel.call_args.args),2)
+            envelope=json.loads(channel.call_args.args[0])
+            renewed=envelope['payload']
+            self.assertEqual(channel.call_args.args[1],'1.11.9')
+            self.assertEqual(renewed['version'],'1.11.9')
+            self.assertEqual(renewed['expires']-renewed['issued'],7*86400)
 
-    def test_engine_payload_contains_exact_signed_pair_and_bgutil_requirement(self):
-        body=self.exercise()
-        self.assertEqual((body['schema'],body['type'],body['product'],body['version']),(2,'download-engine',trust.PRODUCT,'2099.1.1'))
-        self.assertEqual(body['source'],{'repo':m.REPO,'commit':'d'*40})
-        self.assertEqual(body['requires'],{'bgutil':'1.3.1'})
-        self.assertEqual([c['name'] for c in body['components']],['yt-dlp','yt-dlp-ejs'])
-        self.assertEqual(body['components'][1]['filename'],'yt_dlp_ejs-0.9.0-py3-none-any.whl')
-        self.assertEqual(body['expires']-body['issued'],trust.ENGINE_MANIFEST_TTL)
+    def test_stable_renewal_does_not_need_a_missing_legacy_engine_channel(self):
+        import urllib.error
+        self.exercise(urllib.error.HTTPError(self.ENGINE_URL,404,'missing',{},None))
 
-    def test_mandatory_dependencies_or_wrong_helper_pin_stop_signing(self):
-        with self.assertRaisesRegex(ValueError,'mandatory'):
-            self.exercise(requires=['cryptography==50.0.2','yt-dlp-ejs==0.9.0; extra == "pin"'])
-        with self.assertRaisesRegex(ValueError,'exactly pin'):
-            self.exercise(requires=['yt-dlp-ejs==0.9.1; extra == "pin"'])
-        with self.assertRaisesRegex(ValueError,'exactly pin'):
-            self.exercise(requires=[])
+    def test_stable_renewal_does_not_need_a_queryable_legacy_engine_channel(self):
+        import urllib.error
+        self.exercise(urllib.error.URLError('network down'))
 
-    def test_pypi_metadata_must_match_the_lock_hash(self):
-        with self.assertRaisesRegex(ValueError,'hash differs'):
-            self.exercise(metadata_yt_hash='0'*64)
+    def test_stable_renewal_does_not_compare_a_legacy_engine_channel_with_the_lock(self):
+        lock='yt-dlp==1999.1.1 --hash=sha256:'+'0'*64+'\nyt-dlp-ejs==0.0.1 --hash=sha256:'+'1'*64+'\n'
+        self.exercise(AssertionError('legacy engine channel must not be queried'),lock)
 
 
-class EngineCandidatePinTests(unittest.TestCase):
+class BundledEnginePinTests(unittest.TestCase):
     def test_prepare_helper_moves_the_bundled_floor_with_the_locked_engine(self):
         with TemporaryDirectory() as temporary:
             root=Path(temporary)

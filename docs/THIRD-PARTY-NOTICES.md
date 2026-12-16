@@ -28,7 +28,7 @@
 | yt-dlp | 2026.12.12 | Unlicense; 원문 docs/licenses/yt_dlp |
 | yt-dlp-ejs | 0.9.0 | Unlicense AND MIT AND ISC; Unlicense 원문 docs/licenses/yt_dlp_ejs/LICENSE, solver 번들의 astring(MIT)·meriyah(ISC) 고지는 같은 폴더의 LICENSE-astring과 LICENSE-meriyah.md |
 
-Python: PSF License. PyInstaller bootloader에는 상용·독점 프로그램 배포를 허용하는 예외가 있으며 동봉 원문을 확인하세요. Mutagen은 GPL-2.0-or-later로 배포하며 정확한 원본 버전의 소스 위치는 https://pypi.org/project/mutagen/1.47.0/#files 입니다. 사용자가 설정에서 받기 엔진을 새로 고치면 서명된 최신 yt-dlp와 yt-dlp-ejs로 교체될 수 있으며, 같은 라이선스 계약과 고지가 갱신된 버전에도 적용됩니다.
+Python: PSF License. PyInstaller bootloader에는 상용·독점 프로그램 배포를 허용하는 예외가 있으며 동봉 원문을 확인하세요. Mutagen은 GPL-2.0-or-later로 배포하며 정확한 원본 버전의 소스 위치는 https://pypi.org/project/mutagen/1.47.0/#files 입니다. yt-dlp와 yt-dlp-ejs는 위 표의 exact version으로 앱 안에 포함되며 엔진만 따로 교체되지 않습니다.
 
 토큰 공급자: bundle-release-lock.json의 Node.js 22.19.0 및 bgutil 1.3.1 고정 커밋을 사용합니다. 런타임과 공급자의 자체 LICENSE/NOTICE는 potprovider 폴더에 보존됩니다. dev dependencies는 배포 번들에서 제외합니다. 업스트림 HTTP 진입점(main.js)은 싹싹김치 수정본 ssak_guard.js(GPL-3.0-only)로 교체했으며, 수정 소스는 릴리스의 third-party-corresponding-sources.zip 안 bgutil-modifications 폴더에 포함합니다.
 

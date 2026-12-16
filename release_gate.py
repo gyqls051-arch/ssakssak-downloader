@@ -158,8 +158,7 @@ def load_metadata() -> ReleaseMetadata:
     app_version = str(_literal_assignment(tree, "APP_VERSION")).strip()
     _version_parts(app_version)
     required_security_flags = {
-        "EXTERNAL_ENGINE_LOADING_ENABLED": True,
-        "SIGNED_ENGINE_LOADING_ONLY": True,
+        "EXTERNAL_ENGINE_LOADING_ENABLED": False,
         "ENGINE_AUTO_UPDATE_ENABLED": False,
         "REMOTE_KILLSWITCH_ENABLED": False,
         "SECURE_YTDLP_TRANSPORT_ENABLED": True,
@@ -432,6 +431,12 @@ def publication_failures(environment: Mapping[str, str] = os.environ) -> list[st
     """
     failures: list[str] = []
     app = _read(ROOT / "main.py")
+    try:
+        tree = ast.parse(app, filename="main.py")
+        if _literal_assignment(tree, "EXTERNAL_ENGINE_LOADING_ENABLED") is not False:
+            raise GateError("EXTERNAL_ENGINE_LOADING_ENABLED must be literal False")
+    except (GateError, SyntaxError) as exc:
+        failures.append(f"ENGINE: external download-engine loading must stay disabled for publication: {exc}")
     archive_hash = re.search(
         r'^FFMPEG_ARCHIVE_SHA256 = "([0-9a-f]{64})"', app, re.MULTILINE)
     archive_name = re.search(r'^FFMPEG_ASSET_NAME = "([^"]+)"', app, re.MULTILINE)

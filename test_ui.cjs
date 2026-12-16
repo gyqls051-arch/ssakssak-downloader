@@ -39,7 +39,7 @@ async function open(backend={},init={}){
  const api=new Proxy({},{get:(_,name)=>(...args)=>{calls.push([name,...args]);return answers[name]?answers[name](...args):Promise.resolve(null);}});
  const window={pywebview:{api},crypto:{randomUUID:()=>`0000-${calls.length}-${Math.random().toString(16).slice(2,10)}`},addEventListener(){},innerWidth:1120,innerHeight:740};
  const ctx=vm.createContext({window,document,URL,Uint8Array,console,setTimeout:()=>0,clearTimeout(){},
-  localStorage:{getItem:k=>k==='ssk_smart'&&init.smart?'1':null,setItem(){}}});
+  localStorage:{getItem:()=>null,setItem(){}}});
  vm.runInContext(script+`;Object.assign(globalThis,{S,overlays,ERROR_GUIDE,isStarting:()=>starting})`,ctx);
  await flush();
  return {ctx,ids,calls,S:ctx.S,count:n=>calls.filter(c=>c[0]===n).length,
@@ -508,53 +508,29 @@ test('a file saved in another format is named by its real format',async()=>{
  assert.match(ui.ctx.metaFor(ui.S.jobs.x).meta,/원본 형식\(WEBM\)으로 저장/);assert.equal(ui.S.jobs.x.sub,'WEBM 1080p');
 });
 
-// ---------------- 서명 엔진 수동 새로 고침 ----------------
-const engineInit=(extra={})=>({engine:{active_version:'2026.12.12',bundled_version:'2026.12.12',active_source:'bundled',stale:false,age_days:3,can_restore:false,boot_failed:false,...extra}});
-test('a stale engine is explained and the note opens its settings section',async()=>{
- const ui=await open({},engineInit({stale:true,age_days:100}));
- assert.equal(ui.ids.engineNote.classList.has('on'),true);
- assert.match(ui.ids.engineNoteText.textContent,/100일/);
- ui.ctx.openEngineSettings();await flush();
- assert.ok(ui.open('ovSettings'));
- assert.match(ui.ids.engineLine.textContent,/처음 엔진 2026\.12\.12/);
- assert.equal(ui.ids.engineRestore.style.display,'none');
+// ---------------- 번들 엔진 전용 화면 ----------------
+test('settings explain the bundled engine and expose no manual refresh or restore controls',()=>{
+ assert.match(html,/받기 엔진은 앱에 함께 들어 있습니다/);
+ assert.match(html,/엔진만 따로 바꾸는 기능은 없습니다/);
+ assert.doesNotMatch(html,/engine_refresh|engine_restore_builtin|engineRefresh|engineRestore|mErrEngine|updates\/engine\.json/);
 });
-test('manual engine refresh is explicit, shows progress and finishes without restarting downloads',async()=>{
- const ui=await open({engine_refresh:async()=>({ok:true,started:true})},engineInit());
- await ui.ctx.startEngineRefresh();
- assert.equal(ui.count('engine_refresh'),1);
- assert.equal(ui.ids.engineRefresh.disabled,true);
- ui.ctx.engineUpdate('download',42,'엔진 파일을 받고 있습니다');
- assert.equal(ui.ids.engineTrack.classList.contains('on'),true);
- assert.equal(ui.ids.engineFill.style.width,'42%');
- assert.equal(ui.S.engineBusy,true);
- ui.ctx.engineUpdate('done',100,'엔진 새로 고침이 끝났습니다',{active_version:'2027.1.1',active_source:'refreshed',can_restore:true});
- assert.equal(ui.S.engineBusy,false);
- assert.equal(ui.ids.engineRefresh.disabled,false);
- assert.equal(ui.ids.engineRestore.style.display,'');
- assert.match(ui.toast(),/엔진 새로 고침이 끝났습니다/);
-});
-test('extractor-like failures offer the engine refresh action',async()=>{
- const ui=await open({engine_refresh:async()=>({ok:true,started:true})},engineInit());
+test('extractor-like failures offer an app update check, not an engine refresh',async()=>{
+ const ui=await open({check_updates:async()=>({ok:true,kind:'uptodate',version:'1.11.9'})});
  ui.ctx.addJob('x','작업','','MP4','https://e.com/1');
  ui.ctx.dlError('x','HTTP Error 403: Forbidden','forbidden');
  ui.ctx.showJobError('x');
- assert.notEqual(ui.ids.mErrEngine.style.display,'none');
- ui.ctx.refreshEngineFromError();await flush();
- assert.equal(ui.count('engine_refresh'),1);
+ assert.notEqual(ui.ids.mErrUpdate.style.display,'none');
+ assert.match(ui.ids.mErrFix.textContent,/앱 업데이트/);
+ ui.ctx.checkUpdatesFromError();await flush();
+ assert.equal(ui.count('check_updates'),1);
  assert.equal(ui.open('ovPaste'),false);
  assert.ok(ui.open('ovSettings'));
+ assert.equal(ui.count('engine_refresh'),0);
  ui.ctx.dlError('x','저장 폴더에 파일을 쓸 수 없습니다','output');
  ui.ctx.showJobError('x');
- assert.equal(ui.ids.mErrEngine.style.display,'none');
+ assert.equal(ui.ids.mErrUpdate.style.display,'none');
 });
-test('a failed refreshed engine falls back visibly and can be restored explicitly',async()=>{
- const engine={active_version:'2026.12.12',active_source:'bundled',can_restore:true,boot_failed:true,stale:false,age_days:0};
- const ui=await open({engine_restore_builtin:async()=>({ok:true,message:'처음 엔진으로 되돌렸습니다. 앱을 다시 시작해 주세요',engine:{...engine,boot_failed:false}})},engineInit(engine));
- assert.equal(ui.ids.engineNote.classList.has('on'),true);
- assert.match(ui.ids.engineNoteText.textContent,/처음 엔진으로 시작했습니다/);
- await ui.ctx.restoreBuiltinEngine();
- assert.equal(ui.count('engine_restore_builtin'),1);
- assert.match(ui.toast(),/다시 시작/);
- assert.equal(ui.S.engine.boot_failed,false);
+test('no impossible legacy smart-mode localStorage migration is attempted',()=>{
+ // v1.11.9는 ssk_smart를 썼지만 pywebview의 private_mode=True 기본값 때문에 실행 사이에 보존되지 않는다.
+ assert.doesNotMatch(script,/ssk_smart|migrate_legacy_smart_mode/);
 });

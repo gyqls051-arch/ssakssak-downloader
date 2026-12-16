@@ -32,7 +32,6 @@ VENV_PYTHON = ROOT / ".venv-release" / "Scripts" / "python.exe"
 DEFAULT_EXE = Path(r"G:\ssak-downloader-qa\app\SsakSsakKimchiDownloader.exe")
 DEFAULT_QA_ROOT = Path(r"G:\ssak-downloader-qa")
 DEFAULT_FFMPEG_SEED = DEFAULT_QA_ROOT / "ffmpeg.exe"
-DEFAULT_FIXTURE = DEFAULT_QA_ROOT / "engine-fixture"
 CHECKLIST_PATH = DEFAULT_QA_ROOT / "feature-checklist.md"
 APP_TITLE = "싹싹김치 비디오 다운로더"
 APP_ID = "SsakSsakKimchiDownloader"
@@ -153,8 +152,8 @@ def enum_app_window_pids() -> set[int]:
 
 class AppInstance:
     def __init__(self, driver: "Driver", name: str, *, kind: str = "exe",
-                 preseed_ffmpeg: bool = True, engine_fixture: Path | None = None,
-                 net_mode: str = "", dead_proxy: bool = False, profile_key: str | None = None):
+                 preseed_ffmpeg: bool = True, net_mode: str = "", dead_proxy: bool = False,
+                 profile_key: str | None = None):
         self.driver = driver
         self.name = name
         self.kind = kind
@@ -166,7 +165,6 @@ class AppInstance:
         self.page = None
         self.console: list[str] = []
         self.preseed_ffmpeg = preseed_ffmpeg
-        self.engine_fixture = engine_fixture
         self.net_mode = net_mode
         self.dead_proxy = dead_proxy
 
@@ -193,8 +191,6 @@ class AppInstance:
             f"--remote-debugging-port={self.port} --remote-allow-origins=*")
         if self.net_mode:
             env["SSAK_QA_NET"] = self.net_mode
-        if self.engine_fixture is not None:
-            env["SSAK_QA_ENGINE_FIXTURE"] = str(self.engine_fixture)
         if self.dead_proxy:
             proxy = "http://127.0.0.1:9"
             env["HTTP_PROXY"] = proxy
@@ -284,12 +280,11 @@ class AppInstance:
 
 
 class Driver:
-    def __init__(self, run_root: Path, exe_path: Path, ffmpeg_seed: Path, fixture_dir: Path):
+    def __init__(self, run_root: Path, exe_path: Path, ffmpeg_seed: Path):
         self.run_root = ensure_dir(run_root)
         self.evidence_dir = ensure_dir(run_root / "evidence")
         self.exe_path = exe_path
         self.ffmpeg_seed = ffmpeg_seed
-        self.fixture_dir = fixture_dir
         self.pw = None
 
     def __enter__(self):
@@ -313,8 +308,6 @@ def page_state(page) -> dict:
             saveNote: document.getElementById('saveNote')?.className || '',
             updBar: document.getElementById('updBar')?.className || '',
             updText: document.getElementById('updText')?.textContent || '',
-            engine: S.engine || {},
-            initEngine: S.init?.engine || {},
             saveDir: S.saveDir || '',
             jobs: Object.fromEntries(Object.entries(S.jobs || {}).map(([id, j]) => [id, {
                 status: j.status, file: j.file || '', files: j.files || [], title: j.title || '',
@@ -386,7 +379,7 @@ def wait_analysis(page, timeout: int = 60000) -> dict:
             cause: document.getElementById('mErrCause').textContent,
             fix: document.getElementById('mErrFix').textContent,
             detail: document.getElementById('mErrDetail').textContent,
-            engineButton: document.getElementById('mErrEngine').style.display !== 'none',
+            updateButton: (document.getElementById('mErrUpdate')?.style.display || 'none') !== 'none',
             analyze: S.analyze ? {
                 title: S.analyze.title, quality: S.analyze.quality,
                 qualities: S.analyze.qualities, save_short: S.analyze.save_short,
@@ -741,16 +734,21 @@ def run_core(driver: Driver, checks: Checklist):
                 return f"{job['file']} / {media['bytes']:,} bytes / {media['duration']:.1f}s"
             youtube_results.append(run_step(checks, area, label, yt_step))
 
-        def engine_error_probe():
+        def bundled_engine_probe():
             app.page.evaluate("() => openSettings()")
-            app.page.evaluate("() => document.getElementById('engineRefresh').click()")
-            app.page.wait_for_function(
-                "() => S.engineBusy === false && document.getElementById('engineMsg').textContent.length > 0",
-                timeout=30000)
-            msg = app.page.evaluate("document.getElementById('engineMsg').textContent")
+            state = app.page.evaluate(
+                """() => ({
+                    manual: !!(document.getElementById('engineRefresh') || document.getElementById('engineRestore')),
+                    bundled: document.body.textContent.includes('받기 엔진은 앱에 함께 들어 있습니다'),
+                    updateGuide: document.body.textContent.includes('앱 새 버전을 확인해 주세요'),
+                    updateControl: !!document.getElementById('setUpdateCheck'),
+                })"""
+            )
             app.page.evaluate("() => closeSettings()")
-            return f"프로덕션 채널 응답: {msg}"
-        run_step(checks, area, "프로덕션 엔진 채널 수동 새로 고침 실패 안내", engine_error_probe)
+            require(not state["manual"] and state["bundled"] and state["updateGuide"] and state["updateControl"],
+                    f"설정의 번들 엔진 안내가 올바르지 않습니다: {state}")
+            return "수동 엔진 갱신·복원 단추 없음, 번들 안내와 앱 업데이트 확인 표시"
+        run_step(checks, area, "설정은 번들 엔진 안내만 표시", bundled_engine_probe)
 
         def update_check():
             app.page.evaluate("() => openSettings()")
@@ -994,7 +992,6 @@ def http_status(url: str) -> tuple[int, str]:
 def run_publication_probes(checks: Checklist):
     area = "공개 채널"
     mirror_url = str(main_literal("FFMPEG_ARCHIVE_URL"))
-    engine_url = "https://raw.githubusercontent.com/gyqls051-arch/ssakssak-downloader/main/updates/engine.json"
     stable_url = "https://raw.githubusercontent.com/gyqls051-arch/ssakssak-downloader/main/updates/stable.json"
     version_url = "https://raw.githubusercontent.com/gyqls051-arch/ssakssak-downloader/main/version.json"
 
@@ -1005,12 +1002,8 @@ def run_publication_probes(checks: Checklist):
         checks.add(area, "pinned FFmpeg mirror 자산", "FAIL",
                    f"HTTP {ffmpeg_status}: {mirror_url} — 새 설치는 FFmpeg를 받을 수 없습니다")
 
-    engine_status, _ = http_status(engine_url)
-    if engine_status in (200, 206):
-        checks.add(area, "수동 엔진 서명 채널", "PASS", f"HTTP {engine_status}")
-    else:
-        checks.add(area, "수동 엔진 서명 채널", "FAIL",
-                   f"HTTP {engine_status}: production updates/engine.json 부재. 배포 키/push 권한 없이는 production-identical 갱신 시험 불가")
+    checks.add(area, "별도 엔진 채널 미사용", "INFO",
+               "첫 공개 버전은 번들 엔진 전용입니다. updates/engine.json은 제품 계약이 아니며 앱과 유지보수가 읽지 않습니다.")
 
     for label, url in (("업데이트 stable.json", stable_url), ("업데이트 version.json", version_url)):
         status, _final = http_status(url)
@@ -1024,149 +1017,12 @@ def run_publication_probes(checks: Checklist):
                    f"upstream ZIP sha256={zip_hash}; extracted exe sha256={exe_hash}")
 
 
-def wait_engine_terminal(page, timeout: int = 120000) -> dict:
-    page.wait_for_function(
-        "() => S.engineBusy === false && document.getElementById('engineMsg').textContent.length > 0",
-        timeout=timeout,
-    )
-    return page.evaluate(
-        """() => ({
-            message: document.getElementById('engineMsg').textContent,
-            line: document.getElementById('engineLine').textContent,
-            engine: S.engine,
-        })"""
-    )
-
-
-def run_engine(driver: Driver, checks: Checklist):
-    area = "엔진 새로 고침"
-    save_dir = driver.run_root / "downloads" / "engine"
-    ensure_dir(save_dir)
-
-    app = AppInstance(driver, "engine-1", kind="source", preseed_ffmpeg=True,
-                      engine_fixture=driver.fixture_dir, profile_key="engine")
-    refreshed_job = None
-    restored_job = None
-    try:
-        app.launch()
-        accept_tos(app.page)
-        wait_ffmpeg_ready(app.page)
-
-        def initial_engine_state():
-            engine = app.page.evaluate("S.init.engine")
-            require(engine["active_source"] == "bundled", f"처음 엔진이 번들이 아닙니다: {engine}")
-            require(engine["active_version"] == "2026.12.12", f"번들 버전이 다릅니다: {engine}")
-            return f"처음 상태: {engine['active_source']} {engine['active_version']}"
-        run_step(checks, area, "처음 실행은 번들 엔진", initial_engine_state)
-
-        # 저장 폴더는 기본 폴더가 아니라 QA 폴더로 바꾼다.
-        choose_folder_native(app.page, save_dir)
-        app.page.evaluate("() => closeSettings()")
-
-        def refresh_step():
-            app.page.evaluate("() => openSettings()")
-            before_files = len(list(save_dir.glob("**/*"))) if save_dir.exists() else 0
-            app.page.evaluate("() => document.getElementById('engineRefresh').click()")
-            result = wait_engine_terminal(app.page, timeout=180000)
-            pending = result["engine"].get("pending_version")
-            require(pending == "2026.12.12.1", f"다음 실행 엔진이 연결되지 않았습니다: {result}")
-            require("다시 시작" in result["message"] or "끝났습니다" in result["message"],
-                    f"완료 안내가 아닙니다: {result['message']}")
-            after_files = len(list(save_dir.glob("**/*"))) if save_dir.exists() else 0
-            require(before_files == after_files, "엔진 교체가 다운로드 폴더를 바꿨습니다")
-            return f"QA 서명 fixture 설치·probe·활성화: {result['message']} / pending={pending}"
-        run_step(checks, area, "QA 서명 엔진으로 수동 새로 고침", refresh_step)
-        app.page.evaluate("() => closeSettings()")
-    finally:
-        app.close()
-
-    # 새 엔진으로 재시작하고 실제 다운로드
-    app = AppInstance(driver, "engine-2", kind="source", preseed_ffmpeg=True,
-                      engine_fixture=driver.fixture_dir, profile_key="engine")
-    try:
-        app.launch()
-        accept_tos(app.page)
-        wait_ffmpeg_ready(app.page)
-
-        def refreshed_boot():
-            engine = app.page.evaluate("S.init.engine")
-            require(engine["active_source"] == "refreshed", f"갱신 엔진으로 부팅하지 않았습니다: {engine}")
-            require(engine["active_version"] == "2026.12.12.1", f"갱신 엔진 버전이 다릅니다: {engine}")
-            require(not engine["boot_failed"], "엔진 부팅 실패 플래그가 있습니다")
-            return f"재시작 후 active={engine['active_source']} {engine['active_version']}"
-        run_step(checks, area, "새 엔진으로 재시작", refreshed_boot)
-
-        def refreshed_download():
-            nonlocal_ref = {}
-            job_id, job, media = download_and_verify(
-                app.page, save_dir, W3C_MP4, "mp4", fmt=FMT_MP4, timeout=240000)
-            globals()["_qa_refreshed_job"] = job
-            return f"새 엔진으로 실제 다운로드 완료: {job['file']} ({media['bytes']:,} bytes)"
-        run_step(checks, area, "새 엔진 적용 후 실제 다운로드", refreshed_download)
-        refreshed_job = globals().pop("_qa_refreshed_job", None)
-
-        def restore_step():
-            app.page.evaluate("() => openSettings()")
-            enabled = app.page.evaluate("!document.getElementById('engineRestore').disabled")
-            require(enabled, "처음 엔진으로 되돌리기 단추가 비활성화되어 있습니다")
-            app.page.evaluate("() => document.getElementById('toast').classList.remove('on')")
-            app.page.evaluate("() => document.getElementById('engineRestore').click()")
-            app.page.wait_for_function(
-                "() => document.getElementById('toast').classList.contains('on')", timeout=15000)
-            toast = app.page.evaluate("document.getElementById('toast').textContent")
-            require("다시 시작" in toast or "처음 엔진" in toast, f"되돌리기 안내가 아닙니다: {toast}")
-            app.page.evaluate("() => closeSettings()")
-            return toast
-        run_step(checks, area, "처음 엔진으로 되돌리기", restore_step)
-    finally:
-        app.close()
-
-    # 번들 엔진으로 되돌아온 뒤 실제 다운로드
-    app = AppInstance(driver, "engine-3", kind="source", preseed_ffmpeg=True,
-                      engine_fixture=driver.fixture_dir, profile_key="engine")
-    try:
-        app.launch()
-        accept_tos(app.page)
-        wait_ffmpeg_ready(app.page)
-
-        def restored_boot():
-            engine = app.page.evaluate("S.init.engine")
-            require(engine["active_source"] == "bundled", f"번들로 되돌아오지 않았습니다: {engine}")
-            require(engine["active_version"] == "2026.12.12", f"번들 버전이 다릅니다: {engine}")
-            return f"되돌린 뒤 active={engine['active_source']} {engine['active_version']}"
-        run_step(checks, area, "번들 엔진으로 재시작", restored_boot)
-
-        def restored_download():
-            job_id, job, media = download_and_verify(
-                app.page, save_dir, W3C_MP4, "mp3", audio=True, timeout=240000)
-            globals()["_qa_restored_job"] = job
-            return f"번들 복귀 후 실제 MP3 다운로드 완료: {job['file']} ({media['bytes']:,} bytes)"
-        run_step(checks, area, "처음 엔진 복귀 후 실제 다운로드", restored_download)
-        restored_job = globals().pop("_qa_restored_job", None)
-    finally:
-        app.close()
-
-    checks.add(area, "엔진 시나리오 종료", "INFO",
-               "QA 전용 서명/엔드포인트로 양방향 시험. 실제 프로덕션 updates/engine.json 은 현재 404라는 별도 착안점이 있습니다.")
-
-
-def prepare_fixture(fixture_dir: Path) -> Path:
-    if (fixture_dir / "fixture.json").is_file():
-        return fixture_dir
-    ensure_dir(fixture_dir)
-    subprocess.run(
-        [str(VENV_PYTHON), str(ROOT / "qa" / "engine_fixture.py"), "--out", str(fixture_dir)],
-        cwd=ROOT, check=True, timeout=120)
-    return fixture_dir
-
-
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--scenario", choices=["core", "faults", "engine", "all"], default="all")
+    parser.add_argument("--scenario", choices=["core", "faults", "all"], default="all")
     parser.add_argument("--run-root", type=Path, default=None)
     parser.add_argument("--exe", type=Path, default=DEFAULT_EXE)
     parser.add_argument("--ffmpeg-seed", type=Path, default=DEFAULT_FFMPEG_SEED)
-    parser.add_argument("--fixture", type=Path, default=DEFAULT_FIXTURE)
     args = parser.parse_args()
 
     run_root = args.run_root or (DEFAULT_QA_ROOT / "runs" / f"{now_stamp()}-{os.getpid()}")
@@ -1178,17 +1034,14 @@ def main() -> int:
                    "같은 제목의 앱 창이 이미 열려 있어 single-instance 때문에 QA를 시작하지 않았습니다")
         return 2
 
-    prepare_fixture(args.fixture)
     exit_code = 0
-    with Driver(run_root, args.exe, args.ffmpeg_seed, args.fixture) as driver:
+    with Driver(run_root, args.exe, args.ffmpeg_seed) as driver:
         try:
             run_publication_probes(checks)
             if args.scenario in ("core", "all"):
                 run_core(driver, checks)
             if args.scenario in ("faults", "all"):
                 run_faults(driver, checks)
-            if args.scenario in ("engine", "all"):
-                run_engine(driver, checks)
         except Exception as exc:
             exit_code = 1
             checks.add("하네스", "치명적 중단", "FAIL",

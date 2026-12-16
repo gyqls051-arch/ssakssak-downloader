@@ -10,7 +10,10 @@ from __future__ import annotations
 import hashlib
 import http.server
 import json
+import os
 import socket
+import subprocess
+import sys
 import threading
 import types
 import zipfile
@@ -3332,129 +3335,70 @@ def test_ffmpeg_install_is_defined_once_and_survives_a_thread_failure(api, monke
     assert api.retry_ffmpeg() == {"ok": False} and api._ffmpeg_installing is False
 
 
-# ----------------------------- 서명 엔진 수동 갱신 -----------------------------
+# ----------------------------- 번들 엔진 전용 정책 -----------------------------
 
-class _FakeResponse:
-    def __init__(self, payload, url):
-        import io
-        self._body = io.BytesIO(payload)
-        self._url = url
-    def read(self, size=-1): return self._body.read(size)
-    def geturl(self): return self._url
-    def __enter__(self): return self
-    def __exit__(self, *args): self._body.close()
-
-
-def _engine_open_for(fixture, bad_metadata=False):
-    components = fixture["body"]["components"]
-    def open_url(url):
-        if url == main.publisher_update.ENGINE_CHANNEL_URL:
-            return _FakeResponse(fixture["raw"], url)
-        for component in components:
-            metadata_url = "https://pypi.org/pypi/%s/%s/json" % (component["name"], component["version"])
-            if url == metadata_url:
-                digest = "0" * 64 if bad_metadata else component["sha256"]
-                payload = {"info": {"version": component["version"]}, "urls": [{
-                    "filename": component["filename"], "url": component["url"],
-                    "size": component["size"], "digests": {"sha256": digest}, "yanked": False,
-                    "packagetype": "bdist_wheel"}]}
-                return _FakeResponse(json.dumps(payload).encode(), url)
-            if url == component["url"]:
-                return _FakeResponse(fixture["blobs"][component["name"]], url)
-        raise AssertionError("unexpected URL: " + url)
-    return open_url
-
-
-def _engine_service(fixture, monkeypatch, tmp_path, probe=None, open_url=None):
-    from test_publisher_update import make_engine_fixture
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
-    node = tmp_path / "node.exe"
-    node.write_bytes(b"MZ node")
-    if probe is None:
-        probe = lambda root, verified, node: None
-    return main.SignedEngineUpdater(
-        "2026.12.12", open_url or _engine_open_for(fixture), public_key=fixture["public"],
-        node_path=lambda: node, node_version=lambda: (22, 19, 0), probe=probe)
-
-
-def test_signed_engine_refresh_installs_pair_atomically_without_touching_queue(monkeypatch, tmp_path):
-    from test_publisher_update import make_engine_fixture
-    fixture = make_engine_fixture()
-    probed = []
-    updater = _engine_service(fixture, monkeypatch, tmp_path,
-                              probe=lambda root, verified, node: probed.append((root, verified.version)))
-    progress = []
-    result = updater.refresh(lambda stage, pct, message: progress.append((stage, pct, message)))
-    assert result["ok"] and result["state"] == "updated" and result["restart_required"]
-    assert result["version"] == "2099.1.1"
-    assert [stage for stage, _, _ in progress][:2] == ["check", "verify"]
-    assert [stage for stage, _, _ in progress][-1] == "done"
-    root = main.engine_update_dir()
-    canonical = root / "versions" / "2099.1.1"
-    assert (root / "current.txt").read_text() == "2099.1.1\n"
-    assert probed and probed[0][0].name.startswith(".engine-stage-")
-    assert not list((root / "versions").glob(".engine-stage-*"))
-    verified = main.publisher_update.verify_installed_engine(
-        canonical, expected_version="2099.1.1", public_key=fixture["public"])
-    assert verified.version == "2099.1.1"
-    assert (canonical / "payload" / "yt_dlp" / "version.py").is_file()
-    state = json.loads((main.engine_state_path()).read_text())
-    assert state["last_version"] == "2099.1.1"
-
-
-def test_signed_engine_refresh_is_unchanged_for_the_same_signed_version(monkeypatch, tmp_path):
-    from test_publisher_update import make_engine_fixture
-    fixture = make_engine_fixture(yt_version="2026.12.12")
-    updater = _engine_service(fixture, monkeypatch, tmp_path)
-    result = updater.refresh(lambda *args: None)
-    assert result["state"] == "unchanged" and not result["restart_required"]
-    assert not (main.engine_update_dir() / "current.txt").exists()
-
-
-def test_engine_probe_failure_leaves_no_active_pointer(monkeypatch, tmp_path):
-    from test_publisher_update import make_engine_fixture
-    fixture = make_engine_fixture()
-    def fail_probe(root, verified, node):
-        raise main.EngineUpdateError("검사 실패")
-    updater = _engine_service(fixture, monkeypatch, tmp_path, probe=fail_probe)
-    with pytest.raises(main.EngineUpdateError, match="검사 실패"):
-        updater.refresh(lambda *args: None)
-    assert not (main.engine_update_dir() / "current.txt").exists()
-    assert not list((main.engine_update_dir() / "versions").glob(".engine-stage-*"))
-
-
-def test_engine_pypi_metadata_mismatch_is_rejected_before_staging(monkeypatch, tmp_path):
-    from test_publisher_update import make_engine_fixture
-    fixture = make_engine_fixture()
-    updater = _engine_service(fixture, monkeypatch, tmp_path,
-                              open_url=_engine_open_for(fixture, bad_metadata=True))
-    with pytest.raises(main.EngineUpdateError):
-        updater.refresh(lambda *args: None)
-    assert not (main.engine_update_dir() / "current.txt").exists()
-    assert not (main.engine_update_dir() / "versions").exists()
-
-
-def test_engine_restore_builtin_removes_only_the_activation_pointer(monkeypatch, tmp_path):
-    from test_publisher_update import make_engine_fixture
-    fixture = make_engine_fixture()
-    updater = _engine_service(fixture, monkeypatch, tmp_path)
-    assert updater.refresh(lambda *args: None)["state"] == "updated"
-    monkeypatch.setattr(main, "_ENGINE_BOOT_ERROR", "RuntimeError")
-    payload = main.engine_update_dir() / "versions" / "2099.1.1" / "payload" / "yt_dlp" / "version.py"
-    result = updater.restore_builtin()
-    assert result["ok"] and result["state"] == "restored" and result["restart_required"]
-    assert not (main.engine_update_dir() / "current.txt").exists()
-    assert main._ENGINE_BOOT_ERROR == ""
-    assert payload.is_file()                         # 검증된 보관본은 지우지 않는다
-
-
-def test_engine_status_is_exposed_without_public_api_leak(api):
+def test_external_engine_update_surface_is_removed(api):
     init = api.get_init()
-    assert "engine" in init
-    assert init["engine"]["bundled_version"] == main.BUNDLED_ENGINE_VERSION
-    assert init["engine"]["active_source"] in ("bundled", "refreshed")
-    assert "_engine_updater" not in init
-    api._shutdown()
+    assert "engine" not in init
+    for name in ("engine_refresh", "engine_restore_builtin", "_engine_updater"):
+        assert not hasattr(api, name)
+    source = main.Path(main.__file__).read_text(encoding="utf-8")
+    for dead in ("SignedEngineUpdater", "signed_engine_status", "engine_update_dir",
+                 "engine_state_path", "_run_engine_probe", "--engine-probe",
+                 "ENGINE_CURRENT_FILE", "verify_installed_engine"):
+        assert dead not in source
+
+
+def test_external_engine_flags_forbid_external_or_automatic_loading():
+    assert main.EXTERNAL_ENGINE_LOADING_ENABLED is False
+    assert main.ENGINE_AUTO_UPDATE_ENABLED is False
+    assert main.REMOTE_KILLSWITCH_ENABLED is False
+    assert not hasattr(main, "SIGNED_ENGINE_LOADING_ONLY")
+
+
+@pytest.mark.parametrize("content", [
+    b"\xff\xfe\x00not utf-8",
+    b"x" * (1024 * 1024),
+    b"",
+], ids=["invalid_utf8", "very_long", "empty"])
+def test_corrupt_legacy_engine_pointer_is_ignored_during_startup_and_init(tmp_path, content):
+    """옛 실험 경로의 current.txt 가 어떤 bytes 여도 읽거나 지우지 않고 시작한다."""
+    local = tmp_path / "localappdata"
+    pointer = local / main.APP_ID / "engine" / "current.txt"
+    pointer.parent.mkdir(parents=True)
+    pointer.write_bytes(content)
+
+    env = os.environ.copy()
+    for name in ("LOCALAPPDATA", "APPDATA", "USERPROFILE", "HOME", "TEMP", "TMP"):
+        target = tmp_path / name.lower()
+        target.mkdir(exist_ok=True)
+        env[name] = str(target)
+    env["LOCALAPPDATA"] = str(local)
+    root = main.Path(main.__file__).resolve().parent
+    env["PYTHONPATH"] = str(root) + os.pathsep + env.get("PYTHONPATH", "")
+    code = "\n".join([
+        "import json",
+        "import main",
+        "api = main.Api()",
+        "try:",
+        "    init = api.get_init()",
+        "    print(json.dumps({",
+        "        'version': init['version'],",
+        "        'smart': init['smart_mode'],",
+        "        'engine': init.get('engine'),",
+        "    }))",
+        "finally:",
+        "    api._shutdown(timeout=0.2)",
+    ])
+    result = subprocess.run([sys.executable, "-c", code], cwd=root, env=env,
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr + result.stdout
+    lines = [line for line in result.stdout.splitlines() if line.strip()]
+    payload = json.loads(lines[-1])
+    assert payload["version"] == main.APP_VERSION
+    assert payload["smart"] is False
+    assert payload["engine"] is None
+    assert pointer.read_bytes() == content        # 읽지도 지우지도 않는다
 
 
 def test_ytdlp_uses_only_the_verified_bundled_node_runtime(monkeypatch, tmp_path):
@@ -3486,70 +3430,3 @@ def test_node_version_probe_uses_a_sanitized_environment(monkeypatch, tmp_path):
     assert main.pot_node_version() == (22, 19, 0)
     assert "NODE_OPTIONS" not in seen["env"]
     assert seen["shell"] is False
-
-
-def test_external_engine_flags_forbid_unsigned_or_automatic_loading():
-    assert main.EXTERNAL_ENGINE_LOADING_ENABLED is True
-    assert main.SIGNED_ENGINE_LOADING_ONLY is True
-    assert main.ENGINE_AUTO_UPDATE_ENABLED is False
-    assert main.REMOTE_KILLSWITCH_ENABLED is False
-
-
-def test_external_engine_start_import_failure_falls_back_to_bundled(monkeypatch):
-    import builtins
-    sentinel = object()
-    original_import = builtins.__import__
-    calls = []
-    disabled = []
-    def flaky_import(name, *args, **kwargs):
-        if name == "yt_dlp":
-            calls.append(name)
-            if len(calls) == 1:
-                raise RuntimeError("broken refreshed engine")
-            return sentinel
-        return original_import(name, *args, **kwargs)
-    monkeypatch.setattr(builtins, "__import__", flaky_import)
-    monkeypatch.setattr(main, "_disable_external_engine", lambda: disabled.append(True))
-    monkeypatch.setattr(main, "_ENGINE_SELECTION", (main.Path("external"), "2099.1.1"))
-    monkeypatch.setattr(main, "_ENGINE_PATH", "external")
-    monkeypatch.setattr(main, "_ENGINE_SELECTED_VERSION", "2099.1.1")
-    monkeypatch.setattr(main, "_ENGINE_BOOT_ERROR", "")
-    assert main._import_ytdlp_with_fallback() is sentinel
-    assert calls == ["yt_dlp", "yt_dlp"] and disabled == [True]
-    assert main._ENGINE_BOOT_ERROR == "RuntimeError"
-    assert main._ENGINE_SELECTION is None and main._ENGINE_PATH is None
-
-
-def test_external_engine_activation_rejects_bgutil_contract_mismatch(monkeypatch, tmp_path):
-    class Verified:
-        requires = {"bgutil": "different"}
-    monkeypatch.setattr(main, "_read_engine_target", lambda: "2099.1.1")
-    monkeypatch.setattr(main.publisher_update, "verify_installed_engine", lambda *args, **kwargs: Verified())
-    monkeypatch.setattr(main, "_ENGINE_BOOT_ERROR", "")
-    assert main._verified_external_engine() is None
-    assert main._ENGINE_BOOT_ERROR == "ValueError"
-
-
-def test_engine_probe_runs_real_payload_in_an_isolated_process(monkeypatch, tmp_path):
-    import shutil
-    import yt_dlp_ejs
-    node = shutil.which("node")
-    if not node:
-        pytest.skip("Node.js runtime is not available")
-    payload_root = tmp_path / "engine-root" / "payload"
-    payload_root.mkdir(parents=True)
-    shutil.copytree(main.Path(main.yt_dlp.__file__).parent, payload_root / "yt_dlp",
-                    ignore=shutil.ignore_patterns("__pycache__"))
-    shutil.copytree(main.Path(yt_dlp_ejs.__file__).parent, payload_root / "yt_dlp_ejs",
-                    ignore=shutil.ignore_patterns("__pycache__"))
-    provider = tmp_path / "potprovider"
-    plugin = provider / "plugin" / "bgutil" / "yt_dlp_plugins" / "extractor"
-    plugin.mkdir(parents=True)
-    installed_plugin = main.Path(yt_dlp_ejs.__file__).parent.parent / "yt_dlp_plugins" / "extractor"
-    for name in main.POT_PLUGIN_FILES:
-        shutil.copy2(installed_plugin / name, plugin / name)
-    monkeypatch.setattr(main, "potprovider_dir", lambda: provider)
-    verified = types.SimpleNamespace(
-        version=main.yt_dlp.version.__version__,
-        components={"yt-dlp-ejs": types.SimpleNamespace(version=yt_dlp_ejs.version)})
-    main._run_engine_probe(tmp_path / "engine-root", verified, main.Path(node))
