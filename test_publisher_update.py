@@ -315,11 +315,17 @@ class EngineTrustTests(unittest.TestCase):
         verified = self.verified(fixture)
         with self.assertRaises(ValueError): u.inspect_wheel(blob.getvalue(), verified.components['yt-dlp'])
 
-    def test_unexpected_wheel_data_directory_and_license_change_rejected(self):
-        fixture = self.fixture(yt_extra={'yt_dlp-2099.1.1.data/data/bin/tool': b'x'})
+    def test_wheel_data_directory_is_ignored_and_unexpected_roots_rejected(self):
+        fixture = self.fixture(yt_extra={'yt_dlp-2099.1.1.data/data/share/man/man1/yt-dlp.1': b'manual'})
         verified = self.verified(fixture)
-        with self.assertRaises(ValueError):
-            u.inspect_wheel(fixture['blobs']['yt-dlp'], verified.components['yt-dlp'])
+        inspection = u.inspect_wheel(fixture['blobs']['yt-dlp'], verified.components['yt-dlp'])
+        self.assertFalse(any(name.startswith('yt_dlp-2099.1.1.data/') for name in inspection.files))
+        for bad in ('other/evil.py', 'yt_dlp-2099.1.0.data/data/bin/tool'):
+            with self.subTest(bad=bad):
+                bad_fixture = self.fixture(yt_extra={bad: b'x'})
+                bad_verified = self.verified(bad_fixture)
+                with self.assertRaises(ValueError):
+                    u.inspect_wheel(bad_fixture['blobs']['yt-dlp'], bad_verified.components['yt-dlp'])
         changed_license = self.fixture(yt_extra={'yt_dlp-2099.1.1.dist-info/METADATA':
             b'Metadata-Version: 2.1\nName: yt-dlp\nVersion: 2099.1.1\nLicense-Expression: MIT\nRequires-Python: >=3.11\nRequires-Dist: yt-dlp-ejs==0.9.0; extra == "pin"\n'})
         verified = self.verified(changed_license)

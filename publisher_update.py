@@ -317,7 +317,7 @@ def inspect_wheel(blob, component):
     if len(infos) > ENGINE_MAX_MEMBERS: raise ValueError('Too many wheel members')
     package = _wheel_package(component.name)
     base = f'{package}-{component.version}'
-    allowed = {package, base + '.dist-info'}
+    allowed = {package, base + '.dist-info', base + '.data'}
     seen, files, total = set(), {}, 0
     for info in infos:
         parts = _wheel_parts(info.filename)
