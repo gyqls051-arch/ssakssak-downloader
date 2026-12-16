@@ -2087,6 +2087,9 @@ def _mp4_boxes(f, pos: int, end: int):
         size, kind = struct.unpack(">I4s", f.read(8))
         head = 8
         if size == 1:
+            if pos + 16 > end:           # 크기 칸에서 잘렸다. 끝을 넘는 상자로 알린다
+                yield kind, end, pos + 16
+                return
             size, head = struct.unpack(">Q", f.read(8))[0], 16
         elif size == 0:
             size = end - pos
@@ -2105,10 +2108,10 @@ def read_mp4_tracks(path: Path) -> Mp4Tracks | None:
         with open(path, "rb") as f:
             top = list(_mp4_boxes(f, 0, end))
             start, stop = next((a, b) for kind, a, b in top if kind == b"moov")
-            if min(stop, end) - start > MP4_MOOV_MAX_BYTES:     # 깨진 크기 값. 통째로 읽지 않는다
+            if stop - start > MP4_MOOV_MAX_BYTES:      # 깨진 크기 값
                 return None
             f.seek(start)
-            moov = f.read(stop - start)
+            moov = f.read(min(stop, end) - start)      # read 는 요청한 만큼 먼저 할당한다
         m = io.BytesIO(moov)
 
         def number(at: int, v0: int, v1: int, wide: str) -> int:
@@ -2134,9 +2137,10 @@ def read_mp4_tracks(path: Path) -> Mp4Tracks | None:
         if not seconds:
             return None
         tags = moov.rfind(b"ilst")
-        return Mp4Tracks(seconds, tags >= 0 and b"covr" in moov[tags:], bad, any(
+        return Mp4Tracks(seconds, tags >= 0 and moov.find(b"covr", tags) >= 0, bad, any(
             b > end and kind in (b"moov", b"mdat", b"moof") for kind, _, b in top))
-    except (OSError, struct.error, IndexError, KeyError, StopIteration):
+    except (OSError, struct.error, IndexError, KeyError, StopIteration,
+            OverflowError, MemoryError):
         return None
 
 
@@ -2147,9 +2151,10 @@ def broken_download(path: Path) -> str:
     if tracks is not None:
         return "truncated" if tracks.truncated else "timescale" if tracks.bad_timescale else ""
     try:
+        end = path.stat().st_size
         with open(path, "rb") as f:
-            if f.read(8)[4:] == b"ftyp":
-                kinds = {kind for kind, _, _ in _mp4_boxes(f, 0, path.stat().st_size)}
+            if f.read(8)[4:] in (b"ftyp", b"moov", b"mdat"):
+                kinds = {kind for kind, _, _ in _mp4_boxes(f, 0, end)}
                 # HEIC·AVIF 그림도 ftyp 로 시작하지만 맨 바깥에 meta 가 있다.
                 return "unreadable" if kinds & {b"moov", b"mdat"} and b"meta" not in kinds else ""
             f.seek(0)                    # WebM: 첫 상자(EBML) 다음의 Segment 크기를 견준다
@@ -2161,8 +2166,10 @@ def broken_download(path: Path) -> str:
                 size = int.from_bytes(bytes([first]) + f.read(width - 1)) - (1 << 7 * width)
                 if size == (1 << 7 * width) - 1:         # 크기를 적지 않은 파일
                     return ""
+                if f.tell() + size > end:
+                    return "truncated"
                 f.seek(size, os.SEEK_CUR)
-            return "truncated" if f.tell() > path.stat().st_size else ""
+            return ""
     except (OSError, IndexError, ValueError):
         return ""
 
