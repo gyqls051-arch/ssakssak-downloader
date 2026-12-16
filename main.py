@@ -27,6 +27,7 @@ import io
 import json
 import logging
 import logging.handlers
+import math
 import os
 import re
 import queue
@@ -142,6 +143,11 @@ import webview
 import yt_dlp
 import publisher_update
 
+# 단위 테스트나 예외적인 최소 stub이 download()만 제공할 때도 기존 경로를 쓸 수
+# 있게, 모듈 import 시점의 정상 구현을 기억한다. 실제 앱에서는 extract_info()로
+# 재생목록 항목별 결과를 받는다.
+_YTDLP_STOCK_DOWNLOAD = getattr(yt_dlp.YoutubeDL, "download", None)
+
 
 # ============================================================
 #  메타데이터 / 설정
@@ -164,9 +170,9 @@ HTTP_UA = f"{APP_ID}/{APP_VERSION}"
 # 있다. 본문을 바꾸면 이 버전을 올려 한 번 더 보여 준다. 사용 조건에 대한 동의가 아니다.
 TOS_VERSION = "2"
 
-# 제휴 광고 배너 링크 (배너 이미지는 web_ui/ 에 로컬 번들 — banner.png 등).
-# UTM 파라미터로 소유관계 노출 없이 유입량만 측정할 수 있다.
-PROMO_URL = "https://www.offcut.dev/?utm_source=ssakssak_downloader&utm_medium=app_banner"
+# 광고 배너 링크는 정확히 고정된 OFFCUT 주소만 연다
+# (배너 이미지는 web_ui/ 에 로컬 번들 — banner.png 등).
+PROMO_URL = "https://www.offcut.dev/"
 
 # 업데이트 채널. 브랜드 격리를 위해 OFFCUT 과 무관한 별도(가능하면 별도 계정/조직)
 # 공개 저장소에 version.json 을 올리고 아래 <your-account> 자리를 채우세요.
@@ -254,6 +260,21 @@ MEDIA_EXTENSIONS = frozenset({
     ".mp4", ".mkv", ".webm", ".mp3", ".m4a", ".opus", ".ogg",
     ".flac", ".wav", ".aac", ".mov", ".avi", ".ts", ".m2ts",
 })
+
+# 다운로드 목록 영속화. config.json 과 분리해 두어 목록이 커져도 앱 설정 읽기가
+# 느려지지 않게 한다. URL 은 재시도에 필요한 값만 남기고 토큰·쿠키성 매개변수는
+# 저장하지 않는다.
+HISTORY_SCHEMA_VERSION = 1
+MAX_HISTORY_ITEMS = 500
+HISTORY_THUMB_MAX_BYTES = 256 * 1024
+HISTORY_FLAGS = ("damaged", "compat_failed", "without_ffmpeg")     # Downloader 의 같은 이름 속성
+HISTORY_ACTIVE_STATUSES = frozenset({"queued", "downloading", "merging", "retry"})
+HISTORY_STATUSES = HISTORY_ACTIVE_STATUSES | frozenset({"done", "error", "cancelled", "interrupted"})
+
+# 공용 ssak_update.py v1.2.0 과 같은 사용자 알림 정책 값.
+UPDATE_SNOOZE_DAYS = 7
+UPDATE_MAX_SNOOZE_DAYS = 30
+_UPDATE_MAX_SNOOZE_HORIZON_SECONDS = (UPDATE_MAX_SNOOZE_DAYS + 1) * 86400.0
 
 # ── 성공률 보강용 상수 ──────────────────────────────────────
 # 일부 사이트는 우리 앱 UA(HTTP_UA)나 yt-dlp 기본 UA 를 막는다. 다운로드가
@@ -759,7 +780,17 @@ def _secure_ytdl_class():
                 if downloader not in allowed_downloaders:
                     raise yt_dlp.utils.DownloadError(
                         "외부 네트워크 downloader가 필요한 형식은 안전상 지원하지 않습니다")
-            return super().process_info(info_dict)
+            marks = self._ssak_damaged, self._ssak_bad_timescale
+            result = super().process_info(info_dict)
+            if not info_dict.get("__write_download_archive"):     # 저장하지 못한 항목의 손상은 세지 않는다
+                self._ssak_damaged, self._ssak_bad_timescale = marks
+            # 후처리와 MoveFilesAfterDownload까지 끝난 지점이다. 플레이리스트에서는
+            # 다음 항목이 실패해도 이 항목만은 즉시 저장할 수 있도록 Downloader에 알린다.
+            callback = getattr(self, "_ssak_item_complete", None)
+            if (callable(callback) and info_dict.get("filepath")
+                    and info_dict.get("__write_download_archive")):
+                callback(info_dict)
+            return result
 
         def run_pp(self, pp, infodict):
             if "__ssak_broken" not in infodict:
@@ -1022,6 +1053,65 @@ def download_temp_root() -> Path:
     return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / APP_ID / "tmp"
 
 
+def _is_reparse_point(path: Path) -> bool:
+    """Windows junction/symlink 여부. 실패하면 안전하게 reparse로 취급한다."""
+    try:
+        if path.is_symlink():
+            return True
+        return bool(getattr(path.stat(), "st_file_attributes", 0) & 0x400)
+    except OSError:
+        return True
+
+
+def _has_finished_media(folder: Path) -> bool:
+    """저장 폴더로 옮기지 못해 '복구 폴더'로 안내한 완성본이 있는지. 합치기 전의 조각은 세지 않는다."""
+    return any(
+        p.suffix.lower() in MEDIA_EXTENSIONS
+        and not re.search(r"(?i)(\.f[\w-]+|\.temp)$", p.stem) and ".part-" not in p.name.lower()
+        for p in folder.iterdir())
+
+
+def cleanup_download_workdirs(save_roots: list[str], cutoff_ns: int) -> int:
+    """이전 실행이 남긴 다운로드 작업 폴더를 지운다.
+
+    현재 프로세스가 만들기 전(cutoff_ns 이전)의 ``dl-*`` 폴더만 지우므로
+    시작 직후 백그라운드에서 돌아도 새 다운로드를 지우지 않는다. 작업 폴더
+    루트나 junction/symlink 자체는 절대 지우지 않는다.
+    """
+    candidates: list[Path] = [download_temp_root()]
+    for raw in save_roots:
+        if not isinstance(raw, str) or not raw or "\x00" in raw or len(raw) > 4096:
+            continue
+        candidates.append(Path(raw) / WORKDIR_NAME)
+    removed = 0
+    seen: set[str] = set()
+    for root in candidates:
+        try:
+            key = os.path.normcase(os.path.abspath(str(root)))
+            if key in seen:
+                continue
+            seen.add(key)
+            if not root.is_dir() or _is_reparse_point(root):
+                continue
+            for child in root.iterdir():
+                try:
+                    if (not child.is_dir() or not child.name.startswith("dl-")
+                            or _is_reparse_point(child)):
+                        continue
+                    if child.stat().st_mtime_ns >= cutoff_ns or _has_finished_media(child):
+                        continue
+                    shutil.rmtree(child)
+                    removed += 1
+                except OSError:
+                    log.warning("오래된 다운로드 작업 폴더 정리 실패: %s", child, exc_info=True)
+            if root.name == WORKDIR_NAME:
+                with contextlib.suppress(OSError):
+                    root.rmdir()       # 비어 있을 때만 껍데기 정리
+        except OSError:
+            log.warning("다운로드 작업 폴더 정리 실패: %s", root, exc_info=True)
+    return removed
+
+
 def config_path() -> Path:
     """사용자 설정(config.json) 저장 위치. 로그/ffmpeg 캐시와 같은 앱 폴더."""
     return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / APP_ID / "config.json"
@@ -1068,6 +1158,15 @@ def is_youtube(url: str) -> bool:
     return (host in ("youtu.be", "youtube.com", "m.youtube.com")
             or host.endswith(".youtube.com")
             or host.endswith(".youtube-nocookie.com"))
+
+
+def is_mixed_video_playlist_url(url: str) -> bool:
+    """한 영상 주소와 재생목록 주소가 함께 있는지 (대표적으로 YouTube watch?v=...&list=...)."""
+    try:
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+    except (TypeError, ValueError):
+        return False
+    return bool(query.get("v") and query.get("list"))
 
 
 def is_tiktok(url: str) -> bool:
@@ -1889,12 +1988,32 @@ def friendly_error(err: str) -> str:
 #  서비스: 영상 정보 분석
 # ============================================================
 
+class _YtdlpLogCapture:
+    """ignoreerrors로 삼켜지는 항목별 오류를 다시 수집하기 위한 yt-dlp logger."""
+
+    def __init__(self) -> None:
+        self.errors: list[str] = []
+        self.warnings: list[str] = []
+
+    def debug(self, _message: str) -> None:
+        return
+
+    def warning(self, message: str) -> None:
+        self.warnings.append(str(message))
+
+    def error(self, message: str) -> None:
+        self.errors.append(str(message))
+
+
 @dataclass
 class AnalysisResult:
     title: str
     meta: str                 # 한 줄 요약 (플레이리스트 여부도 이 문구에 반영)
     heights: list[int] = field(default_factory=list)
     thumbnail: str = ""       # 미리보기 썸네일 URL (없으면 빈 문자열)
+    is_playlist: bool = False
+    playlist_count: int = 0
+    playlist_mixed: bool = False  # watch?v=...&list=...처럼 단일/전체 선택이 필요한 주소
 
 
 class VideoAnalyzer:
@@ -1905,9 +2024,18 @@ class VideoAnalyzer:
         validate_public_http_url(url)
         if cookies_browser is not None and cookies_browser not in COOKIE_BROWSERS:
             raise ValueError("지원하지 않는 브라우저 쿠키 설정입니다")
+        playlist_mixed = is_mixed_video_playlist_url(url)
+        log_capture = _YtdlpLogCapture()
         opts: dict = {"quiet": True, "no_warnings": True, "skip_download": True,
                       "socket_timeout": SOCKET_TIMEOUT,
-                      "cachedir": ytdlp_cache_dir()}
+                      "cachedir": ytdlp_cache_dir(),
+                      # 재생목록 안의 삭제·비공개 항목 하나가 전체 분석을 죽이지 않게 한다.
+                      # 치명적 추출 실패는 아래에서 수집한 첫 오류로 다시 던진다.
+                      "ignoreerrors": True, "logger": log_capture}
+        if playlist_mixed:
+            # v+list 주소도 분석과 기본 다운로드는 '이 영상만'이다. 목록 전체는
+            # 확인 팝업에서 사용자가 명시적으로 골랐을 때만 풀어준다.
+            opts["noplaylist"] = True
         # 분석 단계에서도 토큰이 있어야 실제 화질 목록이 채워진다.
         if is_youtube(url):
             POT.ensure_running()
@@ -1917,30 +2045,50 @@ class VideoAnalyzer:
         if cookies_browser:
             # (browser, profile, keyring, container) 4-튜플이어야 한다.
             opts["cookiesfrombrowser"] = (cookies_browser, None, None, None)
+        def extract_or_raise(extract_opts: dict, capture: _YtdlpLogCapture) -> dict:
+            with _guarded_youtube_dl(extract_opts, cancel) as ydl:
+                extracted = ydl.extract_info(url, download=False)
+            if extracted is None:
+                first_error = capture.errors[0] if capture.errors else ""
+                raise yt_dlp.utils.DownloadError(
+                    first_error or "영상 정보를 가져오지 못했습니다")
+            return extracted
+
         try:
-            with _guarded_youtube_dl(opts, cancel) as ydl:
-                info = ydl.extract_info(url, download=False)
+            info = extract_or_raise(opts, log_capture)
         except Exception as first_exc:
             if (_is_set(cancel) or is_youtube(url) or "http_headers" in opts
                     or looks_like_login_error(str(first_exc))):
                 raise
-            retry_opts = {**opts, "http_headers": Downloader._headers_for(url)}
-            with _guarded_youtube_dl(retry_opts, cancel) as ydl:
-                info = ydl.extract_info(url, download=False)
+            retry_capture = _YtdlpLogCapture()
+            retry_opts = {**opts, "http_headers": Downloader._headers_for(url),
+                          "logger": retry_capture}
+            info = extract_or_raise(retry_opts, retry_capture)
 
         if _is_set(cancel):
             raise yt_dlp.utils.DownloadCancelled("분석을 취소했습니다")
 
         if info.get("_type") == "playlist":
-            entries = info.get("entries") or []
+            raw_entries = info.get("entries") or []
+            if isinstance(raw_entries, (list, tuple)):
+                entries = list(raw_entries)
+            else:
+                try:
+                    entries = list(raw_entries)
+                except TypeError:
+                    entries = []
             first = next((e for e in entries if e), None)
             title = info.get("title", "(제목 없음)")
+            count = int(info.get("playlist_count") or len(entries) or 0)
             meta = f"📃 플레이리스트  ·  영상 {len(entries)}개 (전체 일괄 다운로드)"
             return AnalysisResult(
                 title=title, meta=meta,
                 heights=self._heights(first or {}),
                 thumbnail=(self._thumb(first or {}, cancel)
                            or self._thumb(info, cancel)),
+                is_playlist=True,
+                playlist_count=count,
+                playlist_mixed=playlist_mixed,
             )
 
         title = info.get("title", "(제목 없음)")
@@ -1957,7 +2105,8 @@ class VideoAnalyzer:
         parts.append(f"⏱ {m}:{s:02d}")
         parts.append(max_str)
         return AnalysisResult(title=title, meta="  ·  ".join(parts),
-                              heights=heights, thumbnail=self._thumb(info, cancel))
+                              heights=heights, thumbnail=self._thumb(info, cancel),
+                              playlist_mixed=playlist_mixed)
 
     @staticmethod
     def _heights(info: dict) -> list[int]:
@@ -2209,6 +2358,7 @@ class DownloadConfig:
     use_playwright: bool = False         # 2단계 최후폴백. 소스(개인)=True, 배포 exe=False
     target_height: int | None = None     # 선택 화질(짧은 변 px). None=최고화질/음성만
     expected_height: int | None = None   # 완료 해상도 경고 기준(최고화질 선택 시 분석 최대치 포함)
+    download_playlist: bool = False      # v+list 혼합 주소에서 사용자가 목록 전체를 명시적으로 골랐는지
 
 
 class Downloader:
@@ -2238,7 +2388,8 @@ class Downloader:
         self._cancel_event = threading.Event()
         # 이번 다운로드 전용 임시 폴더 (run() 이 만들고, 성공/일반 실패 때 지운다).
         self._tmpdir: str | None = None
-        self._manifest_ydl = None       # 2단계에서 받은 yt-dlp. 손상 표시를 여기서 읽는다
+        self._ydl = None                # 지금 받는 yt-dlp. 손상 표시를 여기서 읽는다
+        self._ffmpeg_needed = False
         # 최종 저장 확정에 실패하면 유일한 완성본이 든 작업 폴더를 보존한다.
         self._preserve_tmpdir = False
         # 최종 저장 폴더 (후처리 훅이 임시 경로를 최종 경로로 바꿀 때 쓴다).
@@ -2251,6 +2402,14 @@ class Downloader:
         # 사용자가 고른 화질(짧은 변 px). run() 이 cfg에서 채운다.
         self._target_height: int | None = None
         self._expected_height: int | None = None
+        # 플레이리스트 항목이 완료될 때마다 먼저 저장 확정한 (작업 원본 → 저장본).
+        # 이렇게 하면 뒤 항목 하나가 실패해도 앞의 성공 항목이 rollback되지 않는다.
+        # 같은 제목의 항목은 작업 폴더에서 같은 경로를 재사용할 수 있으므로,
+        # 중복 콜백 판별용 최신 경로 맵과 실제 publish 순서 목록을 분리한다.
+        self._immediate_published: dict[str, tuple[Path, Path]] = {}
+        self._immediate_pairs: list[tuple[Path, Path]] = []
+        self._immediate_source_stats: dict[str, tuple[int, int, int, int]] = {}
+        self._unpublished: set[str] = set()      # 완성했지만 아직 저장 확정하지 못한 항목
         # 마지막 실패의 종류. 화면 문구로 바꾸기 전 원문에서 정한다.
         self.error_kind: str | None = None
         # MP4 호환 변환이 모두 실패해 원본 그대로 저장했는지. 완료 항목에 표시한다.
@@ -2346,6 +2505,9 @@ class Downloader:
 
     def _publish_completed_file(self, src: Path, out_dir: str) -> Path:
         """완성본을 create-no-replace로 publish한다; 원본은 성공 확정까지 유지."""
+        # 플레이리스트는 첫 항목이 끝난 시점에 바로 publish하므로 _harvest보다
+        # 먼저 저장 폴더가 필요하다. 이미 있으면 아무 일도 하지 않는다.
+        Path(out_dir).mkdir(parents=True, exist_ok=True)
         # 같은 volume의 일반 파일 시스템에서는 hard link가 즉시·원자적이며 기존
         # 이름을 덮어쓰지 않는다. 원본은 terminal success 전까지 그대로 남는다.
         for _ in range(1000):
@@ -2408,6 +2570,87 @@ class Downloader:
                 log.exception("저장 확정 rollback 실패: %s", destination)
         return failed
 
+    @staticmethod
+    def _path_key(path: Path | str) -> str:
+        return os.path.normcase(os.path.abspath(str(path)))
+
+    def _playlist_item_complete(self, info: dict, cfg: DownloadConfig) -> None:
+        """플레이리스트의 한 항목이 후처리까지 끝났을 때 즉시 저장한다.
+
+        yt-dlp의 playlist 처리는 한 항목 실패가 전체 transaction을 실패로 만들기
+        쉽다. 항목 단위로 먼저 publish해 두면 뒤 항목이 실패/취소돼도 이미 끝난
+        파일은 남고, 마지막에는 '전체 중 n개 저장'으로 보고할 수 있다.
+        """
+        if not self._tmpdir:
+            return
+        is_playlist_item = (
+            cfg.download_playlist
+            or info.get("playlist_index") is not None
+            or bool(info.get("playlist"))
+        )
+        if not is_playlist_item:
+            return
+        raw_path = info.get("filepath")
+        if not isinstance(raw_path, str) or not raw_path:
+            return
+        try:
+            src = Path(raw_path)
+            if src.is_symlink() or src.suffix.lower() not in MEDIA_EXTENSIONS:
+                return
+            resolved = src.resolve(strict=True)
+            if resolved.parent != Path(self._tmpdir).resolve(strict=True) or not resolved.is_file():
+                return
+            src = resolved
+        except (OSError, ValueError):
+            return
+        key = self._path_key(src)
+        try:
+            stat_before = src.stat()
+            identity = (int(stat_before.st_dev), int(stat_before.st_ino),
+                        int(stat_before.st_size), int(stat_before.st_mtime_ns))
+        except OSError:
+            return
+        if self._immediate_source_stats.get(key) == identity:
+            return
+
+        # MP4 호환 변환은 항목이 끝날 때 바로 적용한다. 이미 변환된 파일은
+        # 스트림 검사에서 건너뛰므로 플레이리스트에서도 항목당 한 번만 실제 변환된다.
+        self._unpublished.add(key)
+        self._drop_failed_items()
+        self._finish_files(cfg)
+        with self._harvest_lock:
+            self._raise_if_cancelled()
+            dest = self._publish_completed_file(src, cfg.out_dir)
+            # 같은 제목의 다음 항목은 앞 항목을 지운 뒤 같은 작업 경로를 다시
+            # 쓸 수 있다. 경로만으로 중복을 판단하면 두 번째 파일을 잃으므로
+            # 변환 후 파일 identity까지 함께 본다.
+            stat_after = src.stat()
+            identity = (int(stat_after.st_dev), int(stat_after.st_ino),
+                        int(stat_after.st_size), int(stat_after.st_mtime_ns))
+            pair = (src, dest)
+            self._immediate_published[key] = pair
+            self._immediate_source_stats[key] = identity
+            self._immediate_pairs.append(pair)
+            self._unpublished.discard(key)
+        # publish된 hard link/copy는 저장 폴더에 남긴 채 작업 원본만 제거한다.
+        # 제거가 실패해도 _harvest는 immediate set에 있는 원본을 다시 옮기지 않는다.
+        try:
+            src.unlink()
+        except OSError:
+            pass
+        else:
+            # 경로가 비었으므로 같은 이름의 다음 재생목록 항목은 새 파일이다.
+            # 파일시스템 inode 재사용에도 두 번째 항목을 중복으로 오인하지 않게 한다.
+            self._immediate_source_stats.pop(key, None)
+        if self._on_item_done is not None:
+            try:
+                w, h = info.get("width"), info.get("height")
+                dims = ((w, h) if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0
+                        else (self._dims_by_name.get(src.name) or self._last_dims))
+                self._on_item_done("", str(dest), dims)
+            except Exception:
+                log.exception("playlist item completion callback failed: %s", dest)
+
     def _harvest(self, out_dir: str) -> list[str]:
         """완성 파일 전체를 취소와 선형화된 하나의 transaction으로 확정한다."""
         if not self._tmpdir:
@@ -2426,6 +2669,7 @@ class Downloader:
                 and not p.name.lower().endswith((".part", ".ytdl"))
                 and not p.stem.lower().endswith(".temp")
                 and ".part-" not in p.name.lower()
+                and self._path_key(p) not in self._immediate_published
             )
         except OSError as exc:
             self._preserve_tmpdir = True
@@ -2435,7 +2679,15 @@ class Downloader:
                 recovery_dir,
             ) from exc
 
+        immediate_pairs = list(self._immediate_pairs)
         if not produced:
+            if immediate_pairs:
+                if not self._commit_success():
+                    raise yt_dlp.utils.DownloadCancelled()
+                committed = [str(dest) for _src, dest in immediate_pairs]
+                for path in committed:
+                    log.info("saved: %s", Path(path).name)
+                return committed
             self._preserve_tmpdir = True
             raise HarvestError(
                 f"다운로드 결과 파일을 확인하지 못했습니다. 복구 폴더: {recovery_dir}",
@@ -2472,7 +2724,8 @@ class Downloader:
                     f"복구 폴더: {recovery_dir}.{extra}", recovery_dir) from exc
 
         # succeeded가 cancel보다 먼저 확정된 뒤에만 작업 원본을 제거하고 publish한다.
-        committed_paths = [str(dest) for _, dest in published]
+        committed_paths = ([str(dest) for _src, dest in immediate_pairs]
+                           + [str(dest) for _, dest in published])
         for src, _dest in published:
             with contextlib.suppress(OSError):
                 src.unlink()
@@ -2719,6 +2972,25 @@ class Downloader:
                 with contextlib.suppress(OSError):
                     tmp_conv.unlink(missing_ok=True)
 
+    def _drop_failed_items(self) -> None:
+        """재생목록에서 받기만 하고 후처리에 실패한 항목의 원본을 지운다. 끝난 항목은 이미 저장했다."""
+        for path in Path(self._tmpdir).iterdir():
+            if (path.is_file() and path.suffix.lower() in MEDIA_EXTENSIONS
+                    and self._path_key(path) not in self._unpublished
+                    and self._path_key(path) not in self._immediate_published):
+                with contextlib.suppress(OSError):
+                    path.unlink()
+
+    def _finish_files(self, cfg: DownloadConfig) -> None:
+        """저장 직전의 호환 변환과 손상 확인. 재생목록은 항목마다 불리므로 앞 항목의 표시를 지우지 않는다."""
+        if self._immediate_pairs:
+            self._drop_failed_items()
+        before = self.compat_failed, self.damaged
+        self._ensure_mp4_compatible(cfg)
+        self._note_damage(cfg, self._ydl)
+        self.compat_failed |= before[0]
+        self.damaged |= before[1]
+
     def _note_damage(self, cfg: DownloadConfig, ydl) -> None:
         """받은 직후에 본 손상과, 고쳐지지 않고 남은 시간 단위 0 을 damaged 로 알린다."""
         repairs = cfg.ffmpeg_dir and cfg.container == "mp4" and not cfg.is_audio_only
@@ -2727,8 +2999,7 @@ class Downloader:
             or getattr(ydl, "_ssak_bad_timescale", False) and (not repairs or any(
                 broken_download(p) == "timescale" for p in Path(self._tmpdir).iterdir())))
 
-    @staticmethod
-    def _direct_format(cfg: DownloadConfig, ctx: dict):
+    def _direct_format(self, cfg: DownloadConfig, ctx: dict):
         """yt-dlp 포맷 선택 함수: 합치기·변환 없이 그대로 저장할 수 있는 파일 하나만 고른다.
 
         고른 화질로 받을 수 있는데 낮은 화질만 바로 받아지는 경우는 조용히 낮추지 않고
@@ -2741,14 +3012,15 @@ class Downloader:
                     or "none" in (f.get("vcodec"), f.get("acodec"))):
                 return False
             vcodec = str(f.get("vcodec") or "h264").lower()      # 모르면 받아 본다
-            return cfg.container != "mp4" or (
-                f.get("ext") == "mp4" and vcodec.startswith(("avc", "h264")))
+            return f.get("ext") == cfg.container and (       # 고른 형식으로 바꾸려면 FFmpeg 가 필요하다
+                cfg.container != "mp4" or vcodec.startswith(("avc", "h264")))
 
         formats = list(ctx["formats"])                           # 좋은 것이 뒤에 온다
         best = max((side(f) for f in formats if f.get("vcodec") != "none"), default=0)
         wanted = min(cfg.expected_height or best, best)
         picks = [f for f in formats if direct(f) and side(f) >= wanted]
         if cfg.is_audio_only or not picks:
+            self._ffmpeg_needed = True          # ignoreerrors 는 예외의 종류를 지운다
             raise FfmpegNeededError
         yield picks[-1]
 
@@ -2759,6 +3031,70 @@ class Downloader:
         pick = functools.partial(self._direct_format, cfg)
         return base, [(label, {**extra, "format": pick}) for label, extra in plan
                       if extra["format"] == cfg.format_str]      # 화질을 낮추는 시도는 뺀다
+
+    def _playlist_counts(self, result: object) -> tuple[int, int, int]:
+        """yt-dlp 결과에서 (전체, 성공, 실패) 항목 수를 추정한다."""
+        if not isinstance(result, dict):
+            return 1, 0, 1
+        if result.get("_type") not in ("playlist", "multi_video"):
+            parts = result.get("requested_downloads")
+            if parts:       # 받기만 하고 후처리(MP3·MKV 변환 등)에 실패했으면 성공이 아니다
+                success = all(part.get("__write_download_archive") for part in parts)
+                return 1, int(success), int(not success)
+            success = bool(result.get("filepath") or result.get("__write_download_archive"))
+            if not success and self._tmpdir:
+                with contextlib.suppress(OSError):
+                    success = any(
+                        p.is_file() and p.suffix.lower() in MEDIA_EXTENSIONS
+                        for p in Path(self._tmpdir).iterdir()
+                    )
+            return 1, int(success), int(not success)
+        entries = result.get("entries")
+        entries = list(entries) if isinstance(entries, (list, tuple)) else []
+        completed = sum(
+            1 for entry in entries
+            if isinstance(entry, dict)
+            and (entry.get("filepath") or entry.get("__write_download_archive"))
+        )
+        immediate = len(self._immediate_pairs)
+        success = max(completed, immediate)
+        try:
+            declared = int(result.get("playlist_count") or 0)
+        except (TypeError, ValueError):
+            declared = 0
+        total = max(declared, len(entries), success, 1)
+        failed = max(0, total - success)
+        return total, success, failed
+
+    def _extract_with_item_errors(self, ydl, cfg: DownloadConfig,
+                                  log_capture: _YtdlpLogCapture) -> tuple[int, int, int]:
+        """한 번의 yt-dlp 실행. 항목 실패를 삼켜도 개수와 첫 오류를 복원한다."""
+        self._ydl = ydl
+        self._ffmpeg_needed = False
+        ydl._ssak_item_complete = lambda info: self._playlist_item_complete(info, cfg)
+        download_impl = getattr(type(ydl), "download", None)
+        use_legacy_download = (
+            not hasattr(ydl, "extract_info")
+            or (download_impl is not None
+                and _YTDLP_STOCK_DOWNLOAD is not None
+                and download_impl is not _YTDLP_STOCK_DOWNLOAD)
+        )
+        if use_legacy_download:
+            # 최소 테스트 double은 download()만 구현한다. 결과 infodict는 없지만
+            # 작업 폴더의 media 파일로 성공 여부를 판정할 수 있다.
+            ydl.download([cfg.url])
+            result = {"_type": "video"}
+        else:
+            result = ydl.extract_info(cfg.url, download=True)
+        total, success, failed = self._playlist_counts(result)
+        if success == 0 and self._ffmpeg_needed:
+            raise FfmpegNeededError
+        if success == 0:
+            first_error = log_capture.errors[0] if log_capture.errors else ""
+            if not first_error:
+                first_error = "다운로드할 수 있는 항목을 찾지 못했습니다"
+            raise yt_dlp.utils.DownloadError(first_error)
+        return total, success, failed
 
     def _run_inner(self, cfg: DownloadConfig) -> None:
         """run() 본체. 임시 폴더 정리는 run() 이 책임진다."""
@@ -2782,12 +3118,26 @@ class Downloader:
                 self._on_status(f"{label}…")
             try:
                 log.info("download attempt %d: %s", i + 1, label)
-                with _guarded_youtube_dl({**base, **extra}) as ydl:
-                    ydl.download([cfg.url])
-                self._ensure_mp4_compatible(cfg)
-                self._note_damage(cfg, ydl)
+                log_capture = _YtdlpLogCapture()
+                # 재생목록에서는 한 항목의 로그인/삭제/네트워크 실패가 전체를
+                # 죽이지 않도록 항목 오류를 계속 진행한다. 성공 0개면 수집한 첫
+                # 오류를 다시 던져 기존 재시도·오류 분류 경로를 그대로 사용한다.
+                attempt_opts = {
+                    **base, **extra,
+                    "ignoreerrors": "only_download",      # True 면 변환 실패까지 삼켜 완료로 본다
+                    "logger": log_capture,
+                }
+                with _guarded_youtube_dl(attempt_opts) as ydl:
+                    total, success, failed = self._extract_with_item_errors(
+                        ydl, cfg, log_capture)
+                self._finish_files(cfg)
                 self._harvest(cfg.out_dir)
-                self._on_done(True, None)
+                summary = None
+                if failed:
+                    summary = f"{total}개 중 {success}개 저장, {failed}개 실패"
+                elif total > 1:
+                    summary = f"{success}개 파일 저장"
+                self._on_done(True, summary)
                 return
             except HarvestError as e:
                 # 네트워크 문제가 아니라 최종 저장 확정 실패다. 재시도하면 대용량
@@ -2805,6 +3155,20 @@ class Downloader:
                 return
             except Exception as e:
                 msg = str(e)
+                # 플레이리스트 일부가 이미 항목 단위로 저장됐다면 같은 목록을 다시
+                # 받아 '(2)' 사본을 만들지 않는다. 남은 실패 원인은 보고하고 성공분은 지킨다.
+                if self._immediate_pairs and not self._cancel_event.is_set():
+                    try:
+                        self._finish_files(cfg)
+                        self._harvest(cfg.out_dir)
+                        saved_count = len(self._immediate_pairs)
+                        self._on_done(True, f"{saved_count}개 저장, 일부 항목 실패")
+                    except HarvestError as harvest_error:
+                        self.error_kind = "output"
+                        self._on_done(False, str(harvest_error))
+                    except yt_dlp.utils.DownloadCancelled:
+                        self._on_done(False, DOWNLOAD_CANCELLED)
+                    return
                 self.error_kind = classify_error(first_err if first_err is not None else msg)
                 if looks_like_drm(msg):
                     log.info("DRM content detected; bypass not attempted")
@@ -2828,8 +3192,7 @@ class Downloader:
         if not self._cancel_event.is_set():
             try:
                 if self._try_stage2(cfg, base):
-                    self._ensure_mp4_compatible(cfg)
-                    self._note_damage(cfg, self._manifest_ydl)
+                    self._finish_files(cfg)
                     self._harvest(cfg.out_dir)
                     self._on_done(True, None)
                     return
@@ -2862,7 +3225,10 @@ class Downloader:
             # 받기·합치기·후처리를 전부 이번 실행 전용 작업 폴더 안에서 끝낸다.
             # 저장 폴더에는 완성된 파일만 _harvest()가 transaction으로 publish한다.
             "paths": {"home": self._tmpdir, "temp": self._tmpdir},
-            "noplaylist": False,
+            # v+list 혼합 주소는 기본적으로 그 영상만 받는다. 목록 전체 받기는
+            # 확인 팝업에서 명시적으로 고른 경우에만 False가 된다.
+            "noplaylist": (is_mixed_video_playlist_url(cfg.url)
+                           and not cfg.download_playlist),
             "progress_hooks": [self._progress_hook],
             "postprocessor_hooks": [self._postprocessor_hook],
             "quiet": True,
@@ -3024,8 +3390,8 @@ class Downloader:
         try:
             manifest_url = validate_public_http_url(manifest_url)
             with _guarded_youtube_dl(opts) as ydl:
+                self._ydl = ydl
                 ydl.download([manifest_url])
-            self._manifest_ydl = ydl
             return True
         except yt_dlp.utils.DownloadCancelled:
             raise
@@ -3088,6 +3454,10 @@ class Downloader:
                         "preferredcodec": "mp3", "preferredquality": "192"})
         else:
             opts["merge_output_format"] = cfg.container
+            if cfg.container == "mkv":
+                # merge_output_format은 분리된 영상+음성을 합칠 때만 적용된다.
+                # mp4/webm 단일 파일 소스도 사용자가 고른 MKV 컨테이너에 맞춘다.
+                pps.append({"key": "FFmpegVideoRemuxer", "preferedformat": "mkv"})
 
         if cfg.embed_metadata:
             opts["writethumbnail"] = True
@@ -3124,7 +3494,8 @@ class UpdateChecker:
         self.current_version = current_version
 
     def fetch_decision(self) -> UpdateDecision | None:
-        """네트워크/JSON 오류 시 None 반환 (앱 시작을 막지 않음)."""
+        """업데이트 메타데이터를 읽는다. 수동 확인에서 결과를 알릴 수 있게
+        네트워크/JSON 오류도 kind=error 결정으로 구분한다."""
         if "<your-account>" in self.url:
             # 깃 저장소 URL이 아직 placeholder → 체크 스킵
             return None
@@ -3137,20 +3508,20 @@ class UpdateChecker:
                 raw = resp.read(VERSION_JSON_MAX_BYTES + 1)
             if len(raw) > VERSION_JSON_MAX_BYTES:
                 log.warning("version.json oversized, ignoring")
-                return None
+                return UpdateDecision(kind="error", message="업데이트 정보가 너무 큽니다")
             data = json.loads(raw.decode("utf-8"))
-        except (urllib.error.URLError, OSError, ValueError):
+        except (urllib.error.URLError, OSError, ValueError) as exc:
             log.info("update check skipped (offline or bad json)")
-            return None
-        except Exception:
+            return UpdateDecision(kind="error", message=f"업데이트 정보를 받지 못했습니다: {exc}")
+        except Exception as exc:
             log.exception("update check unexpected error")
-            return None
+            return UpdateDecision(kind="error", message=f"업데이트 확인 중 오류가 발생했습니다: {exc}")
 
         try:
             return self._interpret(data)
-        except (TypeError, ValueError, RuntimeError):
+        except (TypeError, ValueError, RuntimeError) as exc:
             log.warning("update metadata rejected", exc_info=True)
-            return None
+            return UpdateDecision(kind="error", message=f"업데이트 정보 형식이 올바르지 않습니다: {exc}")
 
     def _interpret(self, data: dict) -> UpdateDecision:
         """unsigned manifest는 새 버전 알림만 제어하며 실행 정책은 제어하지 않는다."""
@@ -3893,6 +4264,345 @@ class Settings:
 
 
 # ============================================================
+#  서비스: 다운로드 목록 영속화
+# ============================================================
+
+def history_path() -> Path:
+    """다운로드 목록(JSON) 저장 위치. settings와 분리해 atomic write 한다."""
+    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / APP_ID / "history.json"
+
+
+def history_thumb_dir() -> Path:
+    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / APP_ID / "history-thumbs"
+
+
+_SENSITIVE_QUERY_EXACT = frozenset({
+    "token", "access_token", "refresh_token", "id_token", "auth", "auth_token",
+    "signature", "sig", "expires", "expire", "expiry", "session", "sessionid",
+    "sess", "cookie", "cookies", "credential", "credentials", "secret", "password",
+    "passwd", "pwd", "jwt", "oauth", "oauth_token", "key", "api_key", "apikey",
+    "policy", "hmac", "hash", "fbclid", "gclid", "dclid", "si",
+})
+_SENSITIVE_QUERY_PARTS = (
+    "token", "auth", "signature", "session", "cookie", "credential",
+    "secret", "password", "jwt", "oauth", "apikey", "api_key",
+)
+
+
+def _sensitive_query_param(key: str, value: str) -> bool:
+    low = key.lower()
+    if low in _SENSITIVE_QUERY_EXACT or low.startswith("utm_"):
+        return True
+    if any(part in low for part in _SENSITIVE_QUERY_PARTS):
+        return True
+    compact = value.strip()
+    # JWT/OAuth 계열 값과 매우 긴 URL-safe 문자열은 키 이름이 애매해도 저장하지 않는다.
+    if re.fullmatch(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", compact):
+        return True
+    if len(compact) >= 160 and re.fullmatch(r"[A-Za-z0-9_\-~.%=+/]+", compact):
+        return True
+    return False
+
+
+def sanitize_url_for_history(url: object) -> str:
+    """재시도에 필요한 공개 주소만 남기고 토큰·쿠키성 query와 fragment를 제거한다."""
+    if not isinstance(url, str):
+        return ""
+    url = url.strip().replace("\x00", "")
+    if len(url) > MAX_URL_LENGTH:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+            return ""
+        host = parts.hostname.lower().rstrip(".")
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        try:
+            port = parts.port
+        except ValueError:
+            return ""
+        if port and not ((parts.scheme.lower() == "http" and port == 80)
+                         or (parts.scheme.lower() == "https" and port == 443)):
+            host = f"{host}:{port}"
+        query_pairs = []
+        for key, value in urllib.parse.parse_qsl(parts.query, keep_blank_values=True):
+            if len(key) > 200 or len(value) > 2000:
+                continue
+            if not _sensitive_query_param(key, value):
+                query_pairs.append((key, value))
+            if len(query_pairs) >= 40:
+                break
+        query = urllib.parse.urlencode(query_pairs, doseq=True)
+        path = parts.path or "/"
+        if any(ord(ch) < 32 for ch in path):
+            return ""
+        return urllib.parse.urlunsplit((parts.scheme.lower(), host, path, query, ""))
+    except (TypeError, ValueError):
+        return ""
+
+
+def _history_text(value: object, limit: int) -> str:
+    if not isinstance(value, str):
+        return ""
+    return value.replace("\x00", "").strip()[:limit]
+
+
+def _history_number(value: object, default: float = 0.0) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    number = float(value)
+    return number if math.isfinite(number) and number >= 0 else default
+
+
+def _history_int(value: object, maximum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    number = int(value)
+    if number < 0 or number > maximum:
+        return 0
+    return number
+
+
+class DownloadHistory:
+    """다운로드 목록의 검증·정제·atomic 저장을 담당한다.
+
+    파일에는 절대 URL 토큰, 쿠키, 썸네일 data URI를 넣지 않는다. 썸네일은
+    작은 바이너리 파일로 두고 JSON에는 파일 이름만 둔다. 설정 클래스와 분리해
+    목록 파일이 커져도 앱 설정 저장 경로와 실패가 섞이지 않게 한다.
+    """
+
+    _THUMB_RE = re.compile(r"^d[a-f0-9-]{16,64}\.(?:jpg|jpeg|png|webp)$", re.IGNORECASE)
+    _THUMB_MIME = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp"}
+    _locks_guard = threading.Lock()
+    _path_locks: dict[str, threading.RLock] = {}
+
+    class _Store:
+        def __init__(self, path: Path, lock: threading.RLock):
+            self.path = path
+            self._write_lock = lock
+
+        def load(self) -> dict:
+            with self._write_lock:
+                try:
+                    with open(self.path, encoding="utf-8") as f:
+                        data = json.load(f)
+                    return data if isinstance(data, dict) else {}
+                except (OSError, ValueError):
+                    return {}
+
+        def save(self, data: dict) -> bool:
+            tmp: Path | None = None
+            with self._write_lock:
+                try:
+                    self.path.parent.mkdir(parents=True, exist_ok=True)
+                    fd, raw_tmp = tempfile.mkstemp(
+                        prefix=self.path.name + ".", suffix=".tmp",
+                        dir=str(self.path.parent), text=True,
+                    )
+                    tmp = Path(raw_tmp)
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        json.dump(dict(data), f, ensure_ascii=False, indent=2)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    os.replace(tmp, self.path)
+                    tmp = None
+                    return True
+                except (OSError, TypeError, ValueError):
+                    log.exception("download history save failed")
+                    return False
+                finally:
+                    if tmp is not None:
+                        with contextlib.suppress(OSError):
+                            tmp.unlink()
+
+    def __init__(self, path: Path | None = None, thumbs: Path | None = None):
+        path = path or history_path()
+        key = os.path.normcase(os.path.abspath(str(path)))
+        with self._locks_guard:
+            lock = self._path_locks.setdefault(key, threading.RLock())
+        self.store = self._Store(path, lock)
+        self.thumb_dir = thumbs or history_thumb_dir()
+
+    @staticmethod
+    def _bool(value: object) -> bool:
+        return value is True
+
+    def _clean_item(self, raw: object, restore: bool = False) -> dict | None:
+        if not isinstance(raw, dict):
+            return None
+        job_id = raw.get("id")
+        if not (isinstance(job_id, str) and JOB_ID_RE.fullmatch(job_id)):
+            return None
+        url = sanitize_url_for_history(raw.get("url"))
+        if not url:
+            return None
+        status = _history_text(raw.get("status"), 30)
+        if status not in HISTORY_STATUSES:
+            status = "error"
+        if restore and status in HISTORY_ACTIVE_STATUSES:
+            status = "interrupted"
+        files: list[str] = []
+        seen_files: set[str] = set()
+        raw_files = raw.get("files")
+        if isinstance(raw_files, list):
+            for value in raw_files[:100]:
+                if not isinstance(value, str) or "\x00" in value or len(value) > 4096:
+                    continue
+                cleaned = value.strip()
+                key = os.path.normcase(os.path.abspath(cleaned)) if cleaned else ""
+                if cleaned and key not in seen_files:
+                    seen_files.add(key)
+                    files.append(cleaned)
+        path = _history_text(raw.get("path"), 4096)
+        save_root = _history_text(raw.get("save_root"), 4096)
+        if path and path not in files:
+            files.insert(0, path)
+        thumb_file = _history_text(raw.get("thumb_file"), 120)
+        if not self._THUMB_RE.fullmatch(thumb_file):
+            thumb_file = ""
+        item = {
+            "id": job_id,
+            "url": url,
+            "title": _history_text(raw.get("title"), 500),
+            "sub": _history_text(raw.get("sub"), 200),
+            "quality": _history_text(raw.get("quality"), 120),
+            "fmt": _history_text(raw.get("fmt"), 120),
+            "is_audio": self._bool(raw.get("is_audio")),
+            "download_playlist": self._bool(raw.get("download_playlist")),
+            "status": status,
+            "status_text": _history_text(raw.get("status_text"), 500),
+            "error_kind": _history_text(raw.get("error_kind"), 80),
+            "path": path,
+            "save_root": save_root,
+            "files": files,
+            "file": _history_text(raw.get("file"), 300).replace("/", "").replace("\\", ""),
+            "size_bytes": _history_int(raw.get("size_bytes"), 10 ** 15),
+            "width": _history_int(raw.get("width"), 20000),
+            "height": _history_int(raw.get("height"), 20000),
+            "warn": self._bool(raw.get("warn")),
+            **{key: self._bool(raw.get(key)) for key in HISTORY_FLAGS},
+            "thumb_file": thumb_file,
+            "created_at": _history_number(raw.get("created_at"), time.time()),
+            "finished_at": _history_number(raw.get("finished_at"), 0.0),
+        }
+        return item
+
+    def load(self) -> tuple[dict[str, dict], list[str]]:
+        data = self.store.load()
+        raw_items = data.get("items")
+        if not isinstance(raw_items, list):
+            return {}, []
+        items: dict[str, dict] = {}
+        order: list[str] = []
+        for raw in raw_items:
+            if len(order) >= MAX_HISTORY_ITEMS:
+                break
+            item = self._clean_item(raw, restore=True)
+            if item is None or item["id"] in items:
+                continue
+            items[item["id"]] = item
+            order.append(item["id"])
+        return items, order
+
+    def save(self, items: dict[str, dict], order: list[str]) -> bool:
+        serialized = []
+        seen: set[str] = set()
+        for job_id in order[:MAX_HISTORY_ITEMS]:
+            item = items.get(job_id)
+            if item is None or job_id in seen:
+                continue
+            cleaned = self._clean_item(item)
+            if cleaned is None:
+                continue
+            seen.add(job_id)
+            serialized.append(cleaned)
+        return self.store.save({"schema_version": HISTORY_SCHEMA_VERSION, "items": serialized})
+
+    def save_thumbnail(self, job_id: str, thumbnail: object) -> str:
+        if not JOB_ID_RE.fullmatch(job_id) or not isinstance(thumbnail, str):
+            return ""
+        match = re.fullmatch(r"data:image/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=\s]+)", thumbnail[:3_000_000])
+        if not match:
+            return ""
+        try:
+            raw = base64.b64decode(re.sub(r"\s+", "", match.group(2)), validate=True)
+        except (ValueError, TypeError):
+            return ""
+        if not raw or len(raw) > HISTORY_THUMB_MAX_BYTES:
+            return ""
+        ext = "jpg" if match.group(1) == "jpeg" else match.group(1)
+        filename = f"{job_id}.{ext}"
+        target = self.thumb_dir / filename
+        tmp: Path | None = None
+        try:
+            self.thumb_dir.mkdir(parents=True, exist_ok=True)
+            fd, raw_tmp = tempfile.mkstemp(prefix=filename + ".", suffix=".tmp", dir=str(self.thumb_dir))
+            tmp = Path(raw_tmp)
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, target)
+            tmp = None
+            return filename
+        except OSError:
+            log.info("history thumbnail save failed", exc_info=True)
+            return ""
+        finally:
+            if tmp is not None:
+                with contextlib.suppress(OSError):
+                    tmp.unlink()
+
+    def thumbnail_data_uri(self, thumb_file: object) -> str:
+        if not isinstance(thumb_file, str) or not self._THUMB_RE.fullmatch(thumb_file):
+            return ""
+        target = self.thumb_dir / thumb_file
+        try:
+            resolved_dir = self.thumb_dir.resolve(strict=False)
+            resolved = target.resolve(strict=True)
+            if resolved.parent != resolved_dir or not target.is_file():
+                return ""
+            if target.stat().st_size > HISTORY_THUMB_MAX_BYTES:
+                return ""
+            raw = target.read_bytes()
+        except (OSError, ValueError):
+            return ""
+        ext = target.suffix.lower().lstrip(".")
+        mime = self._THUMB_MIME.get(ext, "image/jpeg")
+        return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+
+    def delete_thumbnail(self, thumb_file: object) -> None:
+        if not isinstance(thumb_file, str) or not self._THUMB_RE.fullmatch(thumb_file):
+            return
+        try:
+            target = self.thumb_dir / thumb_file
+            if target.resolve(strict=False).parent == self.thumb_dir.resolve(strict=False):
+                target.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def history_sub_badge(quality: str, fmt: str) -> str:
+    if "음성만" in quality:
+        return "MP3 음성만"
+    container = fmt.split()[0] if fmt else "MP4"
+    height = quality.split(" ")[0] if quality else ""
+    return f"{container} · {height}".strip(" ·")
+
+
+def format_bytes(size: int | float) -> str:
+    size = max(0.0, float(size or 0))
+    if size >= 1024 ** 3:
+        return f"{size / 1024 ** 3:.1f} GB"
+    if size >= 1024 ** 2:
+        return f"{size / 1024 ** 2:.1f} MB"
+    if size >= 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{int(size)} B"
+
+
+# ============================================================
 #  UI (pywebview) — 디자인 HTML 을 렌더하고 백엔드에 연결
 # ============================================================
 
@@ -3998,6 +4708,66 @@ def _reveal_in_explorer(path: Path) -> bool:
         return False
 
 
+def fit_window_bounds(saved: object, areas: list[tuple[int, int, int, int]],
+                      minimum: tuple[int, int]) -> tuple[int, int, int, int] | None:
+    """저장한 창 (x, y, 너비, 높이)을 지금 모니터에 맞춘다. 제목줄을 잡을 수 없으면 None."""
+    if (not isinstance(saved, (list, tuple)) or len(saved) != 4
+            or any(isinstance(v, bool) or not isinstance(v, int) or abs(v) > 100_000 for v in saved)):
+        return None
+    x, y, width, height = saved
+    for left, top, area_width, area_height in areas:
+        if (min(x + width, left + area_width) - max(x, left) >= 200
+                and top <= y <= top + area_height - 40):
+            return (x, y, max(minimum[0], min(width, area_width)),
+                    max(minimum[1], min(height, area_height)))
+    return None
+
+
+_SHOW_EVENT = "Local\\SsakSsakKimchiDownloader.Show"
+
+
+def ask_running_app_to_show() -> bool:
+    """사용자가 또 켰을 때 먼저 켠 창을 앞으로 부른다.
+
+    윈도우는 사용자가 방금 직접 켠 프로그램에만 앞으로 나올 권한을 준다. 자동으로 켜진 경우에는
+    권한을 넘길 수 없어 여기서 끝나고, 쓰던 창을 가리지 않는다."""
+    if os.name != "nt":
+        return False
+    import ctypes
+    kernel, user = ctypes.WinDLL("kernel32"), ctypes.WinDLL("user32")
+    kernel.OpenEventW.restype = ctypes.c_void_p
+    if not user.AllowSetForegroundWindow(-1):                    # ASFW_ANY
+        return False
+    event = kernel.OpenEventW(2, False, _SHOW_EVENT)             # EVENT_MODIFY_STATE
+    if not event:
+        return False
+    try:
+        return bool(kernel.SetEvent(ctypes.c_void_p(event)))
+    finally:
+        kernel.CloseHandle(ctypes.c_void_p(event))
+
+
+def watch_show_requests(show: Callable[[], None]) -> None:
+    """두 번째 실행이 보낸 요청을 기다린다(앱이 꺼질 때까지 도는 daemon 스레드)."""
+    if os.name != "nt":
+        return
+    import ctypes
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.CreateEventW.restype = ctypes.c_void_p
+    event = kernel.CreateEventW(None, False, False, _SHOW_EVENT)
+    if not event:
+        return
+
+    def wait() -> None:
+        while kernel.WaitForSingleObject(ctypes.c_void_p(event), 0xFFFFFFFF) == 0:
+            try:
+                show()
+            except Exception:
+                log.warning("could not bring the window forward", exc_info=True)
+
+    threading.Thread(target=wait, name="show-requests", daemon=True).start()
+
+
 class Api:
     """JS(window.pywebview.api)에서 호출하는 백엔드. 모든 사이드이펙트는 여기 격리."""
 
@@ -4030,7 +4800,11 @@ class Api:
         # 분석 결과와 쿠키 사용 여부·감지 최대 화질은 URL별 단기 컨텍스트로 묶는다. 전역 한 칸을
         # 공유하면 동시 분석 A의 쿠키 상태가 다운로드 B에 섞일 수 있다.
         self._analysis_contexts: dict[str, tuple[float, str, str | None, int | None]] = {}
-        self._files: dict[str, str] = {}              # job_id → 최종 파일 경로
+        self._history_store = DownloadHistory()
+        self._history_items, self._history_order = self._history_store.load()
+        self._files: dict[str, str] = {}              # job_id → 대표 최종 파일 경로
+        self._job_files: dict[str, list[str]] = {}    # job_id → 완료한 최종 파일들
+        self._job_dims: dict[str, list[tuple[int, int]]] = {}
         self._job_roots: dict[str, str] = {}          # job_id → 해당 작업 저장 root
         self._active: dict[str, Downloader] = {}      # 동시 진행 중 (job_id → Downloader)
         self._queued: deque[tuple[str, Downloader, DownloadConfig, str]] = deque()
@@ -4045,6 +4819,11 @@ class Api:
         self._shutdown_complete = threading.Event()
         self._cfg["cookie_opt_in"] = self._cfg.get("cookie_opt_in") is True
         self._maxed = False
+        self._window_state: dict | None = None        # 닫을 때의 창 위치 (UI 스레드가 채운다)
+        self._restore_history_runtime()
+        temp_cleanup_cutoff = time.time_ns()
+        self._start_background(
+            "download-temp-cleanup", self._cleanup_orphan_workdirs, temp_cleanup_cutoff)
 
     def _set_window(self, w) -> None:
         """내부 초기화용. '_' 메서드는 pywebview JS API에 노출되지 않는다."""
@@ -4107,6 +4886,212 @@ class Api:
         with self._state_lock:
             return self._cfg.get("cookie_opt_in") is True
 
+    def _cleanup_orphan_workdirs(self, cutoff_ns: int) -> None:
+        """이전 실행이 남긴 고아 다운로드 작업 폴더를 시작 직후 정리한다."""
+        if other_app_running():                 # 다른 창이 받는 중인 폴더일 수 있다
+            return
+        with self._state_lock:
+            roots = {str(self._cfg.get("save_dir", self._default_dir()))}
+            for item in self._history_items.values():
+                raw = item.get("save_root")
+                if isinstance(raw, str) and raw:
+                    roots.add(raw)
+        try:
+            removed = cleanup_download_workdirs(sorted(roots), cutoff_ns)
+            if removed:
+                log.info("removed %d stale download work folders", removed)
+        except Exception:
+            # 정리 실패가 앱 시작을 막아서는 안 된다.
+            log.warning("download work folder cleanup failed", exc_info=True)
+
+    # ---------------- 다운로드 목록 영속화 ----------------
+
+    def _restore_history_runtime(self) -> None:
+        """저장된 목록의 파일 경로와 저장 root 매핑을 함께 복원한다.
+
+        목록만 복원하고 _files/_job_roots를 비우면 재생·폴더 열기가 죽은 버튼이 되므로
+        둘은 반드시 같은 원자적 복원 단계에서 채운다.
+        """
+        with self._state_lock:
+            for job_id in self._history_order:
+                item = self._history_items.get(job_id) or {}
+                files = [str(p) for p in item.get("files") or [] if isinstance(p, str)]
+                if files:
+                    self._job_files[job_id] = files
+                    self._files[job_id] = files[0]
+                elif item.get("path"):
+                    self._job_files[job_id] = [item["path"]]
+                    self._files[job_id] = item["path"]
+                if item.get("save_root"):
+                    self._job_roots[job_id] = item["save_root"]
+                width = int(item.get("width") or 0)
+                height = int(item.get("height") or 0)
+                if width and height:
+                    self._job_dims[job_id] = [(width, height)]
+
+    def _save_history_locked(self) -> bool:
+        """_state_lock 보유 상태에서 목록을 atomic하게 저장한다."""
+        ok = self._history_store.save(self._history_items, self._history_order)
+        if not ok:
+            log.warning("download history could not be saved")
+        return ok
+
+    def _upsert_history_start_locked(self, job_id: str, url: str, title: str,
+                                     quality: str, fmt: str, download_playlist: bool,
+                                     save_root: str, thumb_file: str, status: str) -> None:
+        existing = self._history_items.get(job_id)
+        item = {
+            "id": job_id,
+            "url": sanitize_url_for_history(url),
+            "title": _history_text(title, 500),
+            "sub": history_sub_badge(quality, fmt),
+            "quality": quality,
+            "fmt": fmt,
+            "is_audio": "음성만" in quality,
+            "download_playlist": download_playlist is True,
+            "status": status if status in HISTORY_ACTIVE_STATUSES else "downloading",
+            "status_text": "대기 중" if status == "queued" else "다운로드 준비 중",
+            "error_kind": "",
+            "path": "",
+            "save_root": save_root,
+            "files": [],
+            "file": "",
+            "size_bytes": 0,
+            "width": 0,
+            "height": 0,
+            "warn": False,
+            "thumb_file": thumb_file,
+            "created_at": (existing or {}).get("created_at") or time.time(),
+            "finished_at": 0,
+        }
+        self._history_items[job_id] = item
+        if job_id in self._history_order:
+            self._history_order.remove(job_id)
+        self._history_order.insert(0, job_id)
+        evicted_ids = self._history_order[MAX_HISTORY_ITEMS:]
+        del self._history_order[MAX_HISTORY_ITEMS:]
+        evicted_thumbs = []
+        for evicted_id in evicted_ids:
+            evicted = self._history_items.pop(evicted_id, None)
+            if evicted is not None:
+                evicted_thumbs.append(evicted.get("thumb_file"))
+        self._save_history_locked()
+        for thumb in evicted_thumbs:
+            self._history_store.delete_thumbnail(thumb)
+
+    def _record_history_files_locked(self, job_id: str) -> None:
+        item = self._history_items.get(job_id)
+        if item is None:
+            return
+        files = list(self._job_files.get(job_id) or [])
+        item["files"] = files
+        item["path"] = files[0] if files else ""
+        item["save_root"] = self._job_roots.get(job_id) or item.get("save_root", "")
+        item["file"] = Path(files[0]).name if files else ""
+        size = 0
+        for raw in files:
+            with contextlib.suppress(OSError):
+                size += os.path.getsize(raw)
+        item["size_bytes"] = size
+        dims = (self._job_dims.get(job_id) or [(0, 0)])[0]
+        item["width"], item["height"] = int(dims[0] or 0), int(dims[1] or 0)
+        self._save_history_locked()
+
+    def _finish_history_locked(self, job_id: str, status: str, status_text: str = "",
+                               error_kind: str = "", warn: bool = False) -> None:
+        item = self._history_items.get(job_id)
+        if item is None:
+            return
+        item["status"] = status if status in HISTORY_STATUSES else "error"
+        item["status_text"] = _history_text(status_text, 500)
+        item["error_kind"] = _history_text(error_kind, 80)
+        item["warn"] = warn is True
+        item["finished_at"] = time.time()
+        self._record_history_files_locked(job_id)
+
+    def _remove_history_locked(self, job_id: str) -> None:
+        item = self._history_items.pop(job_id, None)
+        if item is None:
+            return
+        if job_id in self._history_order:
+            self._history_order.remove(job_id)
+        self._save_history_locked()
+        self._history_store.delete_thumbnail(item.get("thumb_file"))
+
+    def _public_history_item(self, item: dict) -> dict:
+        path = str(item.get("path") or "")
+        files = [str(p) for p in item.get("files") or [] if isinstance(p, str)]
+        width = int(item.get("width") or 0)
+        height = int(item.get("height") or 0)
+        size_bytes = int(item.get("size_bytes") or 0)
+        status = str(item.get("status") or "error")
+        candidates = files or ([path] if path else [])
+        file_exists = any(Path(p).is_file() for p in candidates)
+        return {
+            "id": item.get("id"),
+            "url": item.get("url", ""),
+            "title": item.get("title", ""),
+            "sub": item.get("sub", ""),
+            "quality": item.get("quality", ""),
+            "fmt": item.get("fmt", ""),
+            "isAudio": item.get("is_audio") is True,
+            "downloadPlaylist": item.get("download_playlist") is True,
+            "status": status,
+            "statusText": item.get("status_text", ""),
+            "errorKind": item.get("error_kind", ""),
+            "thumb": self._history_store.thumbnail_data_uri(item.get("thumb_file")),
+            "file": item.get("file", ""),
+            "files": [Path(p).name for p in files],
+            "fileCount": len(files),
+            "sizeBytes": size_bytes,
+            "size": format_bytes(size_bytes) if size_bytes else "",
+            "res": f"{width}×{height}" if width and height else "",
+            "warn": item.get("warn") is True,
+            **{key: item.get(key) is True for key in HISTORY_FLAGS},
+            "pct": 100 if status == "done" else 0,
+            "fileExists": file_exists,
+        }
+
+    # ---------------- 업데이트 알림 설정 ----------------
+
+    @staticmethod
+    def _clean_snooze_until(value: object, now: float | None = None) -> float | None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        number = float(value)
+        now = time.time() if now is None else now
+        if not math.isfinite(number) or number <= now:
+            return None
+        if number - now > _UPDATE_MAX_SNOOZE_HORIZON_SECONDS:
+            return None
+        return number
+
+    def _update_alert_prefs(self) -> dict:
+        with self._state_lock:
+            raw = self._cfg.get("update_alerts")
+        if not isinstance(raw, dict):
+            raw = {}
+        skipped = raw.get("skipped_version")
+        if not isinstance(skipped, str) or len(skipped) > 64:
+            skipped = None
+        return {
+            "auto_check_enabled": raw.get("auto_check_enabled") is not False,
+            "snooze_until": self._clean_snooze_until(raw.get("snooze_until")),
+            "skipped_version": skipped,
+        }
+
+    def _update_alert_suppressed(self, latest_version: str) -> bool:
+        prefs = self._update_alert_prefs()
+        return (prefs["snooze_until"] is not None
+                or (prefs["skipped_version"] is not None and prefs["skipped_version"] == latest_version))
+
+    def _write_update_alert_pref(self, **patch) -> bool:
+        with self._state_lock:
+            raw = self._cfg.get("update_alerts")
+            current = dict(raw) if isinstance(raw, dict) else {}
+            current.update(patch)
+        return self._update_settings(update_alerts=current)
+
     def _start_background(self, name: str, target: Callable, *args) -> bool:
         """종료 시 join할 수 있도록 daemon 작업을 공통 registry에 등록한다."""
         def runner() -> None:
@@ -4157,11 +5142,18 @@ class Api:
                 continue
             try:
                 self._launch_worker_locked(next_id, next_dl, next_cfg, next_root)
+                item = self._history_items.get(next_id)
+                if item is not None:
+                    item["status"] = "downloading"
+                    item["status_text"] = "다운로드 준비 중"
+                    self._save_history_locked()
                 log.info("queued download start id=%s url=%s (active=%d, queued=%d)",
                          next_id, safe_url_for_log(next_cfg.url),
                          len(self._active), len(self._queued))
             except RuntimeError as e:
                 log.exception("queued download worker start failed")
+                self._finish_history_locked(
+                    next_id, "error", f"다운로드 작업을 시작하지 못했습니다: {e}", "unknown")
                 self._js_call("dlError", next_id,
                               f"다운로드 작업을 시작하지 못했습니다: {e}")
 
@@ -4183,22 +5175,32 @@ class Api:
 
     def _safe_job_file(self, job_id: str) -> Path | None:
         with self._state_lock:
-            raw_path = self._files.get(job_id)
+            candidates = []
+            primary = self._files.get(job_id)
+            if primary:
+                candidates.append(primary)
+            candidates.extend(getattr(self, "_job_files", {}).get(job_id) or [])
             raw_root = self._job_roots.get(job_id)
-        if not raw_path or not raw_root:
+        if not candidates or not raw_root:
             return None
-        try:
-            original = Path(raw_path)
-            if original.is_symlink():
-                return None
-            path = original.resolve(strict=True)
-            root = Path(raw_root).resolve(strict=True)
-            path.relative_to(root)
-            if not path.is_file() or path.suffix.lower() not in MEDIA_EXTENSIONS:
-                return None
-            return path
-        except (OSError, ValueError):
-            return None
+        seen: set[str] = set()
+        for raw_path in candidates:
+            try:
+                key = os.path.normcase(os.path.abspath(raw_path))
+                if key in seen:
+                    continue
+                seen.add(key)
+                original = Path(raw_path)
+                if original.is_symlink():
+                    continue
+                path = original.resolve(strict=True)
+                root = Path(raw_root).resolve(strict=True)
+                path.relative_to(root)
+                if path.is_file() and path.suffix.lower() in MEDIA_EXTENSIONS:
+                    return path
+            except (OSError, ValueError):
+                continue
+        return None
 
     def _shutdown(self, timeout: float = SHUTDOWN_TIMEOUT_SECONDS) -> None:
         """신규 작업을 닫고 다운로드를 취소한 뒤 bounded join한다 (idempotent)."""
@@ -4214,6 +5216,18 @@ class Api:
                 already_closing = False
                 queued = list(self._queued)
                 self._queued.clear()
+                interrupted_ids = [qid for qid, _qdl, _qcfg, _qroot in queued]
+                interrupted_ids.extend(self._active.keys())
+                changed = False
+                for interrupted_id in interrupted_ids:
+                    item = self._history_items.get(interrupted_id)
+                    if item is not None and item.get("status") in HISTORY_ACTIVE_STATUSES:
+                        item["status"] = "interrupted"
+                        item["status_text"] = "앱이 종료되어 중단되었습니다"
+                        item["finished_at"] = time.time()
+                        changed = True
+                if changed:
+                    self._save_history_locked()
                 for qid, _qdl, _qcfg, _qroot in queued:
                     if qid not in self._files:
                         self._job_roots.pop(qid, None)
@@ -4319,6 +5333,10 @@ class Api:
         self._ui_ready.set()
         with self._state_lock:
             cfg = dict(self._cfg)
+            ordered = [dict(self._history_items[job_id])
+                       for job_id in self._history_order
+                       if job_id in self._history_items]
+            update_prefs = self._update_alert_prefs()
         return {
             "app_title": APP_TITLE,
             "version": APP_VERSION,
@@ -4329,6 +5347,11 @@ class Api:
             "quality": cfg.get("quality", "1080p (FHD)"),
             "format": cfg.get("format", FORMAT_TABLE[0][0]),
             "cookie_opt_in": cfg.get("cookie_opt_in") is True,
+            "smart_mode": cfg.get("smart_mode") is True,
+            "update_auto_check": update_prefs["auto_check_enabled"],
+            "update_snooze_until": update_prefs["snooze_until"] or 0,
+            "update_skipped_version": update_prefs["skipped_version"] or "",
+            "history": [self._public_history_item(item) for item in ordered],
             "qualities": [lbl for lbl, _ in QUALITY_TABLE],
             "formats": [lbl for lbl, _ in FORMAT_TABLE],
             "hint": "영상 주소를 복사한 뒤 '링크 붙여넣기'를 누르면 화질·포맷 선택 팝업이 뜹니다.",
@@ -4336,6 +5359,34 @@ class Api:
 
     def accept_tos(self) -> None:
         self._update_settings(tos_accepted=TOS_VERSION)
+
+    def set_smart_mode(self, enabled: bool) -> dict:
+        if not isinstance(enabled, bool):
+            return {"ok": False, "error": "스마트 모드 설정 값이 올바르지 않습니다"}
+        if not self._update_settings(smart_mode=enabled):
+            return {"ok": False, "error": "설정을 저장하지 못했습니다"}
+        return {"ok": True, "enabled": enabled}
+
+    def set_update_auto_check(self, enabled: bool) -> dict:
+        if not isinstance(enabled, bool):
+            return {"ok": False, "error": "업데이트 확인 설정 값이 올바르지 않습니다"}
+        if not self._write_update_alert_pref(auto_check_enabled=enabled):
+            return {"ok": False, "error": "설정을 저장하지 못했습니다"}
+        return {"ok": True, "enabled": enabled}
+
+    def snooze_update(self) -> dict:
+        until = time.time() + UPDATE_SNOOZE_DAYS * 86400.0
+        if not self._write_update_alert_pref(snooze_until=until):
+            return {"ok": False, "error": "설정을 저장하지 못했습니다"}
+        return {"ok": True, "snooze_until": until}
+
+    def skip_update_version(self, version: str) -> dict:
+        if not isinstance(version, str) or not _RELEASE_VERSION_RE.fullmatch(version.strip()):
+            return {"ok": False, "error": "건너뛸 버전 값이 올바르지 않습니다"}
+        version = version.strip()
+        if not self._write_update_alert_pref(skipped_version=version):
+            return {"ok": False, "error": "설정을 저장하지 못했습니다"}
+        return {"ok": True, "skipped_version": version}
 
     def set_cookie_opt_in(self, enabled: bool) -> dict:
         if not isinstance(enabled, bool):
@@ -4420,18 +5471,27 @@ class Api:
             "ok": True, "url": url, "analysis_id": analysis_id,
             "title": result.title, "meta": result.meta,
             "thumbnail": result.thumbnail, "qualities": qs, "quality": default_q,
+            "is_playlist": result.is_playlist,
+            "playlist_count": result.playlist_count,
+            "playlist_mixed": result.playlist_mixed,
             "save_short": self._save_short(),
         }
 
     def start_download(self, job_id: str, url: str, quality: str, fmt: str,
-                       analysis_id: str = "") -> dict:
-        result = self._start_download(job_id, url, quality, fmt, analysis_id)
+                       analysis_id: str = "", download_playlist: bool = False,
+                       persist_choice: bool = False, title: str = "",
+                       thumbnail: str = "") -> dict:
+        result = self._start_download(
+            job_id, url, quality, fmt, analysis_id,
+            download_playlist, persist_choice, title, thumbnail)
         if not result["ok"]:
             result.setdefault("error_kind", classify_error(result["error"]))
         return result
 
     def _start_download(self, job_id: str, url: str, quality: str, fmt: str,
-                        analysis_id: str) -> dict:
+                        analysis_id: str, download_playlist: bool = False,
+                        persist_choice: bool = False, title: str = "",
+                        thumbnail: str = "") -> dict:
         if not self._valid_job_id(job_id):
             return {"ok": False, "error": "잘못된 작업 식별자입니다"}
         if not isinstance(url, str):
@@ -4445,6 +5505,10 @@ class Api:
             return {"ok": False, "error": "지원하지 않는 화질 선택입니다"}
         if not self._valid_choice(fmt, FORMAT_TABLE):
             return {"ok": False, "error": "지원하지 않는 파일 형식입니다"}
+        if not isinstance(download_playlist, bool) or not isinstance(persist_choice, bool):
+            return {"ok": False, "error": "다운로드 선택 값이 올바르지 않습니다"}
+        if not isinstance(title, str) or not isinstance(thumbnail, str):
+            return {"ok": False, "error": "다운로드 정보가 올바르지 않습니다"}
         with self._state_lock:
             if self._closing or self._updating:
                 return {"ok": False, "error": "앱을 종료하는 중입니다"}
@@ -4472,7 +5536,9 @@ class Api:
             return {"ok": False, "error": "분석 정보가 만료되었습니다. 링크를 다시 분석해 주세요"}
         if not self._cookie_opted_in():
             cookie_browser = None
-        if not self._update_settings(quality=quality, format=fmt):
+        # 스마트 모드나 자동 보정값이 다음 실행의 기본값을 덮어쓰지 않도록
+        # 사용자가 팝업에서 직접 선택을 바꿨을 때만 영구 설정에 저장한다.
+        if persist_choice and not self._update_settings(quality=quality, format=fmt):
             return {"ok": False, "error": "설정을 저장하지 못했습니다"}
 
         height = dict(QUALITY_TABLE).get(quality)
@@ -4490,6 +5556,7 @@ class Api:
             use_playwright=False,
             target_height=None if is_audio else height,
             expected_height=expected_height,
+            download_playlist=download_playlist,
         )
         dl = Downloader(
             on_progress=lambda d, j=job_id: self._on_progress(j, d),
@@ -4498,18 +5565,25 @@ class Api:
                 self._on_item_done(j, vid, fp, dims),
             on_status=lambda t, j=job_id: self._on_status(j, t),
         )
+        thumb_file = self._history_store.save_thumbnail(job_id, thumbnail)
         queued = False
         with self._state_lock:
             if self._closing or self._updating:
+                self._history_store.delete_thumbnail(thumb_file)
                 return {"ok": False, "error": "앱을 종료하는 중입니다"}
             if (job_id in self._active or job_id in self._files
                     or any(q[0] == job_id for q in self._queued)):
+                self._history_store.delete_thumbnail(thumb_file)
                 return {"ok": False, "error": "이미 사용 중인 작업 식별자입니다"}
             if len(self._active) >= MAX_ACTIVE_DOWNLOADS:
                 if len(self._queued) >= 200:
+                    self._history_store.delete_thumbnail(thumb_file)
                     return {"ok": False, "error": "대기 중인 작업이 너무 많습니다"}
                 self._queued.append((job_id, dl, cfg, str(save_dir)))
                 self._job_roots[job_id] = str(save_dir)
+                self._upsert_history_start_locked(
+                    job_id, url, title, quality, fmt, download_playlist,
+                    str(save_dir), thumb_file, "queued")
                 queued = True
                 active_count = len(self._active)
                 queued_count = len(self._queued)
@@ -4518,10 +5592,14 @@ class Api:
                 try:
                     self._launch_worker_locked(job_id, dl, cfg, str(save_dir))
                 except RuntimeError as e:
+                    self._history_store.delete_thumbnail(thumb_file)
                     if not self._active and not self._queued:
                         self._js("setBusy(false)")
                     log.exception("download worker start failed")
                     return {"ok": False, "error": f"다운로드 작업을 시작하지 못했습니다: {e}"}
+                self._upsert_history_start_locked(
+                    job_id, url, title, quality, fmt, download_playlist,
+                    str(save_dir), thumb_file, "downloading")
                 active_count = len(self._active)
                 queued_count = len(self._queued)
                 self._js("setBusy(true)")
@@ -4566,7 +5644,10 @@ class Api:
                 self._queued.remove(item)
                 item[1].cancel()
             self._files.pop(job_id, None)
+            self._job_files.pop(job_id, None)
+            self._job_dims.pop(job_id, None)
             self._job_roots.pop(job_id, None)
+            self._remove_history_locked(job_id)
             no_active = not self._active and not self._queued
         if no_active:
             self._js("setBusy(false)")
@@ -4591,14 +5672,15 @@ class Api:
             return None
         return d
 
-    def check_updates(self) -> bool:
+    def check_updates(self) -> dict:
         """설정 창 '업데이트 확인' 버튼용 수동 체크.
 
-        새 버전이 발견되면 _check_for_updates 가 updateAvailable 팝업을 띄우고
-        True 를 돌려준다. 소스 실행은 서명된 설치본을 덮어쓸 수 없어 건너뛴다."""
+        수동 체크는 미루기/건너뛰기와 무관하게 항상 네트워크 확인을 하고,
+        새 버전·최신 상태·오류를 항상 호출자에게 알린다."""
         if not getattr(sys, "frozen", False):
-            return False
-        return self._check_for_updates()
+            return {"ok": False, "kind": "unsupported",
+                    "error": "개발용 실행에서는 자동 설치 업데이트를 확인하지 않습니다"}
+        return self._check_for_updates(manual=True)
 
     def open_folder(self) -> None:
         with self._state_lock:
@@ -4613,33 +5695,48 @@ class Api:
         except (OSError, AttributeError):
             log.exception("open folder failed")
 
-    def open_item(self, job_id: str) -> None:
+    def open_item(self, job_id: str) -> dict:
+        """파일을 탐색기에서 보여준다. 파일이 없으면 현재 기본 폴더가 아니라
+        그 작업이 저장됐던 폴더를 열고, 그것도 없으면 실패를 알린다."""
         if not self._valid_job_id(job_id):
-            return
+            return {"ok": False, "error": "잘못된 작업 식별자입니다"}
         path = self._safe_job_file(job_id)
-        if path is None:
-            self.open_folder()
-            return
-        if _reveal_in_explorer(path):
-            return
-        try:
-            if path.parent.is_dir():
-                os.startfile(str(path.parent))  # type: ignore[attr-defined]  # noqa: S606
-                return
-        except (OSError, AttributeError):
-            pass
-        self.open_folder()
+        if path is not None:
+            if _reveal_in_explorer(path):
+                return {"ok": True, "opened": "file"}
+            try:
+                if path.parent.is_dir():
+                    os.startfile(str(path.parent))  # type: ignore[attr-defined]  # noqa: S606
+                    return {"ok": True, "opened": "folder"}
+            except (OSError, AttributeError):
+                pass
+        with self._state_lock:
+            raw_root = self._job_roots.get(job_id)
+        if raw_root:
+            try:
+                root = Path(raw_root).resolve(strict=True)
+                if root.is_dir():
+                    os.startfile(str(root))  # type: ignore[attr-defined]  # noqa: S606
+                    return {"ok": True, "opened": "folder", "missing": True,
+                            "error": "파일이 없어 저장 폴더를 열었습니다"}
+            except (OSError, AttributeError):
+                pass
+        return {"ok": False, "missing": True,
+                "error": "저장된 파일이나 폴더를 찾을 수 없습니다"}
 
-    def play_item(self, job_id: str) -> None:
+    def play_item(self, job_id: str) -> dict:
         if not self._valid_job_id(job_id):
-            return
+            return {"ok": False, "error": "잘못된 작업 식별자입니다"}
         path = self._safe_job_file(job_id)
         if path is None:
-            return
+            return {"ok": False, "missing": True,
+                    "error": "파일을 찾을 수 없습니다. 이동 또는 삭제되었을 수 있습니다"}
         try:
             os.startfile(str(path))  # type: ignore[attr-defined]  # noqa: S606
+            return {"ok": True}
         except (OSError, AttributeError):
             log.info("media open failed: %s", path.name)
+            return {"ok": False, "error": "파일을 열 수 있는 프로그램을 찾지 못했습니다"}
 
     def open_url(self, url: str) -> None:
         safe_open_url(url)
@@ -4705,12 +5802,58 @@ class Api:
 
         창(UI) 스레드에서 불린다. _state_lock 을 쥔 다른 스레드가 evaluate_js 로
         이 스레드를 기다릴 수 있으므로 여기서는 잠금도 evaluate_js 도 쓰지 않는다."""
+        self._remember_window()
         if self._closing or not self._ui_ready.is_set():
             return None
         if not self._active and not self._queued:
             return None
         threading.Thread(target=self.win_close, name="close-confirm", daemon=True).start()
         return False
+
+    def _remember_window(self) -> None:
+        with contextlib.suppress(Exception):
+            form = self._window.native
+            state = str(form.WindowState)
+            box = form.Bounds if state == "Normal" else form.RestoreBounds
+            self._window_state = {
+                "bounds": [int(v) for v in (box.X, box.Y, box.Width, box.Height)],
+                "maximized": state == "Maximized" or (state == "Minimized" and self._maxed)}
+
+    def _save_window(self) -> None:
+        """창이 닫힌 뒤 마지막 위치를 저장한다."""
+        if self._window_state and self._window_state != self._cfg.get("window"):
+            self._update_settings(window=self._window_state)
+
+    def _restore_window(self) -> None:
+        """창을 보이기 직전(UI 스레드)에 지난번 크기와 위치로 맞춘다."""
+        saved = self._cfg.get("window")
+        if not isinstance(saved, dict):
+            return
+        from System.Drawing import Rectangle  # type: ignore[import-not-found]
+        from System.Windows import Forms  # type: ignore[import-not-found]
+        form = self._window.native
+        areas = [(a.X, a.Y, a.Width, a.Height)
+                 for a in (screen.WorkingArea for screen in Forms.Screen.AllScreens)]
+        bounds = fit_window_bounds(saved.get("bounds"), areas,
+                                   (form.MinimumSize.Width, form.MinimumSize.Height))
+        if bounds is None:
+            return
+        form.StartPosition = Forms.FormStartPosition.Manual
+        form.Bounds = Rectangle(*bounds)
+        if saved.get("maximized") is True:
+            form.WindowState = Forms.FormWindowState.Maximized
+            self._maxed = True
+
+    def _bring_to_front(self) -> None:
+        if self._closing or self._window is None:
+            return
+        import ctypes
+        from ctypes import wintypes
+        user = ctypes.WinDLL("user32")
+        hwnd = wintypes.HWND(self._window.native.Handle.ToInt64())
+        if user.IsIconic(hwnd):
+            user.ShowWindow(hwnd, 9)                             # SW_RESTORE
+        user.SetForegroundWindow(hwnd)
 
     def exit_confirmed(self) -> None:
         self._shutdown()
@@ -4748,71 +5891,119 @@ class Api:
                       filepath: str | None = None,
                       dims: tuple[int, int] | None = None) -> None:
         # postprocessor 훅은 항목마다 여러 번 호출되고 경로도 아직 작업 폴더를
-        # 가리킨다. 실제 저장 확정 후 _harvest가 item_id=""로 보낸 콜백만 UI
-        # 완료와 재생 경로에 반영한다.
+        # 가리킨다. 실제 저장 확정 후 Downloader가 item_id=""로 보낸 콜백만
+        # 파일 경로·목록 저장에 반영한다. 화면의 완료 표시는 _on_done에서 한 번만 한다.
         if item_id or not self._valid_job_id(jid):
             return
-        if filepath:
-            with self._state_lock:
-                self._files[jid] = filepath
+        if not filepath:
+            return
+        with self._state_lock:
+            files = self._job_files.setdefault(jid, [])
+            key = os.path.normcase(os.path.abspath(filepath))
+            existing = {os.path.normcase(os.path.abspath(p)) for p in files}
+            if key not in existing:
+                files.append(filepath)
+            if jid not in self._files:
+                self._files[jid] = files[0] if files else filepath
+            if dims and isinstance(dims, tuple) and len(dims) == 2:
+                self._job_dims.setdefault(jid, []).append((int(dims[0]), int(dims[1])))
             if self._safe_job_file(jid) is None:
-                with self._state_lock:
-                    self._files.pop(jid, None)
+                self._files.pop(jid, None)
+                if filepath in files:
+                    files.remove(filepath)
                 log.warning("unsafe completed media path rejected")
-        with self._state_lock:
-            fp = self._files.get(jid, "")
-        size = ""
-        try:
-            if fp:
-                size = f"{Path(fp).stat().st_size / 1048576:.1f} MB"
-        except OSError:
-            pass
-        fname = Path(fp).name if fp else ""
-        # 실제 저장 해상도를 함께 보낸다 — 선택 화질보다 낮게 나오면 UI가
-        # '요청 화질보다 낮음'을 표시해 조용한 저화질 폴백이 없게 한다.
-        with self._state_lock:
-            dl = self._active.get(jid)
-        target = (
-            getattr(dl, "_expected_height", None)
-            if dl is not None and getattr(dl, "_expected_height", None) is not None
-            else (getattr(dl, "_target_height", None) if dl is not None else None)
-        )
-        res = ""
-        warn = False
-        if dims:
-            res = f"{dims[0]}×{dims[1]}"
-            warn = isinstance(target, int) and target > 0 and min(dims) < target
-            if warn:
-                log.warning("선택 %sp 대비 낮은 화질로 저장됨: %s (%sx%s)",
-                            target, fname, dims[0], dims[1])
-        self._js_call("dlDone", jid, {
-            "size": size, "file": fname, "res": res, "warn": warn,
-            "compat_failed": bool(getattr(dl, "compat_failed", False)),
-            "damaged": bool(getattr(dl, "damaged", False)),
-            "without_ffmpeg": bool(getattr(dl, "without_ffmpeg", False))})
+                return
+            self._record_history_files_locked(jid)
 
     def _on_done(self, jid: str, ok: bool, err: str | None) -> None:
         if not self._valid_job_id(jid):
             return
+        js_call: tuple | None = None
         with self._state_lock:
-            has_file = jid in self._files
-        if ok and not has_file:
-            # 성공은 _harvest가 검증된 최종 파일 경로를 등록한 뒤에만 표시한다.
-            # 경로 경계 검증 또는 callback이 실패했다면 빈 성공 항목으로 오보고하지 않는다.
-            log.error("download committed without a safe final media path: %s", jid)
-            self._js_call("dlError", jid, "완료 파일 경로를 안전하게 확인하지 못했습니다")
-        elif not ok and err == DOWNLOAD_CANCELLED:
-            self._js_call("dlCancelled", jid)
-        elif not ok:
-            msg = redact_urls_in_text((err or "실패").splitlines()[-1])[:300]
-            with self._state_lock:
-                dl = self._active.get(jid)
-            kind = getattr(dl, "error_kind", None) or classify_error(err)
-            if kind == "ffmpeg" and self._ffmpeg_dir is None:
-                msg += " " + self._ffmpeg_status[0]
-            self._js_call("dlError", jid, msg, kind)
+            files = list(self._job_files.get(jid) or [])
+            if not files and jid in self._files:
+                files = [self._files[jid]]
+            has_file = bool(files)
+            dl = self._active.get(jid)
+            item = self._history_items.get(jid)
+            target = (
+                getattr(dl, "_expected_height", None)
+                if dl is not None and getattr(dl, "_expected_height", None) is not None
+                else (getattr(dl, "_target_height", None) if dl is not None else None)
+            )
+            if ok and has_file:
+                dims_list = list(self._job_dims.get(jid) or [])
+                dims = dims_list[0] if dims_list else None
+                warn = any(
+                    isinstance(target, int) and target > 0 and min(pair) < target
+                    for pair in dims_list
+                )
+                size_bytes = 0
+                for raw in files:
+                    with contextlib.suppress(OSError):
+                        size_bytes += os.path.getsize(raw)
+                fname = Path(files[0]).name if files else ""
+                if warn:
+                    log.warning("선택 %sp 대비 낮은 화질로 저장됨: %s", target, fname)
+                summary = str(err or "").strip()[:300]
+                status_text = summary or "완료"
+                # 손상·변환 실패·FFmpeg 없이 저장은 다시 켠 뒤에도 같은 문구로 보여야 한다.
+                flags = {key: bool(getattr(dl, key, False)) for key in HISTORY_FLAGS}
+                if item is not None:
+                    item.update(flags)
+                self._finish_history_locked(
+                    jid, "done", status_text, "", warn)
+                js_call = ("dlDone", jid, {
+                    "size": format_bytes(size_bytes) if size_bytes else "",
+                    "sizeBytes": size_bytes,
+                    "file": fname,
+                    "files": [Path(p).name for p in files],
+                    "fileCount": len(files),
+                    "res": f"{dims[0]}×{dims[1]}" if dims else "",
+                    "warn": warn,
+                    "summary": summary,
+                    **flags,
+                })
+            elif ok:
+                # 성공은 검증된 최종 파일 경로가 있을 때만 표시한다.
+                log.error("download committed without a safe final media path: %s", jid)
+                msg = "완료 파일 경로를 안전하게 확인하지 못했습니다"
+                self._finish_history_locked(jid, "error", msg, "output")
+                js_call = ("dlError", jid, msg, "output")
+            elif err == DOWNLOAD_CANCELLED:
+                # 정상 종료 확인으로 취소된 작업은 다시 켰을 때 '중단됨'으로 보여야 한다.
+                # 종료 과정에서 이미 interrupted로 저장했다면 뒤늦은 cancelled로 덮지 않는다.
+                if not (self._closing and item is not None and item.get("status") == "interrupted"):
+                    self._finish_history_locked(jid, "cancelled", "취소되었습니다", "cancelled")
+                js_call = ("dlCancelled", jid)
+            else:
+                msg = redact_urls_in_text((err or "실패").splitlines()[-1])[:300]
+                kind = getattr(dl, "error_kind", None) or classify_error(err)
+                if kind == "ffmpeg" and self._ffmpeg_dir is None:
+                    msg += " " + self._ffmpeg_status[0]
+                self._finish_history_locked(jid, "error", msg, kind)
+                js_call = ("dlError", jid, msg, kind)
+        if js_call is not None:
+            self._js_call(*js_call)
 
     # ---------------- 백그라운드 (시작 후) ----------------
+
+    def _start_ffmpeg_install(self) -> bool:
+        """ffmpeg 설치 작업이 하나만 돌도록 시작한다. 이미 있거나 진행 중이면 False."""
+        with self._state_lock:
+            if self._ffmpeg_dir is not None or self._ffmpeg_installing or self._closing:
+                return False
+            self._ffmpeg_installing = True
+        try:
+            started = self._start_background("ffmpeg-installer", self._install_ffmpeg)
+            if not started:
+                with self._state_lock:
+                    self._ffmpeg_installing = False
+            return started
+        except RuntimeError:
+            with self._state_lock:
+                self._ffmpeg_installing = False
+            return False
 
     def _post_init(self) -> None:
         """WebView 시작 콜백. 종료 시 추적할 background 작업만 시작한다."""
@@ -4831,20 +6022,32 @@ class Api:
         if self._stop_updates.wait(0.8):
             return
         while not self._stop_updates.is_set():
-            self._check_for_updates()
+            # 이 앱의 원격 메타데이터는 killswitch를 신뢰된 입력으로 제공하지 않는다.
+            # 따라서 자동 확인을 끄면 안전 확인용 예외 없이 업데이트 서버에 접속하지 않는다.
+            with self._state_lock:
+                auto_enabled = self._update_alert_prefs()["auto_check_enabled"]
+            if auto_enabled:
+                self._check_for_updates(manual=False)
             if self._stop_updates.wait(publisher_update.CHECK_SECONDS):
                 return
 
-    def _check_for_updates(self) -> bool:
-        """시작 직후 및 주기적으로 새 버전을 확인해 업데이트 팝업·배너를 띄운다."""
+    def _check_for_updates(self, manual: bool = False) -> dict:
+        """새 버전을 확인해 업데이트 팝업·배너를 띄운다.
+
+        자동 확인만 7일 미루기/버전 건너뛰기를 적용한다. 수동 확인은 사용자가
+        결과를 요청한 것이므로 항상 팝업 또는 최신/오류 상태를 돌려준다.
+        어떤 경로도 사용자의 '지금 업데이트' 클릭 없이 설치를 시작하지 않는다.
+        """
         with self._state_lock:
             killed = self._cfg.get("killed") is True
             updating = self._updating or self._closing
         if killed:
             self._update_settings(killed=False, killed_message="")
         if updating:
-            return False
+            return {"ok": False, "kind": "busy", "shown": False,
+                    "error": "다른 업데이트 또는 종료 작업이 진행 중입니다"}
 
+        publisher_failed = ""
         try:
             release = self._publisher.check()
             if release is not None:
@@ -4852,22 +6055,49 @@ class Api:
                     f"https://github.com/{GITHUB_RELEASE_REPO}"
                     f"/releases/tag/v{release.version}"
                 )
+                notes = ""
+                # signed manifest는 무결성 검증용 최소 필드만 갖고 있으므로
+                # 화면에 보여줄 변경 내용은 unsigned fallback 메타데이터에서만 읽는다.
+                notice = self._updater.fetch_decision()
+                if (notice is not None and notice.kind == "new_version"
+                        and notice.latest_version == release.version):
+                    notes = notice.release_notes[:500]
                 with self._state_lock:
                     self._pending_publisher_release = release
-                self._js_call("updateAvailable", release.version,
-                              release_url, "", False)
-                return True
-        except Exception:
+                suppressed = self._update_alert_suppressed(release.version)
+                shown = manual or not suppressed
+                if shown:
+                    self._js_call("updateAvailable", release.version,
+                                  release_url, notes, False)
+                return {"ok": True, "kind": "new_version", "shown": shown,
+                        "version": release.version, "url": release_url,
+                        "release_notes": notes, "suppressed": suppressed}
+        except Exception as exc:
+            publisher_failed = str(exc)
             log.exception("publisher update check failed; checking fallback notice")
 
         decision = self._updater.fetch_decision()
-        if decision is None or decision.kind != "new_version":
-            return False
-        with self._state_lock:
-            self._pending_update = decision
-        self._js_call("updateAvailable", decision.latest_version,
-                      decision.download_url or "", "", False)
-        return True
+        if decision is not None and decision.kind == "new_version":
+            notes = decision.release_notes[:500]
+            with self._state_lock:
+                self._pending_update = decision
+            suppressed = self._update_alert_suppressed(decision.latest_version)
+            shown = manual or not suppressed
+            if shown:
+                self._js_call("updateAvailable", decision.latest_version,
+                              decision.download_url or "", notes, False)
+            return {"ok": True, "kind": "new_version", "shown": shown,
+                    "version": decision.latest_version,
+                    "url": decision.download_url or "",
+                    "release_notes": notes, "suppressed": suppressed}
+        if decision is not None and decision.kind == "error":
+            return {"ok": False, "kind": "error", "shown": False,
+                    "error": decision.message or "업데이트 정보를 확인하지 못했습니다"}
+        if publisher_failed:
+            return {"ok": False, "kind": "error", "shown": False,
+                    "error": f"업데이트 서버에 연결하지 못했습니다: {publisher_failed}"}
+        return {"ok": True, "kind": "uptodate", "shown": False,
+                "version": APP_VERSION}
 
     def _kill_and_update(self) -> None:
         self._check_for_updates()
@@ -5054,6 +6284,7 @@ def main() -> None:
         return
     instance = publisher_update.single_instance()
     if instance is None:
+        ask_running_app_to_show()
         return
     log_file = setup_logging()
     log.info("starting %s v%s (pywebview), log=%s", APP_TITLE, APP_VERSION, log_file)
@@ -5082,7 +6313,9 @@ def main() -> None:
         background_color="#ffffff",
     )
     api._set_window(window)
+    window.events.before_show += api._restore_window
     window.events.closing += api._on_window_closing
+    watch_show_requests(api._bring_to_front)
     window.events.loaded += lambda: log.info("WebView UI ready")
     try:
         icon_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
@@ -5094,6 +6327,7 @@ def main() -> None:
         if engine_updater is not None:
             engine_updater.cancel()
         api._shutdown()
+        api._save_window()
         if (engine_thread is not None and engine_thread.is_alive()
                 and engine_thread is not threading.current_thread()):
             engine_thread.join(timeout=5)
