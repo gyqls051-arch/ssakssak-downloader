@@ -8,7 +8,11 @@ UI 계층(pywebview/web_ui)은 제외하고, UI 비의존 서비스 계층과 �
 from __future__ import annotations
 
 import hashlib
+import http.server
 import json
+import socket
+import threading
+import types
 import zipfile
 
 import pytest
@@ -176,9 +180,18 @@ def test_configure_output_audio():
 
 def test_configure_output_minimal_no_extras():
     o = _opts_for(embed_metadata=False, container="mkv")
-    assert o["postprocessors"] == []
+    assert o["postprocessors"] == [
+        {"key": "FFmpegVideoRemuxer", "preferedformat": "mkv"}]
     assert o["merge_output_format"] == "mkv"
     assert "writethumbnail" not in o
+
+
+def test_configure_output_mkv_remuxes_single_file_inputs_before_metadata():
+    """MKV를 골랐으면 mp4/webm 단일 파일 소스도 실제 .mkv로 저장해야 한다."""
+    o = _opts_for(embed_metadata=True, container="mkv")
+    assert [p["key"] for p in o["postprocessors"]] == [
+        "FFmpegVideoRemuxer", "FFmpegMetadata", "EmbedThumbnail"]
+    assert o["postprocessors"][0]["preferedformat"] == "mkv"
 
 
 # ----------------------------- 취소 / 훅 -----------------------------
@@ -1019,7 +1032,12 @@ def test_start_download_queues_beyond_max_active_and_drains(monkeypatch, tmp_pat
     api._cfg = {"save_dir": str(tmp_path / "out"), "cookie_opt_in": False}
     api._ffmpeg_dir = str(tmp_path)
     api._analysis_contexts = {}
+    api._history_store = main.DownloadHistory(tmp_path / "history.json", tmp_path / "thumbs")
+    api._history_items = {}
+    api._history_order = []
     api._files = {}
+    api._job_files = {}
+    api._job_dims = {}
     api._job_roots = {}
     api._active = {}
     api._queued = main.deque()
@@ -1436,6 +1454,38 @@ def test_mkv_with_a_cover_is_saved_without_ffprobe(monkeypatch, tmp_path):
     assert (out / "clip.mkv").read_bytes() == b"tagged video" and len(ffmpeg_runs) == 1
 
 
+def test_single_mp4_input_is_saved_as_mkv_when_mkv_selected(monkeypatch, tmp_path):
+    """merge_output_format만으로는 바뀌지 않는 단일 mp4 소스도 MKV 선택 시 .mkv가 된다."""
+    from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
+    tools, out = tmp_path / "bin", tmp_path / "out"
+    tools.mkdir()
+    (tools / "ffmpeg.exe").write_bytes(b"MZ")
+
+    def fake_ffmpeg(self, inputs, outputs, **kw):
+        src = main.Path(inputs[0][0])
+        dst = main.Path(outputs[0][0])
+        dst.write_bytes(src.read_bytes() if src.exists() else b"media")
+
+    def download(self, urls):
+        home = main.Path(self.params["paths"]["home"])
+        (home / "clip.mp4").write_bytes(b"mp4 video")
+        self.post_process(str(home / "clip.mp4"), {
+            "id": "v", "title": "clip", "ext": "mp4", "url": urls[0],
+            "width": 640, "height": 360,
+        })
+
+    monkeypatch.setattr(FFmpegPostProcessor, "real_run_ffmpeg", fake_ffmpeg)
+    monkeypatch.setattr(main.yt_dlp.YoutubeDL, "download", download)
+    monkeypatch.setattr(Downloader, "_try_stage2", lambda self, c, b: False)
+    done = []
+    Downloader(on_progress=lambda d: None, on_done=lambda ok, e: done.append((ok, e))).run(
+        DownloadConfig(url="https://example.com/v", out_dir=str(out), format_str="best",
+                       is_audio_only=False, container="mkv", ffmpeg_dir=str(tools)))
+    assert done == [(True, None)]
+    assert [p.name for p in out.iterdir()] == ["clip.mkv"]
+    assert (out / "clip.mkv").read_bytes() == b"mp4 video"
+
+
 @pytest.mark.parametrize("ext, ffprobe, embedded", [
     ("mkv", False, False), ("mkv", True, True), ("mp4", False, True), ("mp3", False, True)])
 def test_only_mkv_without_ffprobe_skips_the_cover(monkeypatch, ext, ffprobe, embedded):
@@ -1467,3 +1517,511 @@ def test_bundle_search_ignores_a_relative_meipass(monkeypatch, tmp_path):
     bundle(app / "unpacked")
     monkeypatch.setattr(main.sys, "_MEIPASS", str(app / "unpacked"))
     assert main.potprovider_dir() == app / "unpacked/potprovider"
+
+
+# ------------------- 다운로드 목록 영속화 -------------------
+
+_TINY_PNG_DATA_URI = (
+    "data:image/png;base64,"
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+)
+
+
+def test_history_sanitizes_url_credentials_tokens_and_fragments():
+    raw = ("https://user:secret@Example.COM:443/watch?"
+           "v=abc&list=PL123&token=tok&utm_source=x&si=track#frag")
+    assert main.sanitize_url_for_history(raw) == "https://example.com/watch?v=abc&list=PL123"
+    assert main.sanitize_url_for_history("javascript:alert(1)") == ""
+    assert main.sanitize_url_for_history("https://example.com/watch?password=x&v=a") \
+        == "https://example.com/watch?v=a"
+
+
+def test_history_restore_rebuilds_runtime_file_mappings(api, tmp_path):
+    out = tmp_path / "out"
+    out.mkdir(exist_ok=True)
+    media = out / "완료 영상.mp4"
+    media.write_bytes(b"complete")
+    job = _job(90)
+    thumb_file = api._history_store.save_thumbnail(job, _TINY_PNG_DATA_URI)
+    assert thumb_file
+
+    with api._state_lock:
+        api._files[job] = str(media)
+        api._job_files[job] = [str(media)]
+        api._job_dims[job] = [(1920, 1080)]
+        api._job_roots[job] = str(out)
+        api._upsert_history_start_locked(
+            job, "https://example.com/watch?v=abc&token=secret", "제목",
+            "1080p (FHD)", FORMAT_TABLE[0][0], False, str(out), thumb_file, "downloading")
+        api._finish_history_locked(job, "done", "완료", "", False)
+
+    reloaded = main.Api()
+    try:
+        assert reloaded._files[job] == str(media)
+        assert reloaded._job_files[job] == [str(media)]
+        assert reloaded._job_roots[job] == str(out)
+        assert reloaded._job_dims[job] == [(1920, 1080)]
+        init = reloaded.get_init()
+        assert len(init["history"]) == 1
+        item = init["history"][0]
+        assert item["status"] == "done"
+        assert item["file"] == media.name
+        assert item["files"] == [media.name]
+        assert item["fileCount"] == 1
+        assert item["fileExists"] is True
+        assert item["res"] == "1920×1080"
+        assert item["url"] == "https://example.com/watch?v=abc"
+        assert "token" not in item["url"]
+        assert item["thumb"].startswith("data:image/png;base64,")
+        raw_history = (tmp_path / "local" / main.APP_ID / "history.json").read_text(encoding="utf-8")
+        assert "secret" not in raw_history and "base64," not in raw_history
+    finally:
+        reloaded._shutdown(timeout=0.2)
+
+
+def test_history_restores_active_statuses_as_interrupted(monkeypatch, tmp_path):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    job = _job(91)
+    store = main.DownloadHistory()
+    item = store._clean_item({
+        "id": job, "url": "https://example.com/v", "title": "받던 영상",
+        "status": "downloading", "path": "", "save_root": str(tmp_path),
+    })
+    assert item is not None
+    assert store.save({job: item}, [job])
+    items, order = main.DownloadHistory().load()
+    assert order == [job]
+    assert items[job]["status"] == "interrupted"
+
+
+def test_forget_item_persists_removal_and_deletes_thumbnail(api, tmp_path):
+    job = _job(92)
+    thumb_file = api._history_store.save_thumbnail(job, _TINY_PNG_DATA_URI)
+    thumb_path = api._history_store.thumb_dir / thumb_file
+    assert thumb_path.is_file()
+    with api._state_lock:
+        api._upsert_history_start_locked(
+            job, "https://example.com/v", "제목", "1080p (FHD)", FORMAT_TABLE[0][0],
+            False, str(tmp_path), thumb_file, "error")
+    assert api.forget_item(job)["ok"] is True
+    items, order = main.DownloadHistory().load()
+    assert job not in items and order == []
+    assert not thumb_path.exists()
+
+
+def test_history_save_is_atomic_and_leaves_no_temp_file(monkeypatch, tmp_path):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    store = main.DownloadHistory()
+    job = _job(93)
+    item = store._clean_item({"id": job, "url": "https://example.com/v", "status": "done"})
+    assert store.save({job: item}, [job])
+    target = store.store.path
+    before = target.read_bytes()
+
+    def broken_replace(src, dst):
+        raise OSError("replace failed")
+    monkeypatch.setattr(main.os, "replace", broken_replace)
+    assert store.save({job: {**item, "title": "새 이름"}}, [job]) is False
+    assert target.read_bytes() == before
+    assert not list(target.parent.glob(target.name + ".*.tmp"))
+
+
+def test_history_cap_evicts_oldest_item_and_thumbnail(api, monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "MAX_HISTORY_ITEMS", 3)
+    first = _job(100)
+    thumb_file = api._history_store.save_thumbnail(first, _TINY_PNG_DATA_URI)
+    thumb_path = api._history_store.thumb_dir / thumb_file
+    with api._state_lock:
+        for number in range(100, 105):
+            job = _job(number)
+            api._upsert_history_start_locked(
+                job, f"https://example.com/v{number}", f"영상 {number}",
+                "1080p (FHD)", FORMAT_TABLE[0][0], False, str(tmp_path),
+                thumb_file if number == 100 else "", "error")
+    assert len(api._history_order) == 3
+    assert first not in api._history_items
+    assert not thumb_path.exists()
+
+
+def test_play_item_reports_missing_file(api, tmp_path):
+    job = _job(110)
+    root = tmp_path / "out"
+    root.mkdir(exist_ok=True)
+    missing = root / "deleted.mp4"
+    api._files[job] = str(missing)
+    api._job_files[job] = [str(missing)]
+    api._job_roots[job] = str(root)
+    result = api.play_item(job)
+    assert result["ok"] is False and result["missing"] is True
+    assert "파일을 찾을 수 없습니다" in result["error"]
+
+
+def test_shutdown_marks_active_download_interrupted_not_cancelled(api, monkeypatch):
+    def run(self, cfg):
+        self._cancel_event.wait(5)
+        self._on_done(False, main.DOWNLOAD_CANCELLED)
+    monkeypatch.setattr(Downloader, "run", run)
+    job = _start(api, 111)
+    _wait(lambda: job in api._active)
+    api._shutdown(timeout=3)
+    item = api._history_items[job]
+    assert item["status"] == "interrupted"
+    assert "종료" in item["status_text"]
+    reloaded_items, _ = main.DownloadHistory().load()
+    assert reloaded_items[job]["status"] == "interrupted"
+
+
+def test_cleanup_download_workdirs_removes_only_stale_dl_dirs(monkeypatch, tmp_path):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    cutoff = main.time.time_ns()
+    app_old = main.download_temp_root() / "dl-old"
+    app_old.mkdir(parents=True)
+    (app_old / "part.mp4").write_bytes(b"x")
+    save = tmp_path / "save"
+    save_old = save / main.WORKDIR_NAME / "dl-save-old"
+    save_old.mkdir(parents=True)
+    (save_old / "part.mp4").write_bytes(b"x")
+    keep_name = main.download_temp_root() / "keep-not-a-workdir"
+    keep_name.mkdir()
+    cutoff_after_setup = main.time.time_ns() + 1_000_000_000
+
+    removed = main.cleanup_download_workdirs([str(save)], cutoff_after_setup)
+    assert removed == 2
+    assert not app_old.exists() and not save_old.exists()
+    assert keep_name.exists()
+    assert not (save / main.WORKDIR_NAME).exists()
+
+    fresh = main.download_temp_root() / "dl-fresh"
+    fresh.mkdir()
+    past_cutoff = main.time.time_ns() - 1_000_000_000
+    assert main.cleanup_download_workdirs([], past_cutoff) == 0
+    assert fresh.exists()
+
+
+# ------------------- 선택값·스마트 모드 영속화 -------------------
+
+def test_smart_mode_is_persisted_by_backend(api, monkeypatch, tmp_path):
+    assert api.set_smart_mode(True) == {"ok": True, "enabled": True}
+    saved = Settings(tmp_path / "cfg.json").load()
+    assert saved["smart_mode"] is True
+    reloaded = main.Api()
+    try:
+        assert reloaded.get_init()["smart_mode"] is True
+    finally:
+        reloaded._shutdown(timeout=0.2)
+
+
+def test_explicit_quality_choice_persists_but_automatic_choice_does_not(api, monkeypatch):
+    monkeypatch.setattr(Downloader, "run", lambda self, cfg: self._on_done(False, "stop"))
+
+    def start(number, persist):
+        url = f"https://example.com/v{number}"
+        return api.start_download(
+            _job(number), url, "720p (HD)", FORMAT_TABLE[1][0],
+            api._remember_analysis(url, None, 720), False, persist)
+
+    assert start(120, False)["ok"] is True
+
+    _wait(lambda: not api._active)
+    assert api._cfg.get("quality") != "720p (HD)"
+    assert api._cfg.get("format") != FORMAT_TABLE[1][0]
+
+    assert start(121, True)["ok"] is True
+    _wait(lambda: not api._active)
+    assert api._cfg["quality"] == "720p (HD)"
+    assert api._cfg["format"] == FORMAT_TABLE[1][0]
+
+
+# ------------------- 업데이트 알림 정책 -------------------
+
+def _publisher_release(version):
+    return types.SimpleNamespace(version=version)
+
+
+def test_update_auto_check_preference_persists(api, tmp_path):
+    assert api.set_update_auto_check(False) == {"ok": True, "enabled": False}
+    assert Settings(tmp_path / "cfg.json").load()["update_alerts"]["auto_check_enabled"] is False
+    reloaded = main.Api()
+    try:
+        assert reloaded.get_init()["update_auto_check"] is False
+    finally:
+        reloaded._shutdown(timeout=0.2)
+
+
+def test_update_snooze_and_skip_suppress_only_automatic_alerts(api, monkeypatch):
+    monkeypatch.setattr(api._publisher, "check", lambda: _publisher_release("99.0.0"))
+    monkeypatch.setattr(api._updater, "fetch_decision", lambda: None)
+
+    first = api._check_for_updates(manual=False)
+    assert first["shown"] is True and first["suppressed"] is False
+    assert api._window.calls[-1][0] == "updateAvailable"
+
+    assert api.snooze_update()["ok"] is True
+    calls_before = len(api._window.calls)
+    snoozed = api._check_for_updates(manual=False)
+    assert snoozed["shown"] is False and snoozed["suppressed"] is True
+    assert len(api._window.calls) == calls_before
+    manual = api._check_for_updates(manual=True)
+    assert manual["shown"] is True and manual["suppressed"] is True
+    assert len(api._window.calls) == calls_before + 1
+
+    # 미루기가 끝난 뒤에도 같은 버전 건너뛰기는 자동 알림만 막는다.
+    real_time = main.time.time
+    monkeypatch.setattr(main.time, "time", lambda: real_time() + 8 * 86400)
+    assert api.skip_update_version("99.0.0")["ok"] is True
+    skipped = api._check_for_updates(manual=False)
+    assert skipped["shown"] is False and skipped["suppressed"] is True
+    assert api._check_for_updates(manual=True)["shown"] is True
+
+
+def test_manual_update_check_reports_network_error_instead_of_uptodate(api, monkeypatch):
+    def fail_publisher():
+        raise OSError("offline")
+    monkeypatch.setattr(api._publisher, "check", fail_publisher)
+    monkeypatch.setattr(
+        api._updater, "fetch_decision",
+        lambda: main.UpdateDecision(kind="error", message="업데이트 정보를 받지 못했습니다"))
+    result = api._check_for_updates(manual=True)
+    assert result["ok"] is False and result["kind"] == "error"
+    assert "받지 못했습니다" in result["error"]
+
+
+def test_automatic_update_loop_makes_no_network_check_when_disabled(api, monkeypatch):
+    calls = []
+    monkeypatch.setattr(api, "_check_for_updates", lambda manual=False: calls.append(manual) or {"ok": True})
+    monkeypatch.setattr(main.publisher_update, "CHECK_SECONDS", 0.01)
+    monkeypatch.setattr(main.sys, "frozen", True, raising=False)
+    api._write_update_alert_pref(auto_check_enabled=False)
+    api._ui_ready.set()
+    thread = main.threading.Thread(target=api._automatic_update_loop, daemon=True)
+    thread.start()
+    main.time.sleep(0.05)
+    api._stop_updates.set()
+    thread.join(2)
+    assert calls == []
+
+
+def test_retry_ffmpeg_can_restart_failed_install(api, monkeypatch):
+    monkeypatch.setattr(main, "find_ffmpeg", lambda: None)
+    api._ffmpeg_dir = None
+    starts = []
+    monkeypatch.setattr(api, "_start_ffmpeg_install", lambda: starts.append(1) or True)
+    result = api.retry_ffmpeg()
+    assert result["ok"] is True and starts == [1]
+    assert any(call[0] == "ffmpegStatus" for call in api._window.calls)
+
+
+# ------------------- 재생목록 부분 성공·이름 충돌 -------------------
+
+def test_mixed_watch_playlist_defaults_to_single_but_explicit_choice_allows_playlist(tmp_path):
+    url = "https://example.com/watch?v=abc&list=PL123"
+    dl = _dl()
+    dl._tmpdir = str(tmp_path / "work")
+    single = dl._base_opts(_cfg(url=url, out_dir=str(tmp_path), download_playlist=False))
+    assert single["noplaylist"] is True
+    chosen = dl._base_opts(_cfg(url=url, out_dir=str(tmp_path), download_playlist=True))
+    assert chosen["noplaylist"] is False
+    assert main.is_mixed_video_playlist_url(url) is True
+    assert main.is_mixed_video_playlist_url("https://example.com/playlist?list=PL123") is False
+
+
+def test_analyzer_tolerates_unavailable_playlist_entries(monkeypatch):
+    seen_opts = []
+
+    class PartialAnalyzerYDL:
+        def __init__(self, opts):
+            self.opts = opts
+            seen_opts.append(opts)
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def extract_info(self, url, download=False):
+            return {
+                "_type": "playlist", "title": "목록", "playlist_count": 2,
+                "entries": [
+                    {"id": "ok", "title": "살아 있는 영상", "duration": 10,
+                     "formats": [{"height": 720, "vcodec": "h264", "acodec": "aac"}]},
+                    None,
+                ],
+            }
+
+    monkeypatch.setattr(main, "_guarded_youtube_dl", lambda opts, cancel=None: PartialAnalyzerYDL(opts))
+    monkeypatch.setattr(main, "validate_public_http_url", lambda url, **kw: url)
+    result = main.VideoAnalyzer().probe("https://example.com/playlist?list=PL")
+    assert result.is_playlist is True and result.playlist_count == 2
+    assert seen_opts[0]["ignoreerrors"] is True
+
+
+def test_analyzer_none_result_raises_first_captured_error(monkeypatch):
+    class EmptyAnalyzerYDL:
+        def __init__(self, opts):
+            opts["logger"].error("ERROR: playlist private")
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def extract_info(self, url, download=False):
+            return None
+
+    monkeypatch.setattr(main, "_guarded_youtube_dl", lambda opts, cancel=None: EmptyAnalyzerYDL(opts))
+    monkeypatch.setattr(main, "validate_public_http_url", lambda url, **kw: url)
+    with pytest.raises(Exception, match="playlist private"):
+        main.VideoAnalyzer().probe("https://example.com/playlist?list=PL")
+
+
+def test_partial_playlist_success_keeps_completed_file(monkeypatch, tmp_path):
+    out = tmp_path / "out"
+
+    class PartialPlaylistYDL:
+        def __init__(self, opts):
+            self.opts = opts
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def extract_info(self, url, download=False):
+            assert self.opts["ignoreerrors"] is True
+            work = main.Path(self.opts["paths"]["home"])
+            media = work / "good.mp4"
+            media.write_bytes(b"good")
+            self._ssak_item_complete({
+                "filepath": str(media), "playlist_index": 1,
+                "width": 640, "height": 360,
+            })
+            self.opts["logger"].error("ERROR: second video unavailable")
+            return {"_type": "playlist", "playlist_count": 2,
+                    "entries": [{"filepath": str(media)}, None]}
+
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", PartialPlaylistYDL)
+    done = []
+    dl = Downloader(on_progress=lambda d: None,
+                    on_done=lambda ok, err: done.append((ok, err)))
+    dl.run(_cfg(url="https://example.com/watch?v=a&list=PL",
+                out_dir=str(out), download_playlist=True))
+    assert done[-1] == (True, "2개 중 1개 저장, 1개 실패")
+    assert (out / "good.mp4").read_bytes() == b"good"
+    assert sorted(p.name for p in out.iterdir()) == ["good.mp4"]
+
+
+def test_same_titled_playlist_items_are_numbered_not_overwritten(monkeypatch, tmp_path):
+    out = tmp_path / "out"
+
+    class SameTitlePlaylistYDL:
+        def __init__(self, opts):
+            self.opts = opts
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def extract_info(self, url, download=False):
+            work = main.Path(self.opts["paths"]["home"])
+            entries = []
+            for index, payload in enumerate((b"first", b"second"), start=1):
+                media = work / "same.mp4"
+                media.write_bytes(payload)
+                self._ssak_item_complete({
+                    "filepath": str(media), "playlist_index": index,
+                    "width": 640, "height": 360,
+                })
+                entries.append({"filepath": str(media)})
+            return {"_type": "playlist", "playlist_count": 2, "entries": entries}
+
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", SameTitlePlaylistYDL)
+    done = []
+    dl = Downloader(on_progress=lambda d: None,
+                    on_done=lambda ok, err: done.append((ok, err)))
+    dl.run(_cfg(url="https://example.com/playlist?list=PL",
+                out_dir=str(out), download_playlist=True))
+    assert done[-1] == (True, "2개 파일 저장")
+    assert (out / "same.mp4").read_bytes() == b"first"
+    assert (out / "same (2).mp4").read_bytes() == b"second"
+
+
+def test_real_ytdlp_xspf_playlist_publishes_same_titles_and_keeps_partial_success(monkeypatch, tmp_path):
+    """실제 yt-dlp 엔진으로 로컬 XSPF 재생목록을 처리한다.
+
+    외부 네트워크는 쓰지 않지만, process_info 콜백·ignoreerrors·파일명 충돌은
+    테스트 double이 아니라 pinned yt-dlp 2026.12.12 그대로를 통과해야 한다.
+    SSRF guard는 이 테스트 안에서만 loopback 서버로 좁혀 바꿔치기한다.
+    """
+    payload_one = b"local-playlist-first"
+    payload_two = b"local-playlist-second"
+    responses: dict[str, tuple[bytes, str]] = {}
+
+    class LocalHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            return
+
+        def _send(self, include_body=True):
+            path = self.path.split("?", 1)[0]
+            found = responses.get(path)
+            if found is None:
+                self.send_error(404, "missing test item")
+                return
+            body, content_type = found
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+            if include_body:
+                self.wfile.write(body)
+
+        def do_GET(self):
+            self._send(True)
+
+        def do_HEAD(self):
+            self._send(False)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), LocalHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_port}"
+        playlist_xml = f'''<?xml version="1.0" encoding="UTF-8"?>
+<playlist xmlns="http://xspf.org/ns/0/" version="1"><trackList>
+<track><title>같은 이름</title><location>{base}/one.mp4</location></track>
+<track><title>같은 이름</title><location>{base}/missing.mp4</location></track>
+<track><title>같은 이름</title><location>{base}/two.mp4</location></track>
+</trackList></playlist>'''.encode("utf-8")
+        responses.update({
+            "/list.xspf": (playlist_xml, "application/xspf+xml"),
+            "/one.mp4": (payload_one, "video/mp4"),
+            "/two.mp4": (payload_two, "video/mp4"),
+        })
+
+        def allow_loopback(url, *, allow_owned_pot=False):
+            return str(url)
+
+        def plain_create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
+                                    source_address=None):
+            return socket.create_connection(
+                address, timeout=timeout, source_address=source_address)
+
+        monkeypatch.setattr(main, "_validate_ytdlp_request_url", allow_loopback)
+        monkeypatch.setattr(main, "_public_create_connection", plain_create_connection)
+
+        out = tmp_path / "out"
+        done = []
+        dl = Downloader(on_progress=lambda d: None,
+                        on_done=lambda ok, err: done.append((ok, err)))
+        dl.run(DownloadConfig(
+            url=f"{base}/list.xspf", out_dir=str(out),
+            format_str="best", is_audio_only=False, container="mp4",
+            ffmpeg_dir="", embed_metadata=False, use_playwright=False,
+            download_playlist=True,
+        ))
+        assert done[-1] == (True, "3개 중 2개 저장, 1개 실패")
+        assert (out / "같은 이름.mp4").exists()
+        assert (out / "같은 이름 (2).mp4").exists()
+        assert sorted((out / name).read_bytes() for name in
+                      ("같은 이름.mp4", "같은 이름 (2).mp4")) == sorted(
+                          [payload_one, payload_two])
+        assert not list(out.glob("*.part"))
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
