@@ -1187,6 +1187,44 @@ def test_a_huge_moov_is_not_read_into_memory(monkeypatch, tmp_path):
     assert main.read_mp4_tracks(media) is None and main.broken_download(media) == "unreadable"
 
 
+def _head(kind, size, wide=False):
+    return main.struct.pack(">I4sQ", 1, kind, size) if wide else main.struct.pack(">I4s", size, kind)
+
+
+@pytest.mark.parametrize("data, problem", [
+    (_head(b"moov", 500) + b"x" * 60, "unreadable"),                     # 잘린 선언
+    (_head(b"moov", 300 << 20) + b"x" * 60, "unreadable"),
+    (_head(b"moov", 200 << 20) + b"x" * 60, "unreadable"),               # 상한보다 작은 거짓 선언
+    (_head(b"moov", 1 << 40, True) + b"x" * 60, "unreadable"),
+    (_head(b"moov", (1 << 63) + 5, True) + b"x" * 60, "unreadable"),
+    (_head(b"moov", (1 << 64) - 1, True) + b"x" * 60, "unreadable"),
+    (_head(b"moov", 1), "unreadable"),                                   # 64비트 크기 칸에서 끊김
+    (_head(b"mdat", 1) + b"\0\0\0", "unreadable"),
+    (_head(b"moov", 40) + _head(b"trak", (1 << 64) - 1, True) + _head(b"free", (1 << 63) + 9, True), "unreadable"),
+    (_mp4()[12:] + _head(b"mdat", (1 << 64) - 1, True), "truncated"),
+    (_mp4()[12:], ""), (_mp4(cover=True)[12:], ""), (_mp4(version=1)[12:], ""),
+    (_mp4()[12:] + _head(b"mdat", 16 + 60, True) + b"x" * 60, "")])      # 정상 파일도 64비트 크기를 쓴다
+@pytest.mark.parametrize("ftyp", [_head(b"ftyp", 12) + b"isom", b""])
+def test_declared_sizes_are_not_trusted(tmp_path, ftyp, data, problem):
+    """선언한 크기만큼 할당하거나 예외를 내지 않고, 정상 파일은 손상으로 보지 않는다."""
+    import tracemalloc
+    media = tmp_path / "a.mp4"
+    media.write_bytes(ftyp + data)
+    tracemalloc.start()
+    try:
+        assert main.broken_download(media) == problem
+        assert tracemalloc.get_traced_memory()[1] < 1 << 20
+    finally:
+        tracemalloc.stop()
+
+
+@pytest.mark.parametrize("size, problem", [
+    (b"\x01" + b"\xff" * 6 + b"\xf0", "truncated"), (b"\x00" + b"\xff" * 8, "")])     # 뒤는 규격에 없는 값
+def test_a_webm_header_with_an_absurd_size_is_safe(tmp_path, size, problem):
+    (tmp_path / "a").write_bytes(b"\x1a\x45\xdf\xa3" + size + b"x" * 60)
+    assert main.broken_download(tmp_path / "a") == problem
+
+
 def test_a_chatty_ffmpeg_does_not_hang_the_conversion(monkeypatch, tmp_path):
     """오류 출력이 파이프 크기(64KiB)를 넘어도 끝까지 간다. 진짜 하위 프로세스로 본다."""
     (tmp_path / "ffmpeg.exe").write_bytes(b"MZ")
