@@ -132,7 +132,9 @@
   .st-left{display:flex;align-items:center;gap:6px;min-width:0;cursor:pointer}
   .st-left span{font-size:11.5px;color:#6B6B6F;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .st-left:hover span{color:var(--ink3);text-decoration:underline}
-  .st-right{flex:none;font-size:11.5px;color:#6B6B6F;font-weight:600}
+  .st-retry{flex:none;padding:0 8px;height:20px;border:1px solid #C9C9CE;border-radius:5px;background:#fff;
+            font-size:11.5px;font-weight:600;color:var(--ink3);cursor:pointer}
+  .st-right{flex:none;margin-left:auto;font-size:11.5px;color:#6B6B6F;font-weight:600}
 
   /* ── 모달 ── */
   .overlay{position:fixed;inset:0;z-index:60;display:none;align-items:center;justify-content:center;
@@ -373,6 +375,7 @@
       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" style="flex:none"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" stroke="#9A9A9E" stroke-width="1.6" stroke-linejoin="round"/></svg>
       <span id="stPath">준비 확인 중…</span>
     </div>
+    <button class="st-retry" id="stRetry" style="display:none" onclick="retryFfmpeg()">다시 받기</button>
     <span class="st-right" id="stSummary"></span>
   </div>
 </div>
@@ -592,6 +595,7 @@ const S = {
   init: {},
   saveDir: '',
   ffmpegMsg: '',
+  ffmpegRetry: false,
   smart: false,
   filter: 'all',
   jobs: {},      // id -> {id,title,thumb,sub,status,pct,done,total,speed,size,file,statusText}
@@ -611,7 +615,9 @@ async function boot(){
   $('setVer').textContent = 'v' + (S.init.version || '');
   S.saveDir = S.init.save_dir || '';
   S.smart = localStorage.getItem('ssk_smart') === '1';
-  if(!S.init.ffmpeg_ok) S.ffmpegMsg = '필요한 파일 준비 중…';
+  // 화면이 뜨기 전에 끝난 설치 결과도 놓치지 않는다
+  const [ffText, , ffRetry] = S.init.ffmpeg_status || [];
+  if(!S.init.ffmpeg_ok || ffRetry){ S.ffmpegMsg = ffText || '필요한 파일 준비 중…'; S.ffmpegRetry = !!ffRetry; }
   renderSmart(); renderFilters(); renderList(); renderStatus();
   if(!S.init.tos_accepted) openOverlay('ovTos', 'tosOk');
 
@@ -742,7 +748,7 @@ const ERROR_GUIDE = [
   ['rate_limit', /429|too many/i, '짧은 시간에 요청이 많아 사이트가 잠시 막았습니다.', '몇 분 기다린 뒤 다시 시도해 주세요.'],
   ['login', /로그인|멤버십|sign in|log ?in|private/i, '로그인해야 볼 수 있는 영상입니다.', '볼 수 있는 계정이라면 설정에서 브라우저 쿠키 사용을 켠 뒤 다시 시도해 주세요.'],
   ['output', /저장 폴더|디스크|no space|permission denied/i, '저장 폴더에 파일을 쓸 수 없습니다.', '폴더 권한과 남은 공간을 확인하거나 설정에서 다른 폴더를 골라 주세요.'],
-  ['ffmpeg', /ffmpeg/i, '영상을 합치는 데 필요한 파일이 아직 준비되지 않았습니다.', '인터넷 연결을 확인하고 잠시 뒤 다시 시도해 주세요.'],
+  ['ffmpeg', /ffmpeg/i, '영상을 합치고 변환하는 FFmpeg가 아직 준비되지 않았습니다.', '화면 맨 아래에 다시 받기가 보이면 누르고, 준비가 끝나면 다시 시도해 주세요. 앱을 다시 켜지 않아도 됩니다.'],
   ['busy', /분석 작업이 많|대기 중인 작업이/, '동시에 진행 중인 작업이 많습니다.', '진행 중인 작업이 끝난 뒤 다시 시도해 주세요.'],
   ['expired', /만료/, '분석한 지 오래되어 정보가 만료되었습니다.', '다시 시도를 누르면 새로 분석합니다.'],
   ['forbidden', /403|forbidden/i, '사이트가 다운로드 요청을 거부했습니다.', '잠시 뒤 다시 시도해 주세요. 계속되면 앱 업데이트를 확인해 주세요.'],
@@ -1080,6 +1086,8 @@ function renderFilters(){
 }
 function renderStatus(){
   $('stPath').textContent = S.ffmpegMsg || S.saveDir || '';
+  $('stLeft').title = S.ffmpegMsg || '저장 폴더 열기';      // 좁은 창에서 잘린 이유를 볼 수 있게
+  $('stRetry').style.display = S.ffmpegRetry ? '' : 'none';
   const t = tally();
   const results = [['완료', t.done], ['실패', t.failed], ['취소', t.cancelled]]
     .filter(([, count]) => count > 0).map(([name, count]) => `${name} ${count}`);
@@ -1121,6 +1129,7 @@ function metaFor(j){
       const size = j.size ? ' · '+j.size : '';
       if(j.compatFailed) return { meta: '⚠ 호환 MP4 변환 실패, 원본 형식으로 저장' + (j.warn ? ' · 요청 화질보다 낮음' : '') + res + size, color: 'var(--warn)' };
       if(j.warn) return { meta: '⚠ 요청 화질보다 낮음' + res + size, color: 'var(--warn)' };
+      if(j.withoutFfmpeg) return { meta: '완료 · 표지·제목 정보 없이 저장' + res + size, color: 'var(--green)' };
       return { meta: '완료' + res + size, color: 'var(--green)' };
     }
     case 'error': return { meta: '실패 · 자세히 보기', color: 'var(--danger)' };
@@ -1266,15 +1275,21 @@ function dlDone(id, info){
   const j = S.jobs[id]; if(!j) return;
   j.status='done'; j.pct=100; j.speed=0; j.size=(info&&info.size)||''; j.file=(info&&info.file)||'';
   j.res=(info&&info.res)||''; j.warn=!!(info&&info.warn); j.compatFailed=!!(info&&info.compat_failed);
+  j.withoutFfmpeg=!!(info&&info.without_ffmpeg);
   renderList(); renderFilters(); renderStatus();
   toast(j.compatFailed ? '영상은 저장했지만 호환 MP4 변환에 실패했습니다. 재생이 안 되면 다른 플레이어로 열어 주세요' : '다운로드 완료 · ' + j.title);
 }
 function dlError(id, msg, kind){ const j = S.jobs[id]; if(!j) return; j.status='error'; j.statusText=msg; j.errorKind=kind||''; renderList(); renderFilters(); renderStatus(); }
 function dlCancelled(id){ const j = S.jobs[id]; if(!j) return; j.status='cancelled'; renderList(); renderFilters(); renderStatus(); }
-function ffmpegStatus(text, ok){
+function ffmpegStatus(text, ok, retry){
   if(ok){ S.init.ffmpeg_ok = true; S.ffmpegMsg = ''; }
   else S.ffmpegMsg = text;
+  S.ffmpegRetry = !!retry;
   renderStatus();
+}
+function retryFfmpeg(){
+  ffmpegStatus('필요한 파일 준비 중…', false, false);
+  api().retry_ffmpeg();
 }
 /* ── 자동 업데이트 팝업 & 배너 ──────────────────────────────────
    updateAvailable() 로 '업데이트 해야합니다' 모달과 상단 배너가 함께 준비되고,

@@ -979,7 +979,27 @@ def test_ensure_mp4_compatible_converts_vp9_and_skips_clean_h264(monkeypatch, tm
     # LGPL 빌드에 없는 인코더를 부르거나 품질값을 빼먹으면 변환이 실패하거나 화질이 무너진다.
     assert not {"libx264", "libx265"} & set(popen_calls[0])
     assert popen_calls[0][popen_calls[0].index("-quality") + 1] == "70"
+    # 본 영상만 다시 인코딩하고 표지는 그대로 옮긴다.
+    maps = [popen_calls[0][i + 1] for i, arg in enumerate(popen_calls[0]) if arg == "-map"]
+    assert maps == ["0:V:0", "0:disp:attached_pic?", "0:a:0?"]
+    assert popen_calls[0][popen_calls[0].index("-c:v") + 1] == "copy"
+    assert popen_calls[0].index("-c:v") < popen_calls[0].index("-c:v:0")
     assert clip.read_bytes() == b"h264-converted" and dl.compat_failed is False
+
+
+@pytest.mark.parametrize("cover, warnings, broken", [
+    (False, 0, False), (True, 1, False), (False, 1, True), (True, 2, True)])
+def test_a_cover_alone_is_not_a_broken_track(monkeypatch, cover, warnings, broken):
+    """표지 트랙은 늘 timescale 경고를 낸다. 그것만으로 파일을 다시 만들면 표지가 사라진다."""
+    lines = ["[mov,mp4] stream 0, timescale not set"] * warnings + [
+        "  Stream #0:0(und): Video: h264 (High), yuv420p, 1280x720",
+        "  Stream #0:1(und): Audio: aac (LC), 44100 Hz"]
+    if cover:
+        lines.append("  Stream #0:2: Video: png, rgb24, 1280x720 (attached pic)")
+    monkeypatch.setattr(main.subprocess, "run", lambda *a, **kw: main.subprocess.CompletedProcess(
+        a, 1, "", "\n".join(lines)))
+    vcodec, acodec, _, warn = Downloader._inspect_mp4_streams(main.Path("f"), main.Path("m"))
+    assert (vcodec, acodec, warn) == ("h264", "aac", broken)
 
 
 @pytest.mark.parametrize("working, tried, failed", [
@@ -999,7 +1019,7 @@ def test_mp4_conversion_falls_back_then_keeps_the_original(monkeypatch, tmp_path
 
     class Proc:
         def __init__(self, cmd, **kw):
-            used.append((main.Path(cmd[cmd.index("-i") + 1]).name, cmd[cmd.index("-c:v") + 1]))
+            used.append((main.Path(cmd[cmd.index("-i") + 1]).name, cmd[cmd.index("-c:v:0") + 1]))
             if working == "spawn-error":
                 raise OSError("blocked")
             main.Path(cmd[-1]).write_bytes(b"partial")
@@ -1024,9 +1044,11 @@ def test_mp4_conversion_falls_back_then_keeps_the_original(monkeypatch, tmp_path
     assert sorted(p.name for p in work.iterdir()) == ["a.mp4", "b.mp4"]
 
 
+@pytest.mark.parametrize("known", [True, False])
 @pytest.mark.parametrize("online", [True, False])
-def test_ffmpeg_of_an_older_release_is_replaced_and_never_reused(monkeypatch, tmp_path, online):
-    """예전 앱이 받아 둔 FFmpeg 는 새 핀과 다르므로 실행하지 않고 새로 받는다. 못 받으면 준비 안 됨이다."""
+def test_an_installed_older_ffmpeg_is_used_only_until_the_new_one_arrives(
+        monkeypatch, tmp_path, online, known):
+    """앱이 설치한 예전 파일만 임시로 쓰고, 새 파일이 확인되면 지운다. 모르는 파일은 실행도 삭제도 안 한다."""
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     old, new = b"MZ" + b"o" * 100, b"MZ" + b"n" * 120
     archive = tmp_path / "new.zip"
@@ -1037,9 +1059,11 @@ def test_ffmpeg_of_an_older_release_is_replaced_and_never_reused(monkeypatch, tm
                         "EXPECTED_EXE_SIZE": len(new),
                         "EXPECTED_EXE_SHA256": main.hashlib.sha256(new).hexdigest()}.items():
         monkeypatch.setattr(FfmpegInstaller, name, value)
-    target = main.ffmpeg_cache_dir() / "ffmpeg.exe"
-    target.parent.mkdir(parents=True)
-    target.write_bytes(old)
+    monkeypatch.setattr(main, "FFMPEG_LEGACY_EXECUTABLES",
+                        ((len(old), main.hashlib.sha256(old if known else new).hexdigest()),))
+    legacy = main.legacy_ffmpeg_path()
+    legacy.parent.mkdir(parents=True)
+    legacy.write_bytes(old)
     ran = []
     monkeypatch.setattr(FfmpegInstaller, "_smoke_test",
                         staticmethod(lambda path: ran.append(path.read_bytes()) or True))
@@ -1050,13 +1074,172 @@ def test_ffmpeg_of_an_older_release_is_replaced_and_never_reused(monkeypatch, tm
         dest.write_bytes(archive.read_bytes())
 
     monkeypatch.setattr(FfmpegInstaller, "_download", download)
-    assert main.find_ffmpeg() is None
-    stages = []
-    assert FfmpegInstaller().install(lambda p: stages.append(p.stage)) is online
-    assert target.read_bytes() == (new if online else old) and old not in ran
-    assert (main.find_ffmpeg() is not None) is online
-    assert stages[-1] == ("done" if online else "error")
-    assert [p.name for p in target.parent.iterdir()] == ["ffmpeg.exe"]
+    monkeypatch.setattr(main.shutil, "disk_usage", lambda p: type("Usage", (), {"free": 10**12}))
+    monkeypatch.setattr(main, "Settings", lambda: Settings(tmp_path / "cfg.json"))
+    instance = main.Api()
+    instance._window = _Window()
+    before = str(legacy.parent) if known else None
+    assert instance._ffmpeg_dir == before
+    instance._active["busy"] = object()              # 예전 파일로 합치는 중
+    instance._install_ffmpeg()
+    assert instance._ffmpeg_dir == (str(main.ffmpeg_cache_dir()) if online else before)
+    assert legacy.read_bytes() == old                # 쓰는 중에는 건드리지 않는다
+    instance._active.clear()
+    instance._remove_legacy_ffmpeg()
+    assert legacy.exists() is not (online and known)
+    assert (old in ran) is known
+    text, ok, retry = instance.get_init()["ffmpeg_status"]
+    assert (ok, retry) == (online, not online)
+    assert ("예전 FFmpeg로 계속" in text) is (known and not online)
+    assert instance._window.calls[-1] == ("ffmpegStatus", [text, ok, retry])
+    assert instance.retry_ffmpeg() == {"ok": not online}      # 앱을 다시 켜지 않고 다시 받는다
+    for thread in list(instance._background_threads):
+        thread.join(5)
+    assert not [p for p in tmp_path.rglob("ffmpeg-*part*")]
+
+
+def _oserror(winerror):
+    error = OSError("x")
+    error.winerror = winerror
+    return error
+
+
+@pytest.mark.parametrize("exc, kind", [
+    (main.urllib.error.URLError(main.socket.gaierror(11001, "getaddrinfo failed")), "offline"),
+    (main.urllib.error.URLError(TimeoutError("timed out")), "offline"),
+    (ConnectionResetError(10054, "reset"), "offline"),             # 받는 도중 끊김
+    (main.http.client.IncompleteRead(b"x"), "offline"),
+    (main.urllib.error.URLError(ConnectionRefusedError()), "blocked"),
+    (main.urllib.error.URLError(main.ssl.SSLCertVerificationError()), "blocked"),
+    (main.urllib.error.HTTPError("u", 403, "Forbidden", None, None), "blocked"),
+    (PermissionError("smoke"), "blocked"), (_oserror(225), "blocked"),
+    (main.urllib.error.HTTPError("u", 404, "Not Found", None, None), "server"),
+    (RuntimeError("SHA256"), "hash"), (main.zipfile.BadZipFile(), "hash"),
+    (OSError(main.errno.ENOSPC, "full"), "disk"), (_oserror(112), "disk"),
+])
+def test_ffmpeg_install_failures_are_told_apart(monkeypatch, tmp_path, exc, kind):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
+    def fail(self, *a):
+        raise exc
+    monkeypatch.setattr(FfmpegInstaller, "_download", fail)
+    monkeypatch.setattr(main.shutil, "disk_usage", lambda p: type("Usage", (), {"free": 10**12}))
+    seen = []
+    assert FfmpegInstaller().install(seen.append) is False
+    assert (seen[-1].stage, seen[-1].message) == ("error", main.FFMPEG_FAILURES[kind])
+
+
+def test_ffmpeg_install_checks_the_free_space_first(monkeypatch, tmp_path):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(main.shutil, "disk_usage", lambda p: type("Usage", (), {"free": 10**8}))
+    monkeypatch.setattr(FfmpegInstaller, "_download", lambda *a: pytest.fail("받으면 안 된다"))
+    seen = []
+    assert FfmpegInstaller().install(seen.append) is False
+    assert seen[-1].message == main.FFMPEG_FAILURES["disk"]
+
+
+def test_ffmpeg_install_runs_once_at_a_time_and_restarts_with_a_download(monkeypatch, api):
+    release, runs = main.threading.Event(), []
+
+    def install(cb):
+        runs.append(1)
+        release.wait(5)
+        cb(main.FfmpegProgress("error", message="이유"))
+    monkeypatch.setattr(api._installer, "install", install)
+    monkeypatch.setattr(Downloader, "run", lambda self, cfg: None)
+    api._ffmpeg_dir = None
+    assert api.retry_ffmpeg()["ok"] is True and api.retry_ffmpeg()["ok"] is False
+    release.set()
+    for thread in list(api._background_threads):
+        thread.join(5)
+    # 자동으로 다시 받기는 간격을 두고, 직접 누르면 바로 한다.
+    assert api._start_ffmpeg_install(api._FFMPEG_RETRY_SECONDS) is False
+    api._ffmpeg_tried_at = float("-inf")
+    result = api.start_download(_job(1), "https://example.com/v",
+                                next(q for q, _ in main.QUALITY_TABLE if "음성만" in q),
+                                FORMAT_TABLE[0][0])
+    for thread in list(api._background_threads):
+        thread.join(5)
+    assert len(runs) == 2
+    assert result["ok"] is False and result["error_kind"] == "ffmpeg" and "이유" in result["error"]
+
+
+def test_a_queued_download_uses_the_ffmpeg_that_arrived_meanwhile(monkeypatch, api):
+    used = []
+    monkeypatch.setattr(Downloader, "run", lambda self, cfg: used.append(cfg.ffmpeg_dir))
+    api._ffmpeg_dir = "new"
+    api._queued.append((_job(1), _dl(), _cfg(), "."))
+    with api._state_lock:
+        api._drain_queue_locked()
+        worker = api._workers[_job(1)]
+    worker.join(5)
+    assert used == ["new"]
+
+
+_MUXED = {"format_id": "m", "url": "https://cdn.example/m", "ext": "mp4", "protocol": "https",
+          "vcodec": "avc1.64", "acodec": "mp4a.40.2", "width": 1280, "height": 720}
+_VIDEO = {**_MUXED, "format_id": "v", "acodec": "none", "width": 1920, "height": 1080}
+
+
+@pytest.mark.parametrize("formats, height, picked", [
+    ([_MUXED], 1080, "m"),                                  # 이게 가장 좋은 화질이다
+    ([_MUXED, _VIDEO], 720, "m"),
+    ([_MUXED, _VIDEO], 1080, None),                         # 조용히 720p 로 낮추지 않는다
+    ([_VIDEO], 1080, None),
+    ([{**_MUXED, "protocol": "m3u8_native"}], 720, None),
+    ([{**_MUXED, "vcodec": "vp9"}], 720, None),             # MP4 는 변환이 필요하다
+    ([{"format_id": "d", "url": "https://cdn.example/d", "ext": "mp4", "protocol": "https"}], None, "d"),
+])
+def test_without_ffmpeg_only_files_that_need_no_merge_are_saved(
+        monkeypatch, tmp_path, formats, height, picked):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    attempts, params = [], []
+
+    def download(self, urls):
+        attempts.append(urls)
+        params.append(self.params)
+        self.process_ie_result({
+            "id": "x", "title": "clip", "extractor": "t", "extractor_key": "T",
+            "webpage_url": urls[0], "formats": [dict(f) for f in formats]}, download=True)
+
+    def process_info(self, info):
+        saved.append(info["format_id"])
+        (main.Path(self.params["paths"]["home"]) / "clip.mp4").write_bytes(b"video")
+
+    saved, done = [], []
+    secure = main._secure_ytdl_class()
+    monkeypatch.setattr(main.yt_dlp.YoutubeDL, "download", download)
+    monkeypatch.setattr(secure, "process_info", process_info)
+    dl = Downloader(on_progress=lambda d: None, on_done=lambda ok, e: done.append((ok, e)))
+    dl.run(_cfg(url="https://example.com/v", out_dir=str(tmp_path / "out"), expected_height=height))
+    assert len(attempts) == 1 and dl.without_ffmpeg           # 방식을 바꿔 되풀이하지 않는다
+    assert params[0]["ffmpeg_location"] == str(main.ffmpeg_cache_dir())
+    assert params[0]["postprocessors"] == []
+    assert saved == ([picked] if picked else [])
+    assert done[0][0] is bool(picked)
+    assert dl.error_kind == (None if picked else "ffmpeg")
+
+
+def test_an_unreadable_cover_does_not_lose_the_video(monkeypatch, tmp_path):
+    from yt_dlp.postprocessor import EmbedThumbnailPP
+    embedded = []
+    monkeypatch.setattr(EmbedThumbnailPP, "run", lambda self, info: (
+        embedded.append(info["thumbnails"][0]["filepath"]), ([], info))[1])
+
+    def convert(self, inputs, outputs, **kw):
+        if b"avif" not in main.Path(inputs[0][0]).read_bytes():
+            raise main.yt_dlp.utils.PostProcessingError("Conversion failed!")
+        main.Path(outputs[0][0]).write_bytes(b"\x89PNG")
+    monkeypatch.setattr(EmbedThumbnailPP, "real_run_ffmpeg", convert)
+    with main._guarded_youtube_dl({"quiet": True}) as ydl:
+        for name, data in (("a.avif", b"\0\0\0\x1cftypavif"), ("b.jpg", b"<html>"),
+                           ("c.jpg", b"\xff\xd8\xff")):
+            path = tmp_path / name
+            path.write_bytes(data)
+            info = {"ext": "mp4", "thumbnails": [{"filepath": str(path)}],
+                    "__files_to_move": {str(path): str(path)}}
+            assert ydl.run_pp(EmbedThumbnailPP(ydl), info) is info
+    assert [main.Path(p).name for p in embedded] == ["a.cover.png", "c.jpg"]
 
 
 def test_open_item_falls_back_to_parent_folder_when_reveal_fails(monkeypatch, tmp_path):

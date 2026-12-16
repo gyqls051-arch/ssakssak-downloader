@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 from collections import deque
 import contextlib
+import errno
 import functools
 import hashlib
 import http.client
@@ -32,6 +33,7 @@ import queue
 import secrets
 import shutil
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -191,12 +193,18 @@ FFMPEG_ARCHIVE_SIZE = 177979793
 FFMPEG_ARCHIVE_SHA256 = "2dadbe8959a1f8cef4db6479f626a0845593c41b3904e94a06bc775ca3d38b2d"
 FFMPEG_EXECUTABLE_SIZE = 138044928
 FFMPEG_EXECUTABLE_SHA256 = "c70380f5d1423eff997a1a3a7e7776624fb2e6d4a169d7acc4652e27bdb3c86e"
+# 1.11.9 까지 앱이 설치한 예전 GPL 빌드의 EXE (크기, SHA-256). 다시 내려받지 않는다.
+# 이미 설치된 것만 새 빌드를 받을 때까지 쓰고, 새 빌드가 확인되면 지운다.
+FFMPEG_LEGACY_EXECUTABLES = (
+    (169953792, "0d6723a630f018591ef4cacab6386bbd3f8996ea638a1b19674e0c5b5a0b8553"),
+    (169039360, "6a7f66957267ebe36c087036fa5e3e507c05c3b666416f3b5c2c8ba5de15bf96"),
+)
 # MP4 호환 변환에 쓰는 H.264 인코더와 시도 순서. LGPL 빌드에는 libx264 가 없다.
 # h264_mf 는 품질값을 빼면 화질이 크게 떨어지고, 프로필은 글자가 아니라 숫자만 받는다.
 MP4_H264_ENCODERS = (
-    ("-c:v", "h264_mf", "-hw_encoding", "0", "-rate_control", "quality",
-     "-quality", "70", "-profile:v", "100"),
-    ("-c:v", "libopenh264", "-rc_mode", "off", "-profile:v", "high"),
+    ("-c:v:0", "h264_mf", "-hw_encoding", "0", "-rate_control", "quality",
+     "-quality", "70", "-profile:v:0", "100"),
+    ("-c:v:0", "libopenh264", "-rc_mode", "off", "-profile:v:0", "high"),
 )
 # 상업 릴리스 코드서명 인증서의 SHA-1 thumbprint를 대문자·공백 없이 넣는다.
 # 비어 있으면 자동 설치는 fail-closed로 중단된다. 인증서 발급 후 앱/Setup을 모두
@@ -757,11 +765,37 @@ def _secure_ytdl_class():
                     and not pp.probe_available):
                 log.info("ffprobe 가 없어 MKV 표지 삽입을 건너뜁니다")
                 return infodict
-            return super().run_pp(pp, infodict)
+            if not isinstance(pp, EmbedThumbnailPP):
+                return super().run_pp(pp, infodict)
+            try:
+                _readable_cover(pp, infodict)
+                return super().run_pp(pp, infodict)
+            except (yt_dlp.utils.PostProcessingError, OSError) as e:
+                # 표지 그림 하나 때문에 다 받은 영상을 버리지 않는다.
+                log.warning("cover skipped: %s", redact_urls_in_text(e)[:200])
+                return infodict
 
     _SECURE_YTDL_CLASS = SecureYoutubeDL
     _SECURE_YTDL_BASE = base
     return SecureYoutubeDL
+
+
+def _readable_cover(pp, infodict: dict) -> None:
+    """yt-dlp 가 표지로 읽지 못하는 그림(AVIF 등)을 PNG 로 바꿔 둔다."""
+    cover = next((t for t in reversed(infodict.get("thumbnails") or []) if t.get("filepath")), None)
+    if cover is None or not os.path.exists(cover["filepath"]):
+        return
+    source = cover["filepath"]
+    with open(source, "rb") as f:
+        head = f.read(12)
+    if head.startswith((b"\xff\xd8", b"\x89PNG", b"GIF8")) or head[8:12] == b"WEBP":
+        return
+    png = os.path.splitext(source)[0] + ".cover.png"
+    pp.real_run_ffmpeg([(source, [])], [(png, ["-frames:v", "1", "-update", "1"])])
+    cover["filepath"] = png
+    moves = infodict.get("__files_to_move") or {}
+    moves[png] = os.path.splitext(moves.pop(source, source))[0] + ".png"
+    os.remove(source)
 
 
 def _is_set(cancel: threading.Event | None) -> bool:
@@ -856,8 +890,27 @@ def safe_open_url(url: str | None) -> bool:
 
 
 def ffmpeg_cache_dir() -> Path:
-    """자동 설치된 ffmpeg.exe 가 저장되는 위치."""
-    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / APP_ID / "ffmpeg" / "bin"
+    """자동 설치된 ffmpeg.exe 가 저장되는 위치. 릴리스마다 폴더를 나눠, 예전 파일로
+    합치는 중에도 새 파일을 받을 수 있게 한다."""
+    return (Path(os.environ.get("LOCALAPPDATA") or Path.home())
+            / APP_ID / "ffmpeg" / FFMPEG_RELEASE_TAG / "bin")
+
+
+def legacy_ffmpeg_path() -> Path:
+    """1.11.9 까지 앱이 ffmpeg.exe 를 설치하던 위치."""
+    return (Path(os.environ.get("LOCALAPPDATA") or Path.home())
+            / APP_ID / "ffmpeg" / "bin" / "ffmpeg.exe")
+
+
+def is_legacy_ffmpeg(path: Path) -> bool:
+    """앱이 설치했던 예전 빌드와 크기·해시가 정확히 같은 파일인지. 실행하지 않고 본다."""
+    try:
+        size = path.stat().st_size
+        pin = next((sha for known, sha in FFMPEG_LEGACY_EXECUTABLES if known == size), None)
+        return (pin is not None and not path.is_symlink()
+                and FfmpegInstaller._sha256(path) == pin)
+    except OSError:
+        return False
 
 
 def ytdlp_cache_dir() -> str:
@@ -887,6 +940,18 @@ def config_path() -> Path:
 
 
 def find_ffmpeg() -> str | None:
+    """현재 release pin과 일치하는 ffmpeg, 없으면 이미 설치된 예전 빌드의 폴더."""
+    return _find_pinned_ffmpeg() or _find_legacy_ffmpeg()
+
+
+def _find_legacy_ffmpeg() -> str | None:
+    path = legacy_ffmpeg_path()
+    if is_legacy_ffmpeg(path) and FfmpegInstaller._smoke_test(path):
+        return str(path.parent)
+    return None
+
+
+def _find_pinned_ffmpeg() -> str | None:
     """앱 소유 cache에서 현재 release pin과 정확히 일치하는 ffmpeg만 반환."""
     target = ffmpeg_cache_dir() / "ffmpeg.exe"
     if not target.is_file() or target.is_symlink():
@@ -1911,6 +1976,13 @@ class HarvestError(RuntimeError):
         self.recovery_dir = recovery_dir
 
 
+class FfmpegNeededError(RuntimeError):
+    """FFmpeg 없이는 받을 수 없는 영상. 방식을 바꿔 다시 시도해도 같다."""
+
+    def __init__(self) -> None:
+        super().__init__("이 영상은 영상과 소리를 합치거나 변환해야 해서 FFmpeg가 필요합니다.")
+
+
 @dataclass
 class DownloadConfig:
     url: str
@@ -1969,6 +2041,8 @@ class Downloader:
         self.error_kind: str | None = None
         # MP4 호환 변환이 모두 실패해 원본 그대로 저장했는지. 완료 항목에 표시한다.
         self.compat_failed = False
+        # FFmpeg 없이 받아 표지·제목 정보를 넣지 못했는지. 완료 항목에 표시한다.
+        self.without_ffmpeg = False
 
     def cancel(self) -> bool:
         """성공 확정 전 취소만 terminal state에 반영한다. 이미 저장이 끝났으면 False."""
@@ -2293,9 +2367,11 @@ class Downloader:
         vcodec = ""
         acodec = ""
         audio_line = ""
+        covers = 0
         for line in stderr.splitlines():
             if "Stream #" not in line:
                 continue
+            covers += ": Video:" in line and "(attached pic)" in line
             if ": Video:" in line and "(attached pic)" not in line and not vcodec:
                 m = re.search(r":\s*Video:\s*([A-Za-z0-9_]+)", line)
                 if m:
@@ -2305,7 +2381,8 @@ class Downloader:
                 if m:
                     acodec = m.group(1).lower()
                     audio_line = line
-        has_ts_warn = "timescale not set" in stderr.lower()
+        # 표지도 길이가 없는 트랙이라 정상 파일에서 같은 경고가 표지 수만큼 나온다.
+        has_ts_warn = stderr.lower().count("timescale not set") > covers
         return vcodec, acodec, audio_line, has_ts_warn
 
     def _ensure_mp4_compatible(self, cfg: DownloadConfig) -> None:
@@ -2347,16 +2424,16 @@ class Downloader:
             cmd = [
                 str(ffmpeg_exe), "-y", "-hide_banner", "-loglevel", "error",
                 "-i", str(media),
-                "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "0",
+                # 본 영상 · 표지(있으면) · 소리. 표지는 다시 인코딩하지 않고 그대로 옮긴다.
+                "-map", "0:V:0", "-map", "0:disp:attached_pic?", "-map", "0:a:0?",
+                "-map_metadata", "0", "-c:v", "copy",
             ]
             if need_video:
                 cmd += [
                     *MP4_H264_ENCODERS[encoder],
-                    "-pix_fmt", "yuv420p",
-                    "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                    "-pix_fmt:v:0", "yuv420p",
+                    "-filter:v:0", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
                 ]
-            else:
-                cmd += ["-c:v", "copy"]
             if acodec:
                 if need_audio or need_video:
                     cmd += ["-c:a", "aac", "-b:a", "192k"]
@@ -2401,9 +2478,48 @@ class Downloader:
                 with contextlib.suppress(OSError):
                     tmp_conv.unlink(missing_ok=True)
 
+    @staticmethod
+    def _direct_format(cfg: DownloadConfig, ctx: dict):
+        """yt-dlp 포맷 선택 함수: 합치기·변환 없이 그대로 저장할 수 있는 파일 하나만 고른다.
+
+        고른 화질로 받을 수 있는데 낮은 화질만 바로 받아지는 경우는 조용히 낮추지 않고
+        FFmpeg 가 필요하다고 알린다."""
+        def side(f: dict) -> int:
+            return min(f.get("width") or f.get("height") or 0, f.get("height") or 0)
+
+        def direct(f: dict) -> bool:
+            if (f.get("protocol") not in ("http", "https") or f.get("fragments")
+                    or "none" in (f.get("vcodec"), f.get("acodec"))):
+                return False
+            vcodec = str(f.get("vcodec") or "h264").lower()      # 모르면 받아 본다
+            return cfg.container != "mp4" or (
+                f.get("ext") == "mp4" and vcodec.startswith(("avc", "h264")))
+
+        formats = list(ctx["formats"])                           # 좋은 것이 뒤에 온다
+        best = max((side(f) for f in formats if f.get("vcodec") != "none"), default=0)
+        wanted = min(cfg.expected_height or best, best)
+        picks = [f for f in formats if direct(f) and side(f) >= wanted]
+        if cfg.is_audio_only or not picks:
+            raise FfmpegNeededError
+        yield picks[-1]
+
+    def _without_ffmpeg(self, cfg: DownloadConfig, base: dict,
+                        plan: list[tuple[str, dict]]) -> tuple[dict, list[tuple[str, dict]]]:
+        """FFmpeg 가 없을 때의 옵션: 바로 받을 수 있는 파일만, 후처리 없이."""
+        base = {**base, "postprocessors": [], "writethumbnail": False,
+                # 지정하지 않으면 yt-dlp 가 PATH 의 확인되지 않은 ffmpeg 를 쓴다.
+                "ffmpeg_location": str(ffmpeg_cache_dir())}
+        pick = functools.partial(self._direct_format, cfg)
+        return base, [(label, {**extra, "format": pick}) for label, extra in plan
+                      if extra["format"] == cfg.format_str]      # 화질을 낮추는 시도는 뺀다
+
     def _run_inner(self, cfg: DownloadConfig) -> None:
         """run() 본체. 임시 폴더 정리는 run() 이 책임진다."""
         base = self._base_opts(cfg)
+        plan = self._attempt_plan(cfg)
+        self.without_ffmpeg = not cfg.ffmpeg_dir
+        if self.without_ffmpeg:
+            base, plan = self._without_ffmpeg(cfg, base, plan)
         # 첫 시도의 오류를 따로 붙든다. 마지막 시도는 'best/worst 로 낮춰보기'
         # 같은 최후수단이라, 유튜브에선 늘 '이 화질은 못 받는다'로 끝난다.
         # 그 메시지를 그대로 띄우면 진짜 원인(예: 저장 실패)이 가려진다.
@@ -2411,7 +2527,7 @@ class Downloader:
         last_err: str | None = None
 
         # ── 1단계: 옵션을 바꿔가며 재시도 ──────────────────────
-        for i, (label, extra) in enumerate(self._attempt_plan(cfg)):
+        for i, (label, extra) in enumerate(plan):
             if self._cancel_event.is_set():
                 self._on_done(False, DOWNLOAD_CANCELLED)
                 return
@@ -2434,6 +2550,10 @@ class Downloader:
             except yt_dlp.utils.DownloadCancelled:
                 log.info("download cancelled by user")
                 self._on_done(False, DOWNLOAD_CANCELLED)
+                return
+            except FfmpegNeededError as e:
+                self.error_kind = "ffmpeg"
+                self._on_done(False, str(e))
                 return
             except Exception as e:
                 msg = str(e)
@@ -2470,6 +2590,10 @@ class Downloader:
                 return
             except yt_dlp.utils.DownloadCancelled:
                 self._on_done(False, DOWNLOAD_CANCELLED)
+                return
+            except FfmpegNeededError as e:
+                self.error_kind = "ffmpeg"
+                self._on_done(False, str(e))
                 return
             except Exception:
                 log.exception("stage2 fallback error")
@@ -2591,6 +2715,8 @@ class Downloader:
         # (a) HTML 직접 스캔
         self._on_status("스트림 직접 탐색 중…")
         manifest = self._scan_manifest(cfg.url)
+        if manifest and not cfg.ffmpeg_dir:
+            raise FfmpegNeededError              # HLS/DASH 는 합치기가 필요하다
         if manifest and not self._cancel_event.is_set():
             log.info("stage2(a): manifest found, retrying via yt-dlp")
             if self._download_manifest(manifest, cfg, base):
@@ -3122,6 +3248,38 @@ class FfmpegAsset:
     executable_sha256: str
 
 
+# 설치 실패 이유 → 상태바와 실패 안내에 보여 줄 문장.
+FFMPEG_FAILURES = {
+    "offline": "인터넷 연결이 끊겨 FFmpeg를 받지 못했습니다. 연결을 확인해 주세요.",
+    "blocked": "보안 프로그램이나 회사·학교 인터넷이 FFmpeg를 막았습니다. "
+               "차단을 풀거나 다른 인터넷에 연결해 주세요.",
+    "hash": "받은 FFmpeg 파일이 원본과 달라 지웠습니다. 다른 인터넷에 연결해 보세요.",
+    "disk": "디스크 공간이 부족해 FFmpeg를 설치하지 못했습니다. "
+            "윈도우가 설치된 드라이브에 400MB 넘게 비워 주세요.",
+    "server": "FFmpeg를 나눠 주는 서버가 응답하지 않습니다. 잠시 뒤 다시 받아 주세요.",
+}
+
+
+def ffmpeg_failure_kind(exc: BaseException) -> str:
+    """설치 중 난 예외를 FFMPEG_FAILURES 의 이유로 나눈다."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return "blocked" if exc.code in (401, 403, 407, 451) else "server"
+    connecting = isinstance(exc, urllib.error.URLError)
+    if connecting and isinstance(exc.reason, BaseException):
+        exc = exc.reason
+    if isinstance(exc, OSError):
+        winerror = getattr(exc, "winerror", None)
+        if exc.errno == errno.ENOSPC or winerror in (39, 112):
+            return "disk"
+        # 225/226: 백신이 파일을 막음. 연결을 맺다가 거절·초기화되거나 인증서가 바뀌면 차단이다.
+        if (isinstance(exc, (PermissionError, ssl.SSLCertVerificationError))
+                or winerror in (225, 226)
+                or connecting and isinstance(exc, (ConnectionRefusedError, ConnectionResetError))):
+            return "blocked"
+        return "offline"
+    return "offline" if connecting or isinstance(exc, http.client.HTTPException) else "hash"
+
+
 class FfmpegInstaller:
     """독립 검토한 upstream archive를 자체 릴리스에 미러해 거기서 ffmpeg.exe를 설치한다.
 
@@ -3181,6 +3339,9 @@ class FfmpegInstaller:
                     # 아래의 검증 다운로드로 교체한다.
                     log.warning("cached ffmpeg rejected", exc_info=True)
 
+            if (shutil.disk_usage(target_dir).free
+                    < asset.size + asset.executable_size + 16 * 1024 * 1024):
+                raise OSError(errno.ENOSPC, "ffmpeg 를 설치할 공간이 부족합니다")
             zip_fd, zip_name = tempfile.mkstemp(
                 prefix="ffmpeg-", suffix=".zip.part", dir=str(target_dir.parent))
             os.close(zip_fd)
@@ -3203,12 +3364,14 @@ class FfmpegInstaller:
             self._verify_executable(
                 tmp_exe, asset.executable_sha256, asset.executable_size)
             if not self._smoke_test(tmp_exe):
-                raise RuntimeError("ffmpeg 실행 확인에 실패했습니다")
+                # 해시는 맞는데 실행이 안 되면 보안 프로그램이 막은 것이다.
+                raise PermissionError("ffmpeg 실행 확인에 실패했습니다")
             self._replace_with_retry(tmp_exe, target)
             tmp_exe = None
         except Exception as e:
             log.exception("ffmpeg install failed")
-            on_progress(FfmpegProgress(stage="error", message=f"설치 실패: {e}"))
+            on_progress(FfmpegProgress(
+                stage="error", message=FFMPEG_FAILURES[ffmpeg_failure_kind(e)]))
             return False
         finally:
             if tmp_zip is not None:
@@ -3225,8 +3388,11 @@ class FfmpegInstaller:
             asset.url, TRUSTED_UPDATE_HOSTS, "ffmpeg 다운로드 주소")
         req = urllib.request.Request(url, headers={"User-Agent": HTTP_UA})
         with urllib.request.urlopen(req, timeout=self.DOWNLOAD_TIMEOUT) as resp:
-            _require_trusted_response_url(
-                resp, url, TRUSTED_UPDATE_HOSTS, "ffmpeg 다운로드 리디렉션")
+            try:
+                _require_trusted_response_url(
+                    resp, url, TRUSTED_UPDATE_HOSTS, "ffmpeg 다운로드 리디렉션")
+            except RuntimeError as exc:          # 로그인·차단 안내 페이지로 돌려보낸 경우
+                raise PermissionError(str(exc)) from exc
             raw_length = resp.headers.get("Content-Length") if hasattr(resp, "headers") else None
             if raw_length:
                 try:
@@ -3252,7 +3418,7 @@ class FfmpegInstaller:
                 f.flush()
                 os.fsync(f.fileno())
         if done != asset.size:
-            raise RuntimeError("ffmpeg 다운로드가 완전하지 않습니다")
+            raise ConnectionError("ffmpeg 다운로드가 완전하지 않습니다")
 
     @classmethod
     def _resolve_asset(cls) -> FfmpegAsset:
@@ -3572,6 +3738,12 @@ def _reveal_in_explorer(path: Path) -> bool:
 class Api:
     """JS(window.pywebview.api)에서 호출하는 백엔드. 모든 사이드이펙트는 여기 격리."""
 
+    # FFmpeg 설치 상태. _ffmpeg_status 는 화면의 ffmpegStatus(문구, 준비됨, 다시 받기 표시) 인자다.
+    _ffmpeg_installing = False
+    _ffmpeg_tried_at = float("-inf")
+    _ffmpeg_status: tuple[str, bool, bool] = ("필요한 파일 준비 중…", False, False)
+    _FFMPEG_RETRY_SECONDS = 60.0     # 다운로드를 시작할 때 자동으로 다시 받는 최소 간격
+
     def __init__(self) -> None:
         # ⚠ pywebview 가 js_api 객체의 '언더스코어 아닌' 속성을 재귀적으로 탐색하다
         #   커스텀 객체(window/서비스)로 파고들어 무한재귀/COM 오류를 내고 브리지가
@@ -3696,6 +3868,7 @@ class Api:
     def _launch_worker_locked(self, job_id: str, dl: Downloader,
                               cfg: DownloadConfig, root_str: str) -> None:
         """_state_lock 보유 상태에서 다운로드 워커 스레드를 시작한다."""
+        cfg.ffmpeg_dir = self._ffmpeg_dir       # 대기하는 동안 설치가 끝났을 수 있다
         worker = threading.Thread(
             target=self._run_download_worker, args=(job_id, dl, cfg),
             name=f"download-{job_id}", daemon=True)
@@ -3743,6 +3916,7 @@ class Api:
                 no_active = not self._active and not self._queued
             if no_active:
                 self._js("setBusy(false)")
+            self._remove_legacy_ffmpeg()
 
     def _safe_job_file(self, job_id: str) -> Path | None:
         with self._state_lock:
@@ -3886,6 +4060,7 @@ class Api:
             "app_title": APP_TITLE,
             "version": APP_VERSION,
             "ffmpeg_ok": self._ffmpeg_dir is not None,
+            "ffmpeg_status": list(self._ffmpeg_status),
             "tos_accepted": cfg.get("tos_accepted") == TOS_VERSION,
             "save_dir": cfg.get("save_dir", self._default_dir()),
             "quality": cfg.get("quality", "1080p (FHD)"),
@@ -3989,7 +4164,7 @@ class Api:
                        analysis_id: str = "") -> dict:
         result = self._start_download(job_id, url, quality, fmt, analysis_id)
         if not result["ok"]:
-            result["error_kind"] = classify_error(result["error"])
+            result.setdefault("error_kind", classify_error(result["error"]))
         return result
 
     def _start_download(self, job_id: str, url: str, quality: str, fmt: str,
@@ -4018,8 +4193,10 @@ class Api:
             ffmpeg_dir = self._ffmpeg_dir
             save_value = self._cfg.get("save_dir", self._default_dir())
         is_audio = "음성만" in quality
-        if ffmpeg_dir is None:
-            return {"ok": False, "error": "ffmpeg 준비 중입니다. 잠시 후 다시 시도하세요"}
+        self._start_ffmpeg_install(self._FFMPEG_RETRY_SECONDS)
+        if ffmpeg_dir is None and is_audio:      # 영상은 합치기 없이 받을 수 있는지 받아 보고 정한다
+            return {"ok": False, "error_kind": "ffmpeg",
+                    "error": "MP3로 바꾸려면 FFmpeg가 필요합니다. " + self._ffmpeg_status[0]}
         save_dir = Path(str(save_value))
         try:
             save_dir.mkdir(parents=True, exist_ok=True)
@@ -4347,7 +4524,8 @@ class Api:
                             target, fname, dims[0], dims[1])
         self._js_call("dlDone", jid, {
             "size": size, "file": fname, "res": res, "warn": warn,
-            "compat_failed": bool(getattr(dl, "compat_failed", False))})
+            "compat_failed": bool(getattr(dl, "compat_failed", False)),
+            "without_ffmpeg": bool(getattr(dl, "without_ffmpeg", False))})
 
     def _on_done(self, jid: str, ok: bool, err: str | None) -> None:
         if not self._valid_job_id(jid):
@@ -4366,6 +4544,8 @@ class Api:
             with self._state_lock:
                 dl = self._active.get(jid)
             kind = getattr(dl, "error_kind", None) or classify_error(err)
+            if kind == "ffmpeg" and self._ffmpeg_dir is None:
+                msg += " " + self._ffmpeg_status[0]
             self._js_call("dlError", jid, msg, kind)
 
     # ---------------- 백그라운드 (시작 후) ----------------
@@ -4373,8 +4553,8 @@ class Api:
     def _post_init(self) -> None:
         """WebView 시작 콜백. 종료 시 추적할 background 작업만 시작한다."""
         self._start_background("publisher-updater", self._automatic_update_loop)
-        if self._ffmpeg_dir is None:
-            self._start_background("ffmpeg-installer", self._install_ffmpeg)
+        self._start_ffmpeg_install()
+        self._start_background("ffmpeg-cleanup", self._remove_legacy_ffmpeg)
         # 클립보드 자동 감지는 두지 않는다 — 사용자가 링크 칸에 '붙여넣을 때만'
         # 팝업이 뜨게 한다(복사만 해도 자동으로 뜨는 동작 제거).
 
@@ -4515,19 +4695,69 @@ class Api:
         self._js_call("appUpdate", "error", 0,
                       redact_urls_in_text(str(msg))[:200])
 
+    def retry_ffmpeg(self) -> dict:
+        """상태바의 '다시 받기'. 이미 받는 중이면 새로 시작하지 않는다."""
+        return {"ok": self._start_ffmpeg_install()}
+
+    def _start_ffmpeg_install(self, cooldown: float = 0.0) -> bool:
+        """새 FFmpeg 가 없고 받는 중도 아니면 설치를 시작한다."""
+        with self._state_lock:
+            if (self._ffmpeg_installing
+                    or self._ffmpeg_dir not in (None, str(legacy_ffmpeg_path().parent))
+                    or time.monotonic() - self._ffmpeg_tried_at < cooldown):
+                return False
+            self._ffmpeg_installing = self._start_background(
+                "ffmpeg-installer", self._install_ffmpeg)
+            return self._ffmpeg_installing
+
+    def _set_ffmpeg_status(self, text: str, ok: bool = False, retry: bool = False) -> None:
+        self._ffmpeg_status = (text, ok, retry)
+        self._js_call("ffmpegStatus", text, ok, retry)
+
     def _install_ffmpeg(self) -> None:
+        failure = ""
+
         def cb(p: FfmpegProgress) -> None:
+            nonlocal failure
             if p.stage == "downloading":
-                self._js_call("ffmpegStatus", "필요한 파일 받는 중… " + p.message, False)
+                self._set_ffmpeg_status("필요한 파일 받는 중… " + p.message)
             elif p.stage == "extracting":
-                self._js_call("ffmpegStatus", "설치 중…", False)
+                self._set_ffmpeg_status("설치 중…")
             elif p.stage == "done":
+                ready = find_ffmpeg()
                 with self._state_lock:
-                    self._ffmpeg_dir = find_ffmpeg()
-                self._js_call("ffmpegStatus", "준비 완료", True)
+                    self._ffmpeg_dir = ready
+                if ready == str(ffmpeg_cache_dir()):
+                    self._set_ffmpeg_status("준비 완료", ok=True)
+                else:                            # 설치 직후 보안 프로그램이 막거나 지운 경우
+                    failure = FFMPEG_FAILURES["blocked"]
             elif p.stage == "error":
-                self._js_call("ffmpegStatus", "파일 설치 실패: " + p.message, False)
+                failure = p.message
         self._installer.install(cb)
+        with self._state_lock:                   # '다시 받기'를 보이기 전에 풀어 둔다
+            self._ffmpeg_installing = False
+            self._ffmpeg_tried_at = time.monotonic()
+        if failure:
+            self._set_ffmpeg_status(
+                failure + (" 그동안 예전 FFmpeg로 계속 저장합니다." if self._ffmpeg_dir else ""),
+                retry=True)
+        self._remove_legacy_ffmpeg()
+
+    def _remove_legacy_ffmpeg(self) -> None:
+        """새 FFmpeg 를 쓰고 있고 진행 중인 작업이 없으면 앱이 설치한 예전 파일만 지운다."""
+        path = legacy_ffmpeg_path()
+        with self._state_lock:
+            # 새 폴더로 바뀐 뒤에 시작하는 작업은 예전 파일을 쓰지 않는다.
+            if self._active or self._ffmpeg_dir != str(ffmpeg_cache_dir()):
+                return
+        if not is_legacy_ffmpeg(path):
+            return
+        try:
+            path.unlink()
+            log.info("legacy ffmpeg removed")
+            path.parent.rmdir()                  # 다른 파일이 있으면 폴더는 남는다
+        except OSError:
+            log.info("legacy ffmpeg cleanup incomplete", exc_info=True)
 
 
 # ============================================================

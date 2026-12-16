@@ -299,3 +299,20 @@ test('toast sits above the banner and the status bar',()=>{
 test('the page cannot choose the promo address',()=>{
  assert.match(script,/function openPromo\(\)\{ api\(\)\.open_promo\(\); \}/);assert.doesNotMatch(script,/promo_url/);
 });
+
+// ---------------- FFmpeg 준비 ----------------
+test('a failed FFmpeg install shows why and can be retried without a restart',async()=>{
+ const ui=await open({},{ffmpeg_ok:false,ffmpeg_status:['인터넷 연결이 끊겼습니다',false,true]});   // 화면보다 먼저 실패한 경우
+ assert.equal(ui.ids.stPath.textContent,'인터넷 연결이 끊겼습니다');assert.equal(ui.ids.stRetry.style.display,'');
+ ui.ctx.retryFfmpeg();
+ assert.equal(ui.count('retry_ffmpeg'),1);assert.equal(ui.ids.stRetry.style.display,'none');
+ ui.ctx.ffmpegStatus('디스크 공간이 부족합니다',false,true);
+ assert.equal(ui.ids.stRetry.style.display,'');assert.equal(ui.ids.stLeft.title,'디스크 공간이 부족합니다');
+ ui.ctx.ffmpegStatus('준비 완료',true,false);
+ assert.equal(ui.ids.stRetry.style.display,'none');assert.equal(ui.ids.stPath.textContent,'C:\\v');
+});
+test('a video saved without FFmpeg says what is missing',async()=>{
+ const ui=await open({},{smart:true});const [id]=await startJobs(ui,1);
+ ui.ctx.dlDone(id,{size:'1 MB',file:'a.mp4',without_ffmpeg:true});
+ assert.match(ui.ctx.metaFor(ui.S.jobs[id]).meta,/완료 · 표지·제목 정보 없이 저장/);
+});
