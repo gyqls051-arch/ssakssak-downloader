@@ -68,6 +68,12 @@ Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
 ; 바탕화면 아이콘 - 기본 체크됨
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
+[InstallDelete]
+; PO Token 서버·Node package·플러그인 폴더는 통째로 지운 뒤 새로 복사한다.
+; 설치된 파일은 번들과 정확히 같아야 한다.
+Type: filesandordirs; Name: "{app}\potprovider\server"
+Type: filesandordirs; Name: "{app}\potprovider\plugin"
+
 [Files]
 Source: "APP-ICON-LICENSE.txt"; DestDir: "{app}\docs"; Flags: ignoreversion
 ; 서명·버전 검증을 마친 내부 앱. 이 raw EXE 자체는 배포 금지.
@@ -80,6 +86,8 @@ Source: "{#PotBundleDir}\*"; DestDir: "{app}\potprovider"; Flags: ignoreversion 
 Source: "docs\licenses\*"; DestDir: "{app}\docs\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "docs\AUTOMATIC-UPDATES.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "docs\EULA.txt"; DestDir: "{app}\docs"; Flags: ignoreversion
+; EULA 제2조가 가리키는 싹싹김치 프리웨어 라이선스 원문.
+Source: "LICENSE"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "docs\PRIVACY.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "docs\THIRD-PARTY-NOTICES.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "build\release-metadata\python-packages.json"; DestDir: "{app}\docs"; Flags: ignoreversion

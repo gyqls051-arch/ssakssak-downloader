@@ -10,11 +10,12 @@
      claude.ai/design '싹싹김치 화이트톤 UI' 시안을 pywebview(Edge Chromium)에서
      그대로 동작하도록 순수 HTML/CSS/JS 로 재구현한 것. */
   :root{
-    --accent:#fe780b;          /* 프라이머리(오렌지) */
+    --accent:#fe780b;          /* 프라이머리(오렌지) — 막대·테두리·아이콘 전용 */
+    --accent-strong:#B84900;   /* 글자가 올라가거나 글자로 쓰는 오렌지 (흰색과 5.26:1) */
     --accent-soft:#FFF1E5;     /* 선택/배경 약하게 */
     --ink:#1B1B1B; --ink2:#22262B; --ink3:#3A3A3C;
-    --muted:#7C7C80; --muted2:#8A8A8E; --muted3:#9298A0;
-    --green:#1F9E55; --danger:#C42B1C;
+    --muted:#5F5F64; --muted2:#5F5F64; --muted3:#5F5F64;   /* 쓰이는 모든 바탕에서 4.5:1 이상 */
+    --green:#15753D; --warn:#8A5A00; --danger:#C42B1C;
   }
   *{box-sizing:border-box}
   html,body{margin:0;height:100%}
@@ -23,7 +24,7 @@
        font-size:13px;color:var(--ink);background:#fff;
        -webkit-font-smoothing:antialiased;user-select:none;overflow:hidden}
   input{font-family:inherit}
-  input::placeholder{color:#A8A8AC}
+  input::placeholder{color:#6B6B6F}
   input:focus{outline:none}
   ::selection{background:rgba(254,120,11,.18)}
   ::-webkit-scrollbar{width:13px}
@@ -53,16 +54,16 @@
   .toolbar{display:flex;align-items:center;gap:12px;height:58px;padding:0 16px;
            background:#fff;border-bottom:1px solid #ECECEF;flex:none}
   .btn-primary{display:inline-flex;align-items:center;gap:8px;height:36px;padding:0 16px;
-               border-radius:5px;border:none;background:var(--accent);color:#fff;
+               border-radius:5px;border:none;background:var(--accent-strong);color:#fff;
                font-size:13.5px;font-weight:700;font-family:inherit;cursor:default}
-  .btn-primary:hover{filter:brightness(1.06)} .btn-primary:active{filter:brightness(.95)}
+  .btn-primary:hover{filter:brightness(.92)} .btn-primary:active{filter:brightness(.84)}
   .btn-primary[disabled]{filter:saturate(.6) brightness(1.05);cursor:default}
   .grow{flex:1}
   .smart{display:inline-flex;align-items:center;gap:9px;height:36px;padding:0 12px;
          border-radius:5px;border:none;background:transparent;cursor:default}
   .smart:hover{background:#F2F2F4}
   .smart .lbl{font-size:12.5px;font-weight:600;color:var(--ink3)}
-  .switch{position:relative;width:34px;height:19px;border-radius:999px;background:#C9C9CE;transition:background .15s}
+  .switch{position:relative;width:34px;height:19px;border-radius:999px;background:#8A8A8E;transition:background .15s}
   .knob{position:absolute;top:2px;left:2px;width:15px;height:15px;border-radius:50%;
         background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.3);transition:left .15s}
   .vdiv{width:1px;height:22px;background:#E4E4E7}
@@ -76,9 +77,9 @@
   .ft{display:inline-flex;align-items:center;height:30px;padding:0 12px;border-radius:6px;
       border:none;background:transparent;cursor:default;font-size:12.5px;font-weight:500;
       color:var(--muted);font-family:inherit}
-  .ft .c{font-size:11px;font-weight:700;color:#B0B0B4;margin-left:5px}
+  .ft .c{font-size:11px;font-weight:700;color:var(--muted);margin-left:5px}
   .ft.on{font-weight:700;color:var(--ink);background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.1)}
-  .ft.on .c{color:var(--accent)}
+  .ft.on .c{color:var(--accent-strong)}
   .clear{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 10px;border-radius:5px;
          border:none;background:transparent;color:var(--muted);font-size:12px;font-weight:600;
          font-family:inherit;cursor:default}
@@ -113,7 +114,8 @@
   .act{display:flex;align-items:center;justify-content:center;width:30px;height:30px;border-radius:5px;
        border:none;background:transparent;color:#6B6B6F;cursor:pointer;font-family:inherit}
   .act:hover{background:#E8E8EB}
-  .act.x{color:#9A9A9E} .act.x:hover{background:#E8E8EB;color:var(--danger)}
+  .act:disabled{opacity:.4;cursor:default}
+  .act.x{color:#6B6B6F} .act.x:hover{background:#E8E8EB;color:var(--danger)}
 
   .empty{display:flex;flex-direction:column;align-items:center;justify-content:center;
          gap:12px;padding:74px 20px;text-align:center}
@@ -121,7 +123,8 @@
             border-radius:14px;background:var(--accent-soft)}
   .empty-t{font-size:15px;font-weight:700;color:var(--ink3)}
   .empty-d{font-size:13px;color:var(--muted2);line-height:1.6}
-  .empty-d b{color:var(--accent)}
+  .empty-d b{color:var(--accent-strong)}
+  :is(button,input,summary,[role=button]):focus-visible{outline:2px solid var(--accent-strong);outline-offset:-2px}
 
   /* ── 상태바 ── */
   .statusbar{display:flex;align-items:center;justify-content:space-between;gap:14px;height:26px;
@@ -138,6 +141,8 @@
   .modal{width:560px;max-width:100%;max-height:100%;display:flex;flex-direction:column;
          background:#fff;border:1px solid #D8D8DB;border-radius:8px;
          box-shadow:0 24px 60px rgba(0,0,0,.35);overflow:hidden;animation:pop .16s ease}
+  .mscroll{flex:1 1 auto;min-height:0;overflow-y:auto}      /* 길면 안쪽만 스크롤 */
+  .mhead,.savebar,.mfoot{flex:none}                        /* 제목·버튼은 항상 보인다 */
   .mhead{display:flex;align-items:center;justify-content:space-between;padding:13px 16px;
          background:#F6F6F7;border-bottom:1px solid #E6E6E9}
   .mhead .mt{font-size:13.5px;font-weight:700;color:var(--ink)}
@@ -161,7 +166,7 @@
   .vright{flex:1;min-width:0;display:flex;flex-direction:column}
   .tabs{display:flex;gap:3px;padding:3px;background:#EEEEF0;border-radius:6px;margin-bottom:11px}
   .seg{flex:1;height:30px;border-radius:5px;border:none;cursor:default;font-size:12.5px;font-weight:700;
-       font-family:inherit;background:transparent;color:#85898F;transition:all .12s}
+       font-family:inherit;background:transparent;color:var(--muted);transition:all .12s}
   .seg.on{background:#fff;color:#1B1D21;box-shadow:0 1px 2px rgba(0,0,0,.12)}
   #mPicker{display:flex;flex-direction:column;gap:8px;max-height:210px;overflow-y:auto;padding-right:4px}
   .fmtrow{display:flex;gap:6px}
@@ -195,7 +200,16 @@
            border-radius:50%;animation:spin .8s linear infinite}
   .mload{display:flex;flex-direction:column;align-items:center;gap:13px;padding:40px 0}
   .mload .t{font-size:12.5px;color:var(--muted)}
-  .merr{padding:22px 18px;font-size:12.5px;color:var(--danger);line-height:1.55}
+  #mErr,#mContent{display:none;flex:1 1 auto;min-height:0;flex-direction:column}
+  .merr .mscroll{padding:20px 18px 16px}
+  .merr .et{font-size:15px;font-weight:700;color:var(--ink);overflow-wrap:anywhere}
+  .merr .ec,.merr .ef{font-size:12.5px;line-height:1.6;color:var(--ink3);margin-top:7px;overflow-wrap:anywhere}
+  .merr .ef{font-weight:600}
+  .merr details{margin-top:14px;font-size:11.5px;color:var(--muted)}
+  .merr summary{cursor:pointer;width:max-content}
+  .merr pre{margin:8px 0 0;padding:10px 11px;max-height:120px;overflow:auto;border-radius:5px;background:#F5F5F7;
+            color:#4A4A4E;font-size:11px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
+  @media (max-width:600px){ .vinfo{flex-direction:column} .vright{width:100%} }   /* 화면 확대 */
 
   /* 설정 모달 */
   .field-lbl{font-size:11px;font-weight:700;color:var(--muted2);letter-spacing:.04em}
@@ -204,7 +218,7 @@
 
   /* 약관 모달 */
   .tos-item{display:flex;gap:11px;align-items:flex-start;margin-bottom:11px}
-  .tos-num{flex:none;width:20px;height:20px;border-radius:50%;background:var(--accent-soft);color:var(--accent);
+  .tos-num{flex:none;width:20px;height:20px;border-radius:50%;background:var(--accent-soft);color:var(--accent-strong);
            font-size:11px;font-weight:800;display:flex;align-items:center;justify-content:center;margin-top:1px}
   .tos-txt{font-size:12.5px;color:#3A3F48;line-height:1.55}
   .tos-agree{display:flex;align-items:center;gap:8px;cursor:default;margin:4px 0 13px}
@@ -233,7 +247,7 @@
   .adbar:hover{filter:brightness(1.06)}
   .ad-img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:2}  /* 사용자 디자인 배너 */
   .adtag{position:absolute;top:7px;right:9px;z-index:3;font-size:8px;font-weight:800;letter-spacing:.1em;
-         color:rgba(255,255,255,.4);border:1px solid rgba(255,255,255,.22);border-radius:3px;padding:0 4px}
+         color:#fff;background:rgba(20,24,34,.78);border-radius:3px;padding:1px 4px}
   .ad-o{flex:none;width:46px;height:46px;border-radius:10px;background:linear-gradient(150deg,#ff8a4c,#ff5a2e);
         display:flex;align-items:center;justify-content:center;color:#fff;font-size:22px;font-weight:900;
         box-shadow:0 3px 10px rgba(255,90,46,.4)}
@@ -242,7 +256,7 @@
   .ad-pill{font-size:9.5px;font-weight:700;color:#ffb892;background:rgba(255,122,69,.16);border-radius:3px;padding:1px 6px}
   .ad-t2{font-size:12.5px;color:#cdd3e2;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .ad-cta{flex:none;display:inline-flex;align-items:center;height:34px;padding:0 16px;border-radius:999px;
-          background:linear-gradient(150deg,#ff8a4c,#ff5a2e);color:#fff;font-size:13px;font-weight:700;
+          background:var(--accent-strong);color:#fff;font-size:13px;font-weight:700;
           box-shadow:0 3px 10px rgba(255,90,46,.32)}
 
   /* 새 버전 알림 배너 (업데이트 체크 → Python 이 updateAvailable() 호출) */
@@ -252,8 +266,8 @@
   .updbar .t{flex:1;min-width:0;font-size:12.5px;font-weight:600;color:var(--ink3);
              white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .updbar .go{flex:none;height:28px;padding:0 14px;border-radius:5px;border:none;cursor:default;
-              background:var(--accent);color:#fff;font-size:12px;font-weight:700;font-family:inherit}
-  .updbar .go:hover{filter:brightness(1.06)}
+              background:var(--accent-strong);color:#fff;font-size:12px;font-weight:700;font-family:inherit}
+  .updbar .go:hover{filter:brightness(.92)}
   .updbar .go:disabled{opacity:.5;filter:none}
   /* 자동 업데이트 진행률 — 받는 동안에만 보인다 */
   .updbar .bar{flex:none;display:none;width:110px;height:5px;border-radius:3px;
@@ -265,7 +279,7 @@
   .upd-ic{width:44px;height:44px;border-radius:12px;background:var(--accent-soft);
           display:flex;align-items:center;justify-content:center;flex:none}
   .upd-ver{display:inline-flex;align-items:center;padding:2px 8px;border-radius:99px;
-           background:var(--accent-soft);color:var(--accent);font-size:11.5px;font-weight:700}
+           background:var(--accent-soft);color:var(--accent-strong);font-size:11.5px;font-weight:700}
   .upd-prog{display:none;margin-top:14px;padding:11px 12px;border-radius:7px;
             background:#FAFBFB;border:1px solid #ECEEEF}
   .upd-prog.on{display:block}
@@ -277,7 +291,8 @@
   .upd-err.on{display:block}
 
   /* 토스트 */
-  #toast{position:fixed;left:50%;bottom:42px;transform:translateX(-50%);z-index:90;
+  /* 상태줄(26) + 띠배너(100) + 여백(10) 위에 띄워 겹치지 않게 한다 */
+  #toast{position:fixed;left:50%;bottom:146px;transform:translateX(-50%);z-index:90;
          max-width:80%;padding:10px 16px;border-radius:8px;background:rgba(27,27,29,.92);color:#fff;
          font-size:12.5px;font-weight:600;box-shadow:0 8px 24px rgba(0,0,0,.3);
          opacity:0;pointer-events:none;transition:opacity .2s,transform .2s}
@@ -294,15 +309,15 @@
       <span class="tb-name" id="appTitle">싹싹김치 비디오 다운로더</span>
     </div>
     <div class="caps">
-      <div class="cap" title="최소화" onclick="api().win_minimize()"><svg width="10" height="10" viewBox="0 0 12 12"><rect x="1" y="5.5" width="10" height="1" fill="currentColor"/></svg></div>
-      <div class="cap" title="최대화" onclick="api().win_maximize()"><svg width="10" height="10" viewBox="0 0 12 12" fill="none"><rect x="1.8" y="1.8" width="8.4" height="8.4" stroke="currentColor" stroke-width="1.1"/></svg></div>
-      <div class="cap close" title="닫기" onclick="api().win_close()"><svg width="10" height="10" viewBox="0 0 12 12"><path d="M1.5 1.5 10.5 10.5M10.5 1.5 1.5 10.5" stroke="currentColor" stroke-width="1.2"/></svg></div>
+      <div class="cap" role="button" tabindex="0" aria-label="최소화" title="최소화" onclick="api().win_minimize()"><svg width="10" height="10" viewBox="0 0 12 12"><rect x="1" y="5.5" width="10" height="1" fill="currentColor"/></svg></div>
+      <div class="cap" role="button" tabindex="0" aria-label="최대화" title="최대화" onclick="api().win_maximize()"><svg width="10" height="10" viewBox="0 0 12 12" fill="none"><rect x="1.8" y="1.8" width="8.4" height="8.4" stroke="currentColor" stroke-width="1.1"/></svg></div>
+      <div class="cap close" role="button" tabindex="0" aria-label="닫기" title="닫기" onclick="api().win_close()"><svg width="10" height="10" viewBox="0 0 12 12"><path d="M1.5 1.5 10.5 10.5M10.5 1.5 1.5 10.5" stroke="currentColor" stroke-width="1.2"/></svg></div>
     </div>
   </div>
 
   <!-- 툴바 -->
   <div class="toolbar">
-    <button class="btn-primary" id="pasteBtn" onclick="pasteAnalyze()">
+    <button class="btn-primary js-start" id="pasteBtn" onclick="pasteAnalyze()">
       <span id="pasteIcon" style="display:inline-flex"><svg width="16" height="16" viewBox="0 0 24 24" fill="none"><rect x="8" y="3" width="8" height="4" rx="1" stroke="#fff" stroke-width="1.9"/><path d="M16 5h2a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2" stroke="#fff" stroke-width="1.9"/><path d="M12 11v6m0 0 2-2M12 17l-2-2" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
       <span id="pasteLbl">링크 붙여넣기</span>
     </button>
@@ -335,14 +350,14 @@
     <span class="t" id="updText"></span>
     <span class="bar"><i id="updFill"></i></span>
     <button class="go" id="updGo">지금 업데이트</button>
-    <button class="mx" id="updClose" onclick="$('updBar').classList.remove('on')">✕</button>
+    <button class="mx" aria-label="닫기" id="updClose" onclick="$('updBar').classList.remove('on')">✕</button>
   </div>
 
   <!-- 목록 -->
   <div class="list" id="list"></div>
 
   <!-- 하단 OFFCUT 띠배너 — web_ui/banner.png 넣으면 자동으로 그 이미지로 교체됨 -->
-  <div class="adbar" onclick="openPromo()">
+  <div class="adbar" role="button" tabindex="0" aria-label="광고: OFFCUT STUDIO 알아보기" onclick="openPromo()">
     <img class="ad-img" src="banner.png" alt="" onerror="this.remove()">
     <span class="adtag">AD</span>
     <div class="ad-o">O</div>
@@ -355,7 +370,7 @@
 
   <!-- 상태바 -->
   <div class="statusbar">
-    <div class="st-left" id="stLeft" onclick="api().open_folder()" title="저장 폴더 열기">
+    <div class="st-left" id="stLeft" role="button" tabindex="0" aria-label="저장 폴더 열기" onclick="api().open_folder()" title="저장 폴더 열기">
       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" style="flex:none"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" stroke="#9A9A9E" stroke-width="1.6" stroke-linejoin="round"/></svg>
       <span id="stPath">준비 확인 중…</span>
     </div>
@@ -365,14 +380,25 @@
 
 <!-- 분석 / 다운로드 모달 -->
 <div class="overlay" id="ovPaste" onclick="if(event.target===this)closePaste()">
-  <div class="modal">
-    <div class="mhead"><span class="mt">동영상 다운로드</span><button class="mx" onclick="closePaste()">✕</button></div>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="pasteTitle">
+    <div class="mhead"><span class="mt" id="pasteTitle">동영상 다운로드</span><button class="mx" aria-label="닫기" onclick="closePaste()">✕</button></div>
 
-    <div id="mLoading" class="mload"><div class="spinner"></div><div class="t">영상 정보 분석 중…</div></div>
-    <div id="mErr" class="merr" style="display:none"></div>
+    <div id="mLoading" class="mload"><div class="spinner"></div><div class="t">영상 정보 분석 중…</div><button class="btn-cancel" id="mLoadClose" onclick="closePaste()">창 닫기</button></div>
+    <div id="mErr" class="merr" role="alert">
+      <div class="mscroll">
+      <div class="et" id="mErrTitle"></div>
+      <div class="ec" id="mErrCause"></div>
+      <div class="ef" id="mErrFix"></div>
+      <details id="mErrMore"><summary>자세한 오류 내용</summary><pre id="mErrDetail"></pre></details>
+      </div>
+      <div class="mfoot">
+        <button class="btn-cancel" onclick="closePaste()">닫기</button>
+        <button class="btn-primary" id="mErrRetry">다시 시도</button>
+      </div>
+    </div>
 
-    <div id="mContent" style="display:none">
-      <div class="mbody-pad">
+    <div id="mContent">
+      <div class="mbody-pad mscroll">
         <div class="vinfo">
           <div class="vleft">
             <div class="vthumb" id="mThumb"><div class="vplay"><svg width="18" height="18" viewBox="0 0 24 24" fill="#15171A"><path d="M8 5.5v13l11-6.5z"/></svg></div></div>
@@ -395,7 +421,7 @@
       </div>
       <div class="mfoot">
         <button class="btn-cancel" onclick="closePaste()">취소</button>
-        <button class="btn-primary" onclick="confirmDownload()">
+        <button class="btn-primary js-start" id="mConfirm" onclick="confirmDownload()">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M12 4v11m0 0 4.5-4.5M12 15l-4.5-4.5M5 19h14" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
           다운로드
         </button>
@@ -406,12 +432,12 @@
 
 <!-- 설정 모달 -->
 <div class="overlay" id="ovSettings" onclick="if(event.target===this)closeSettings()">
-  <div class="modal" style="width:460px">
-    <div class="mhead"><span class="mt">설정</span><button class="mx" onclick="closeSettings()">✕</button></div>
-    <div class="mbody-pad">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle" style="width:460px">
+    <div class="mhead"><span class="mt" id="settingsTitle">설정</span><button class="mx" aria-label="닫기" onclick="closeSettings()">✕</button></div>
+    <div class="mbody-pad mscroll">
       <div class="field-lbl">저장 위치</div>
       <div style="display:flex;gap:7px;margin-top:8px;align-items:center">
-        <input id="setPath" type="text" class="pathinput" readonly>
+        <input id="setPath" type="text" class="pathinput" aria-label="저장 위치" readonly>
         <button class="btn-sec" style="height:34px;padding:0 16px" onclick="pickFolder()">찾기</button>
         <button class="btn-sec" style="height:34px;padding:0 16px" onclick="api().open_folder()">열기</button>
       </div>
@@ -430,21 +456,36 @@
         <button class="btn-sec" style="height:30px;padding:0 14px" onclick="checkUpdates()">업데이트 확인</button>
       </div>
     </div>
-    <div class="mfoot"><button class="btn-primary" onclick="closeSettings()">완료</button></div>
+    <div class="mfoot"><button class="btn-primary" id="setDone" onclick="closeSettings()">완료</button></div>
+  </div>
+</div>
+
+<!-- 다운로드 중단 확인 -->
+<div class="overlay" id="ovStop" onclick="if(event.target===this)closeStop()">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="stopHead" aria-describedby="stopTitle" style="width:404px">
+    <div class="mscroll" style="padding:20px">
+      <div id="stopHead" style="font-size:15px;font-weight:700;color:var(--ink)">다운로드를 중단할까요?</div>
+      <div id="stopTitle" style="font-size:12.5px;font-weight:600;color:var(--ink3);margin-top:8px;overflow-wrap:anywhere"></div>
+      <div style="font-size:12px;color:var(--muted);margin-top:6px;line-height:1.55">지금까지 받은 부분은 지워지고 목록에서도 빠집니다. 이미 완료한 파일은 그대로 남습니다.</div>
+    </div>
+    <div class="mfoot">
+      <button class="btn-cancel" id="stopKeep" onclick="closeStop()">계속 받기</button>
+      <button class="btn-primary" onclick="confirmStop()">중단하기</button>
+    </div>
   </div>
 </div>
 
 <!-- 진행 중 작업 종료 확인 (광고 없음) -->
-<div class="overlay" id="ovExit" onclick="if(event.target===this)$('ovExit').classList.remove('on')">
-  <div class="modal" style="width:404px">
+<div class="overlay" id="ovExit" onclick="if(event.target===this)closeOverlay('ovExit')">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="exitHead" aria-describedby="exitSub" style="width:404px">
     <div style="padding:20px 20px 0;text-align:center">
-      <div style="font-size:15px;font-weight:700;color:var(--ink)">이용해 주셔서 감사합니다</div>
+      <div id="exitHead" style="font-size:15px;font-weight:700;color:var(--ink)">이용해 주셔서 감사합니다</div>
       <div style="font-size:12px;color:var(--muted2);margin-top:4px" id="exitSub">다음에 또 만나요</div>
     </div>
     <div style="padding:18px 20px 20px">
       <div style="display:flex;gap:8px;margin-top:14px">
         <button class="btn-cancel" style="flex:1;height:38px;display:none" id="exitStay"
-                onclick="$('ovExit').classList.remove('on')">계속 사용</button>
+                onclick="closeOverlay('ovExit')">계속 사용</button>
         <button class="btn-cancel" style="flex:1;height:38px" id="exitQuit" onclick="closeExit()">닫기</button>
       </div>
     </div>
@@ -453,15 +494,15 @@
 
 <!-- 업데이트 안내 모달 -->
 <div class="overlay" id="ovUpdate" style="z-index:65;background:rgba(20,20,22,.48)" onclick="if(event.target===this)closeUpdateModal()">
-  <div class="modal" style="width:420px">
-    <div style="padding:22px 22px 16px">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="updHead" style="width:420px">
+    <div class="mscroll" style="padding:22px 22px 16px">
       <div style="display:flex;align-items:center;gap:12px">
         <div class="upd-ic">
           <svg width="22" height="22" viewBox="0 0 24 24" fill="none"><path d="M12 4v10m0 0 4-4m-4 4-4-4M5 19h14" stroke="#fe780b" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </div>
         <div style="min-width:0;flex:1">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <span style="font-size:16px;font-weight:800;color:var(--ink)">업데이트 해야합니다</span>
+            <span id="updHead" style="font-size:16px;font-weight:800;color:var(--ink)">업데이트 해야합니다</span>
             <span class="upd-ver" id="updModalVer"></span>
           </div>
           <div style="font-size:12px;color:var(--muted);margin-top:2px">새 버전이 준비되었습니다</div>
@@ -485,18 +526,18 @@
 
 <!-- 약관 모달 -->
 <div class="overlay" id="ovTos" style="z-index:70;background:rgba(20,20,22,.5)">
-  <div class="modal" style="width:484px">
-    <div style="padding:18px 20px 14px;border-bottom:1px solid #EEF0F2">
-      <div style="font-size:14.5px;font-weight:700;color:var(--ink)">이용약관 및 면책 고지</div>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="tosHead" style="width:484px">
+    <div style="flex:none;padding:18px 20px 14px;border-bottom:1px solid #EEF0F2">
+      <div id="tosHead" style="font-size:14.5px;font-weight:700;color:var(--ink)">이용약관 및 면책 고지</div>
       <div style="font-size:12px;color:var(--muted);margin-top:5px;line-height:1.5">본 프로그램은 사용자가 접근 권한을 가진 영상을 개인적으로 저장하기 위한 도구입니다. 사용 전 아래 내용에 동의해 주세요.</div>
     </div>
-    <div style="padding:14px 20px;overflow:auto">
+    <div class="mscroll" style="padding:14px 20px">
       <div class="tos-item"><span class="tos-num">1</span><div class="tos-txt">저작권 준수 책임은 전적으로 <b style="color:var(--ink)">사용자 본인</b>에게 있습니다. 저작권자의 허락 없이 보호되는 콘텐츠를 다운로드·복제·배포하면 법에 저촉될 수 있습니다.</div></div>
       <div class="tos-item"><span class="tos-num">2</span><div class="tos-txt">YouTube 등 각 사이트의 이용약관을 준수해야 합니다.</div></div>
       <div class="tos-item"><span class="tos-num">3</span><div class="tos-txt">DRM(기술적 보호조치)이 적용된 콘텐츠는 다운로드하지 않습니다.</div></div>
       <div class="tos-item"><span class="tos-num">4</span><div class="tos-txt">본 프로그램은 '있는 그대로(AS-IS)' 제공되며, 사용으로 인한 직·간접적 손해에 대해 제작자는 책임지지 않습니다.</div></div>
     </div>
-    <div style="padding:14px 20px 16px;border-top:1px solid #EEF0F2;background:#FBFBFC">
+    <div style="flex:none;padding:14px 20px 16px;border-top:1px solid #EEF0F2;background:#FBFBFC">
       <label class="tos-agree"><input type="checkbox" id="tosChk" style="width:16px;height:16px;accent-color:var(--accent)"><span style="font-size:12.5px;color:var(--ink3);font-weight:600">위 내용을 모두 확인했으며 동의합니다</span></label>
       <div style="display:flex;gap:8px">
         <button class="btn-cancel" onclick="api().win_close()">종료</button>
@@ -506,7 +547,7 @@
   </div>
 </div>
 
-<div id="toast"></div>
+<div id="toast" role="status" aria-live="polite"></div>
 
 <script>
 'use strict';
@@ -573,12 +614,69 @@ async function boot(){
   S.smart = localStorage.getItem('ssk_smart') === '1';
   if(!S.init.ffmpeg_ok) S.ffmpegMsg = '필요한 파일 준비 중…';
   renderSmart(); renderFilters(); renderList(); renderStatus();
-  if(!S.init.tos_accepted) $('ovTos').classList.add('on');
+  if(!S.init.tos_accepted) openOverlay('ovTos', 'tosChk');
 
 }
 // pywebview 브리지 준비 레이스 양쪽 대비
 (function(){ if(window.pywebview && window.pywebview.api) boot();
   else window.addEventListener('pywebviewready', boot); })();
+
+/* ── 모달 공통: 배경 비활성화 · 포커스 가두기 · 닫은 뒤 되돌리기 ── */
+const OV_LAYER = { ovTos: 70, ovUpdate: 65 };   // CSS z-index 와 같은 순서
+const overlays = [];                            // {id, back} 연 순서
+function topOverlay(){
+  return overlays.reduce((top, o) =>
+    !top || (OV_LAYER[o.id] || 60) >= (OV_LAYER[top.id] || 60) ? o : top, null);
+}
+function syncOverlays(){
+  const top = topOverlay();
+  document.querySelector('.app').inert = !!top;
+  overlays.forEach(o => { $(o.id).inert = o !== top; });
+}
+function focusables(root){
+  return [...root.querySelectorAll('button,input,summary,[tabindex]')]
+    .filter(el => !el.disabled && el.tabIndex >= 0 && el.getClientRects().length);
+}
+function focusOverlay(id, focusId){
+  if(topOverlay()?.id !== id) return;           // 더 위에 열린 창의 포커스를 빼앗지 않는다
+  const target = (focusId && $(focusId)) || focusables($(id))[0];
+  if(target) target.focus();
+}
+function openOverlay(id, focusId){
+  if(!overlays.some(o => o.id === id)) overlays.push({ id, back: document.activeElement });
+  $(id).classList.add('on');
+  syncOverlays();
+  focusOverlay(id, focusId);
+}
+function closeOverlay(id){
+  const index = overlays.findIndex(o => o.id === id);
+  if(index < 0) return;
+  const wasTop = topOverlay().id === id;
+  let { back } = overlays.splice(index, 1)[0];
+  $(id).classList.remove('on');
+  $(id).inert = false;
+  syncOverlays();
+  if(!wasTop) return;
+  // 목록은 다시 그려지므로 같은 항목의 같은 버튼을 찾는다.
+  if(back && !back.isConnected && back.dataset.act)
+    back = [...document.querySelectorAll('[data-act]')]
+      .find(b => b.dataset.act === back.dataset.act && b.dataset.id === back.dataset.id);
+  const top = topOverlay();
+  const scope = top ? $(top.id) : document.querySelector('.app');
+  if(back && back.isConnected && scope.contains(back)) back.focus();
+  else if(top) focusOverlay(top.id);
+  else $('pasteBtn').focus();
+}
+document.addEventListener('keydown', e => {
+  const top = topOverlay();
+  if(e.key !== 'Tab' || !top) return;
+  const items = focusables($(top.id));
+  const at = items.indexOf(document.activeElement);
+  const edge = e.shiftKey ? at <= 0 : at < 0 || at === items.length - 1;
+  if(!edge) return;
+  e.preventDefault();
+  if(items.length) items[e.shiftKey ? items.length - 1 : 0].focus();
+});
 
 /* ── 토스트 ── */
 let toastTimer = null;
@@ -590,7 +688,7 @@ function toast(msg){
 /* ── 스마트 모드 ── */
 function renderSmart(){
   const on = S.smart;
-  $('smartTrack').style.background = on ? ACCENT : '#C9C9CE';
+  $('smartTrack').style.background = on ? 'var(--accent-strong)' : '#8A8A8E';
   $('smartKnob').style.left = on ? '17px' : '2px';
   const ic = $('smartIcon');
   ic.setAttribute('fill', on ? ACCENT : 'none');
@@ -604,30 +702,89 @@ function toggleSmart(){
 }
 
 /* ── 붙여넣기 → 분석 ── */
-function setPasteLoading(on){
-  $('pasteBtn').disabled = on;
-  $('pasteLbl').textContent = on ? '분석 중…' : '링크 붙여넣기';
+// 시작 경로(메인 버튼 · 빈 화면 버튼 · Ctrl+V · 다운로드 버튼)가 함께 쓰는 잠금.
+let starting = false;
+function setStarting(on){
+  starting = on;
+  document.querySelectorAll('.js-start').forEach(b => { b.disabled = on; });
+  $('pasteLbl').textContent = on ? '준비 중…' : '링크 붙여넣기';
 }
-async function pasteAnalyze(){
-  let t = '';
-  try { t = await api().read_clipboard(); } catch(e) {}
-  t = (t||'').trim();
-  if(!/^https?:\/\//i.test(t)){ toast('클립보드에 영상 링크(http/https)가 없습니다'); return; }
-  if(S.smart) smartDownload(t);
-  else { openPaste(); analyzeInModal(t); }
+async function startOnce(task){
+  if(starting){ toast('먼저 누른 작업을 준비하고 있습니다'); return; }
+  setStarting(true);
+  try { await task(); }
+  finally {
+    setStarting(false);
+    if(!topOverlay() && document.activeElement === document.body) $('pasteBtn').focus();
+  }
+}
+function pasteAnalyze(){
+  return startOnce(async () => {
+    let t = '';
+    try { t = await api().read_clipboard(); } catch(e) {}
+    t = (t||'').trim();
+    if(!/^https?:\/\//i.test(t)){ toast('클립보드에 영상 링크(http/https)가 없습니다'); return; }
+    await startFromUrl(t);
+  });
+}
+async function startFromUrl(url){
+  if(S.smart) await smartDownload(url);
+  else { openPaste(); analyzeInModal(url); }    // 분석 중에는 열린 창이 다른 시작을 막는다
+}
+
+/* ── 실패 안내: 무엇이 실패했는지 · 예상 원인 · 다음 행동 ── */
+// 종류는 백엔드 classify_error 가 원문을 보고 정한다. 정규식은 종류 없이 온 오류에만 쓴다.
+const ERROR_GUIDE = [
+  ['quality', /이 화질로는|requested format/i, '고른 화질을 사이트가 제공하지 않습니다.', '다시 시도를 눌러 다른 화질을 골라 주세요.'],
+  ['cookie_locked', /쿠키를 읽지 못|could not copy/i, '브라우저가 쿠키 파일을 사용 중입니다.', '브라우저를 완전히 닫은 뒤 다시 시도해 주세요.'],
+  ['drm', /drm/i, '복사 방지(DRM)가 적용된 영상입니다.', '이 영상은 저장할 수 없습니다. 다른 영상을 선택해 주세요.'],
+  ['url', /unsupported url|지원하지 않는|공개 링크|내부·로컬|non-global/i, '지원하지 않는 주소이거나 영상 주소가 아닙니다.', '영상 재생 페이지의 주소를 다시 복사해 주세요.'],
+  ['bot_check', /not a bot|자동 접속/i, '사이트가 자동 접속인지 확인하려고 요청을 잠시 막았습니다.', '로그인 문제가 아닙니다. 몇 분 기다린 뒤 다시 시도해 주세요.'],
+  ['rate_limit', /429|too many/i, '짧은 시간에 요청이 많아 사이트가 잠시 막았습니다.', '몇 분 기다린 뒤 다시 시도해 주세요.'],
+  ['login', /로그인|멤버십|sign in|log ?in|private/i, '로그인해야 볼 수 있는 영상입니다.', '볼 수 있는 계정이라면 설정에서 브라우저 쿠키 사용을 켠 뒤 다시 시도해 주세요.'],
+  ['output', /저장 폴더|디스크|no space|permission denied/i, '저장 폴더에 파일을 쓸 수 없습니다.', '폴더 권한과 남은 공간을 확인하거나 설정에서 다른 폴더를 골라 주세요.'],
+  ['ffmpeg', /ffmpeg/i, '영상을 합치는 데 필요한 파일이 아직 준비되지 않았습니다.', '인터넷 연결을 확인하고 잠시 뒤 다시 시도해 주세요.'],
+  ['busy', /분석 작업이 많|대기 중인 작업이/, '동시에 진행 중인 작업이 많습니다.', '진행 중인 작업이 끝난 뒤 다시 시도해 주세요.'],
+  ['expired', /만료/, '분석한 지 오래되어 정보가 만료되었습니다.', '다시 시도를 누르면 새로 분석합니다.'],
+  ['forbidden', /403|forbidden/i, '사이트가 다운로드 요청을 거부했습니다.', '잠시 뒤 다시 시도해 주세요. 계속되면 앱 업데이트를 확인해 주세요.'],
+  ['unavailable', /404|unavailable|not available|removed/i, '삭제되었거나 이 지역에서 볼 수 없는 영상입니다.', '브라우저에서 영상이 재생되는지 먼저 확인해 주세요.'],
+  ['network', /timed? ?out|getaddrinfo|서버 주소를 확인|connection|network|unreachable|resolve/i, '인터넷 연결이 끊겼거나 사이트가 응답하지 않습니다.', '인터넷 연결을 확인한 뒤 다시 시도해 주세요.'],
+  ['unknown', /$^/, '사이트가 바뀌었거나 일시적인 문제일 수 있습니다.', '다시 시도해 보고, 계속되면 설정에서 앱 업데이트를 확인해 주세요.'],
+];
+function explainError(raw, kind){
+  const hit = ERROR_GUIDE.find(([name]) => name === kind)
+    || ERROR_GUIDE.find(([, pattern]) => pattern.test(raw || ' '))
+    || ERROR_GUIDE[ERROR_GUIDE.length - 1];
+  return { kind: hit[0], cause: hit[2], fix: hit[3] };
+}
+
+async function analyzeUrl(url, requestId){
+  try { return (await api().analyze(url, requestId || '')) || { ok:false, error:'' }; }
+  catch(e) { return { ok:false, error:String((e && e.message) || e) }; }
 }
 
 async function smartDownload(url){
-  setPasteLoading(true);
-  let r;
-  try { r = await api().analyze(url); } finally { setPasteLoading(false); }
-  if(!r || !r.ok){ toast('분석 실패: ' + ((r && r.error) || '')); return; }
+  const r = await analyzeUrl(url);
+  if(!r.ok){ openPaste(); showModalError('영상 정보를 가져오지 못했습니다', r, () => analyzeInModal(url)); return; }
   const q = smartQuality(r), f = S.init.format || (S.init.formats && S.init.formats[0]);
+  if(await startJob(r, q, f)) toast('다운로드 시작 · ' + r.title);
+}
+// 목록에 먼저 올려 초기 이벤트를 놓치지 않는다. 시작하지 못하면 되돌리고 이유를 보여 준다.
+async function startJob(r, quality, fmt){
   const id = newJobId();
-  addJob(id, r.title, r.thumbnail, subBadge(q, f));   // 먼저 등록 → 초기 이벤트 유실 방지
-  const res = await api().start_download(id, r.url, q, f, r.analysis_id || '');
-  if(!res.ok){ removeJob(id); toast(res.error || '시작 실패'); return; }
-  toast('다운로드 시작 · ' + r.title);
+  addJob(id, r.title, r.thumbnail, subBadge(quality, fmt), r.url);
+  const call = (async () => {
+    try { return (await api().start_download(id, r.url, quality, fmt, r.analysis_id || '')) || { ok:false, error:'' }; }
+    catch(e) { return { ok:false, error:String((e && e.message) || e) }; }
+  })();
+  S.jobs[id].starting = call;
+  const res = await call;
+  if(S.jobs[id]) S.jobs[id].starting = null;
+  if(res.ok) return true;
+  dropJob(id);
+  openPaste();
+  showModalError('다운로드를 시작하지 못했습니다', res, () => analyzeInModal(r.url));
+  return false;
 }
 function smartQuality(r){
   let q = S.init.quality;
@@ -637,28 +794,64 @@ function smartQuality(r){
   return q;
 }
 
-let analyzeSeq = 0;
+let analyzeSeq = 0, analyzeReq = '';
+// 진행 중인 분석을 버린다. 창을 닫거나 다른 용도로 쓸 때마다 불러 늦은 응답을 무효로 만든다.
+function dropAnalysis(){
+  analyzeSeq++;
+  S.analyze = null;
+  if(!analyzeReq) return;
+  const id = analyzeReq; analyzeReq = '';
+  try { Promise.resolve(api().cancel_analysis(id)).catch(() => {}); } catch(e) {}
+}
 async function analyzeInModal(url){
-  const seq = ++analyzeSeq;
+  dropAnalysis();
+  const seq = analyzeSeq;
+  analyzeReq = newJobId();
   showModalLoading();
-  const r = await api().analyze(url);
-  if(seq !== analyzeSeq || !$('ovPaste').classList.contains('on')) return; // 더 새 요청/닫힘
-  if(!r.ok){ showModalError('영상 정보를 가져오지 못했습니다: ' + (r.error||'')); return; }
+  const r = await analyzeUrl(url, analyzeReq);
+  if(seq !== analyzeSeq) return;                // 창이 닫혔거나 다른 일에 쓰이는 중
+  analyzeReq = '';
+  if(!r.ok){ showModalError('영상 정보를 가져오지 못했습니다', r, () => analyzeInModal(url)); return; }
   S.analyze = r;
-  S.modalTab = 'video';
+  S.modalTab = (r.quality||'').includes('음성만') ? 'audio' : 'video';   // 지난번 선택과 같은 탭
   S.modalFormat = S.init.format || (S.init.formats && S.init.formats[0]);
   S.modalQuality = r.quality;
   fillModal(r);
 }
 
 /* ── 분석 모달 ── */
-function openPaste(){ $('ovPaste').classList.add('on'); }
-function closePaste(){ $('ovPaste').classList.remove('on'); S.analyze = null; }
-function showModalLoading(){ $('mLoading').style.display='flex'; $('mErr').style.display='none'; $('mContent').style.display='none'; }
-function showModalError(m){ $('mLoading').style.display='none'; $('mContent').style.display='none'; $('mErr').style.display='block'; $('mErr').textContent='⚠ '+m; }
+function openPaste(){ dropAnalysis(); openOverlay('ovPaste'); }
+function closePaste(){ dropAnalysis(); closeOverlay('ovPaste'); }
+function showModalLoading(){ $('mLoading').style.display='flex'; $('mErr').style.display='none'; $('mContent').style.display='none'; focusOverlay('ovPaste', 'mLoadClose'); }
+function showModalError(title, failure, retry){    // failure = {error, error_kind}
+  const raw = failure.error, guide = explainError(raw, failure.error_kind);
+  $('mLoading').style.display='none'; $('mContent').style.display='none'; $('mErr').style.display='flex';
+  $('mErrTitle').textContent = title;
+  $('mErrCause').textContent = guide.cause;
+  $('mErrFix').textContent = guide.fix;
+  $('mErrDetail').textContent = raw || '';
+  $('mErrMore').style.display = raw ? '' : 'none';
+  $('mErrMore').open = false;
+  $('mErrRetry').onclick = retry;
+  focusOverlay('ovPaste', 'mErrRetry');
+}
+function retryJob(id){
+  const j = S.jobs[id]; if(!j || isActive(j)) return;
+  return startOnce(async () => {
+    dropAnalysis();
+    const seq = analyzeSeq;                     // 정리를 기다리는 동안 창을 닫거나 다른 일에 쓰면 바뀐다
+    if(!await removeJob(id) || seq !== analyzeSeq) return;
+    openPaste(); analyzeInModal(j.url);
+  });
+}
+function showJobError(id){
+  const j = S.jobs[id]; if(!j) return;
+  openPaste();
+  showModalError('다운로드하지 못했습니다 · ' + j.title, { error: j.statusText, error_kind: j.errorKind }, () => retryJob(id));
+}
 
 function fillModal(r){
-  $('mLoading').style.display='none'; $('mErr').style.display='none'; $('mContent').style.display='block';
+  $('mLoading').style.display='none'; $('mErr').style.display='none'; $('mContent').style.display='flex';
   $('mTitle').textContent = r.title || '';
   $('mMeta').textContent = r.meta || '';
   $('mSave').textContent = '저장: ' + (r.save_short || S.saveDir || '');
@@ -675,6 +868,7 @@ function fillModal(r){
     th.innerHTML = PLAY;
   }
   renderPicker();
+  focusOverlay('ovPaste', 'mConfirm');
 }
 
 function qLabelParts(label){
@@ -705,12 +899,18 @@ function renderPicker(){
     html += qrowHTML('음성만 (MP3)', 'MP3 192kbps', '고음질 음원 · 커버 삽입', true);
   }
   const box = $('mPicker');
+  const held = box.contains(document.activeElement) ? document.activeElement.dataset : null;
   box.innerHTML = html;
   box.querySelectorAll('[data-fmt]').forEach(b => b.onclick = () => pickFormat(b.dataset.fmt));
   box.querySelectorAll('[data-val]').forEach(b => b.onclick = () => pickQuality(b.dataset.val));
   // 선택된 화질이 스크롤 영역 밖이면 보이도록 (이미 보이면 움직이지 않음)
   const sel = box.querySelector('.qrow.on');
   if(sel) sel.scrollIntoView({block:'nearest'});
+  if(held){   // 다시 그려도 키보드 위치를 잃지 않게 한다
+    const same = [...box.querySelectorAll('button')]
+      .find(b => b.dataset.fmt === held.fmt && b.dataset.val === held.val);
+    if(same) same.focus();
+  }
 }
 function qrowHTML(val, res, note, sel){
   return `<button class="qrow${sel?' on':''}" data-val="${escapeHtml(val)}">
@@ -733,16 +933,14 @@ async function changeSaveFromPopup(){
   const d = await api().pick_folder();
   if(d){ S.saveDir = d; $('mSave').textContent = '저장: ' + d; renderStatus(); }
 }
-async function confirmDownload(){
-  const r = S.analyze; if(!r) return;
-  const isAudio = S.modalTab === 'audio';
-  const quality = isAudio ? '음성만 (MP3)' : (S.modalQuality || r.quality);
-  const fmt = S.modalFormat || (S.init.formats && S.init.formats[0]);
-  const id = newJobId();
-  addJob(id, r.title, r.thumbnail, subBadge(quality, fmt));   // 먼저 등록 → 초기 이벤트 유실 방지
-  const res = await api().start_download(id, r.url, quality, fmt, r.analysis_id || '');
-  if(!res.ok){ removeJob(id); showModalError(res.error || '시작 실패'); return; }
-  closePaste();
+function confirmDownload(){
+  return startOnce(async () => {
+    const r = S.analyze; if(!r) return;
+    const isAudio = S.modalTab === 'audio';
+    const quality = isAudio ? '음성만 (MP3)' : S.modalQuality;
+    const fmt = S.modalFormat || (S.init.formats && S.init.formats[0]);
+    if(await startJob(r, quality, fmt) && S.analyze === r) closePaste();
+  });
 }
 
 function subBadge(quality, fmt){
@@ -755,9 +953,9 @@ function subBadge(quality, fmt){
 function openSettings(){
   $('setPath').value = S.saveDir;
   $('setCookies').checked = S.init.cookie_opt_in === true;
-  $('ovSettings').classList.add('on');
+  openOverlay('ovSettings', 'setDone');
 }
-function closeSettings(){ $('ovSettings').classList.remove('on'); }
+function closeSettings(){ closeOverlay('ovSettings'); }
 async function pickFolder(){ const d = await api().pick_folder(); if(d){ S.saveDir = d; $('setPath').value = d; renderStatus(); } }
 async function checkUpdates(){
   const found = await api().check_updates();
@@ -793,35 +991,64 @@ function showExit(){        // Python → JS (창 닫기 시). 진행 중 다운
   $('exitSub').style.color = busy ? 'var(--danger)' : 'var(--muted2)';
   $('exitStay').style.display = busy ? '' : 'none';
   $('exitQuit').textContent = busy ? '그래도 종료' : '닫기';
-  $('ovExit').classList.add('on');
+  openOverlay('ovExit', 'exitStay');
 }
 function closeExit(){ api().exit_confirmed(); }
-function openPromo(){ if(S.init.promo_url) api().open_url(S.init.promo_url); }
+function openPromo(){ api().open_promo(); }
 async function acceptTos(){
   if(!$('tosChk').checked){ $('tosChk').focus(); toast('약관에 동의해 주세요'); return; }
   await api().accept_tos();
-  $('ovTos').classList.remove('on');
+  closeOverlay('ovTos');
 }
 
 /* ── 작업(다운로드 항목) 관리 ── */
-function addJob(id, title, thumb, sub){
-  S.jobs[id] = { id, title: title||'', thumb: thumb||'', sub: sub||'', status:'queued',
+function addJob(id, title, thumb, sub, url){
+  S.jobs[id] = { id, url: url||'', title: title||'', thumb: thumb||'', sub: sub||'', status:'queued',
                  pct:0, done:0, total:0, speed:0, size:'', file:'', statusText:'' };
   S.order.unshift(id);
   renderList(); renderFilters(); renderStatus();
 }
-function removeJob(id){
-  try { api().forget_item(id); } catch(e) {}
+function dropJob(id){           // 화면 목록에서만 뺀다
   delete S.jobs[id];
   S.order = S.order.filter(x => x !== id);
   renderList(); renderFilters(); renderStatus();
 }
-function clearDone(){
-  const rm = S.order.filter(id => ['done','error','cancelled'].includes(S.jobs[id].status));
+// 백엔드가 중단·정리를 확인한 뒤에만 목록에서 뺀다. 뺐으면 true.
+async function removeJob(id){
+  const j = S.jobs[id]; if(!j || j.stopping) return false;
+  j.stopping = true; renderList();
+  let res = null;
+  try {
+    if(j.starting) await j.starting;            // 시작 요청이 닿기 전에 중단하면 놓친다
+    if(!S.jobs[id]) return false;               // 시작하지 못해 이미 빠졌다
+    res = await api().forget_item(id);
+  } catch(e) {}
+  if(!S.jobs[id]) return false;
+  if(res && res.ok && !res.finished){ dropJob(id); return true; }
+  j.stopping = false; renderList();
+  toast(res && res.ok ? '중단하기 전에 저장이 끝났습니다 · ' + j.title
+                      : '중단하지 못했습니다. 다시 시도해 주세요');
+  return false;
+}
+/* ── 다운로드 중단 확인 ── */
+let stopId = null;
+function askStop(id){
+  const j = S.jobs[id]; if(!j || j.stopping) return;
+  // 'queued' 로 보여도 이미 받기 시작했을 수 있어 진행 상태는 모두 확인한다.
+  if(!isActive(j)){ removeJob(id); return; }
+  stopId = id;
+  $('stopTitle').textContent = j.title;
+  openOverlay('ovStop', 'stopKeep');
+}
+function closeStop(){ stopId = null; closeOverlay('ovStop'); }
+function confirmStop(){
+  const id = stopId; closeStop();
+  if(id && S.jobs[id] && isActive(S.jobs[id])) return removeJob(id);  // 그사이 끝난 작업은 목록에 남긴다
+}
+async function clearDone(){     // 성공한 항목만. 실패·취소는 원인을 보고 하나씩 지운다.
+  const rm = S.order.filter(id => S.jobs[id].status === 'done');
   if(!rm.length){ toast('지울 완료 항목이 없습니다'); return; }
-  rm.forEach(id => { try{ api().forget_item(id); }catch(e){} delete S.jobs[id]; });
-  S.order = S.order.filter(id => !rm.includes(id));
-  renderList(); renderFilters(); renderStatus();
+  for(const id of rm) await removeJob(id);
 }
 function setFilter(f){ S.filter = f; renderFilters(); renderList(); }
 
@@ -836,13 +1063,15 @@ function visible(j){
 /* ── 렌더 ── */
 // 목록 집계 한 곳에서 (renderFilters·renderStatus 공용)
 function tally(){
-  let active = 0, downloading = 0, speed = 0, done = 0;
+  let active = 0, queued = 0, downloading = 0, speed = 0, done = 0, failed = 0, cancelled = 0;
   for(const id of S.order){
     const j = S.jobs[id];
     if(j.status === 'done') done++;
-    else if(isActive(j)){ active++; if(j.status === 'downloading'){ downloading++; speed += (j.speed||0); } }
+    else if(j.status === 'error') failed++;
+    else if(j.status === 'cancelled') cancelled++;
+    else if(isActive(j)){ active++; if(j.status === 'queued') queued++; if(j.status === 'downloading'){ downloading++; speed += (j.speed||0); } }
   }
-  return { all: S.order.length, active, done, downloading, speed };
+  return { all: S.order.length, active, queued, done, failed, cancelled, downloading, speed };
 }
 function renderFilters(){
   const t = tally();
@@ -854,9 +1083,12 @@ function renderFilters(){
 function renderStatus(){
   $('stPath').textContent = S.ffmpegMsg || S.saveDir || '';
   const t = tally();
-  let summary = '';
-  if(t.active > 0) summary = t.downloading > 0 ? `${t.speed.toFixed(1)} MB/s · ${t.active}개 진행 중` : `${t.active}개 대기 중`;
-  else if(t.done > 0) summary = '모든 다운로드 완료';
+  const results = [['완료', t.done], ['실패', t.failed], ['취소', t.cancelled]]
+    .filter(([, count]) => count > 0).map(([name, count]) => `${name} ${count}`);
+  let summary = results.join(' · ');
+  if(t.active > 0) summary = [...(t.downloading > 0 ? [`${t.speed.toFixed(1)} MB/s`] : []),
+    `${t.active}개 ${t.active > t.queued ? '진행 중' : '대기 중'}`, ...results].join(' · ');
+  else if(t.done > 0 && results.length === 1) summary = '모든 다운로드 완료';
   $('stSummary').textContent = summary;
 }
 function renderList(){
@@ -871,6 +1103,7 @@ function emptyHTML(){
       <div class="empty-ic"><svg width="30" height="30" viewBox="0 0 24 24" fill="none"><path d="M12 4v11m0 0 4.5-4.5M12 15l-4.5-4.5M5 19h14" stroke="${ACCENT}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
       <div class="empty-t">다운로드가 없습니다</div>
       <div class="empty-d">영상 주소를 복사한 뒤 <b>링크 붙여넣기</b>를 누르세요.</div>
+      <button class="btn-primary js-start" ${starting?'disabled':''} onclick="pasteAnalyze()">링크 붙여넣기</button>
     </div>`;
   }
   return `<div class="empty"><div class="empty-d">${S.filter==='done'?'완료된 항목이 없습니다':'진행 중인 항목이 없습니다'}</div></div>`;
@@ -883,16 +1116,17 @@ function barClass(st){
   return 'dl'; // downloading / merging / retry
 }
 function metaFor(j){
+  if(j.stopping && isActive(j)) return { meta: '중단하는 중…', color: 'var(--muted)' };
   switch(j.status){
     case 'done': {
       const res = j.res ? ' · '+j.res : '';
       const size = j.size ? ' · '+j.size : '';
-      if(j.warn) return { meta: '⚠ 요청 화질보다 낮음' + res + size, color: '#B7791F' };
+      if(j.warn) return { meta: '⚠ 요청 화질보다 낮음' + res + size, color: 'var(--warn)' };
       return { meta: '완료' + res + size, color: 'var(--green)' };
     }
-    case 'error': return { meta: '✗ ' + (j.statusText || '실패'), color: 'var(--danger)' };
-    case 'cancelled': return { meta: '■ 취소됨', color: '#8A8A8E' };
-    case 'queued': return { meta: '대기 중', color: '#A6A6AA' };
+    case 'error': return { meta: '실패 · 자세히 보기', color: 'var(--danger)' };
+    case 'cancelled': return { meta: '■ 취소됨', color: 'var(--muted)' };
+    case 'queued': return { meta: '대기 중', color: 'var(--muted)' };
     case 'merging': return { meta: '🔄 합치는 중…', color: '#5E5E62' };
     case 'retry': return { meta: '⟳ ' + (j.statusText||'재시도 중…'), color: '#5E5E62' };
     default: {
@@ -907,8 +1141,10 @@ function actionButton(action, id, title, svg){
   button.dataset.act = action;
   button.dataset.id = String(id);
   button.title = title;
+  button.setAttribute('aria-label', title);
   button.innerHTML = svg; // 호출부의 고정 SVG만 사용
-  if(action === 'remove') button.onclick = () => removeJob(id);
+  if(action === 'remove') button.onclick = () => askStop(id);
+  else if(action === 'retry') button.onclick = () => retryJob(id);
   else if(action === 'folder') button.onclick = () => api().open_item(id);
   else if(action === 'play') button.onclick = () => api().play_item(id);
   return button;
@@ -985,10 +1221,23 @@ function rowElement(j){
     actions.appendChild(actionButton('folder', j.id, '저장 폴더에서 파일 보기', '<svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>'));
     actions.appendChild(actionButton('play', j.id, '재생', '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.5v13l11-6.5z"/></svg>'));
   }
+  if(j.status === 'error' || j.status === 'cancelled'){
+    if(j.status === 'error'){
+      const guide = explainError(j.statusText, j.errorKind);
+      meta.title = guide.cause + ' ' + guide.fix;
+      meta.style.cursor = 'pointer';
+      meta.setAttribute('role', 'button');
+      meta.tabIndex = 0;
+      meta.onclick = () => showJobError(j.id);
+    }
+    actions.appendChild(actionButton('retry', j.id, '다시 시도', '<svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>'));
+  }
   const removeSvg = isActive(j)
     ? '<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>'
     : '<svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M6 6l12 12M18 6 6 18" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
-  actions.appendChild(actionButton('remove', j.id, '목록에서 제거', removeSvg));
+  const remove = actionButton('remove', j.id, isActive(j) ? '다운로드 중단' : '목록에서 제거', removeSvg);
+  remove.disabled = !!j.stopping;
+  actions.appendChild(remove);
   row.append(thumb, mid, actions);
   return row;
 }
@@ -1019,8 +1268,9 @@ function dlDone(id, info){
   j.status='done'; j.pct=100; j.speed=0; j.size=(info&&info.size)||''; j.file=(info&&info.file)||'';
   j.res=(info&&info.res)||''; j.warn=!!(info&&info.warn);
   renderList(); renderFilters(); renderStatus();
+  toast('다운로드 완료 · ' + j.title);
 }
-function dlError(id, msg){ const j = S.jobs[id]; if(!j) return; j.status='error'; j.statusText=msg; renderList(); renderFilters(); renderStatus(); }
+function dlError(id, msg, kind){ const j = S.jobs[id]; if(!j) return; j.status='error'; j.statusText=msg; j.errorKind=kind||''; renderList(); renderFilters(); renderStatus(); }
 function dlCancelled(id){ const j = S.jobs[id]; if(!j) return; j.status='cancelled'; renderList(); renderFilters(); renderStatus(); }
 function ffmpegStatus(text, ok){
   if(ok){ S.init.ffmpeg_ok = true; S.ffmpegMsg = ''; }
@@ -1035,7 +1285,7 @@ let updUrl = '';        // 브라우저 폴백용 릴리스 페이지 주소
 let updBusy = false;    // 다운로드·설치 진행 중 여부
 function closeUpdateModal(){
   if(updBusy) return;
-  $('ovUpdate').classList.remove('on');
+  closeOverlay('ovUpdate');
 }
 function updateAvailable(ver, url, notes, forced){   // Python → JS (업데이트 체크 결과)
   updUrl = url || '';
@@ -1062,7 +1312,7 @@ function updateAvailable(ver, url, notes, forced){   // Python → JS (업데이
   $('updModalGo').disabled = false;
   $('updModalGo').textContent = '지금 업데이트';
   $('updModalGo').onclick = startAppUpdate;
-  $('ovUpdate').classList.add('on');
+  openOverlay('ovUpdate', 'updModalGo');
 }
 
 async function startAppUpdate(){
@@ -1128,13 +1378,19 @@ function appUpdate(stage, pct, message){     // Python → JS (자동 업데이�
   $('updModalStatus').textContent = statusLine;
 }
 
+/* ── 키보드: 버튼 역할 요소를 Enter·Space 로 실행 ── */
+document.addEventListener('keydown', e => {
+  if((e.key !== 'Enter' && e.key !== ' ') || !e.target.matches('[role=button]')) return;
+  e.preventDefault();
+  e.target.click();
+});
+
 /* ── 키보드: ESC 로 분석/설정/업데이트 모달 닫기 ── */
 document.addEventListener('keydown', e => {
   if(e.key !== 'Escape') return;
-  if($('ovPaste').classList.contains('on')) closePaste();
-  else if($('ovSettings').classList.contains('on')) closeSettings();
-  else if($('ovUpdate').classList.contains('on')) closeUpdateModal();
-  else if($('ovExit').classList.contains('on')) $('ovExit').classList.remove('on');
+  const close = { ovStop: closeStop, ovPaste: closePaste, ovSettings: closeSettings,
+                  ovUpdate: closeUpdateModal, ovExit: () => closeOverlay('ovExit') }[topOverlay()?.id];
+  if(close) close();                            // 약관은 선택해야 닫힌다
 });
 
 /* ── 전역 붙여넣기: 창 어디서든 Ctrl+V 로 바로 분석 ── */
@@ -1143,8 +1399,7 @@ document.addEventListener('paste', e => {
   if(e.target && e.target.tagName === 'INPUT') return;          // 입력칸은 기본 동작 유지
   const t = ((e.clipboardData && e.clipboardData.getData('text')) || '').trim();
   if(!/^https?:\/\//i.test(t)) return;
-  if(S.smart) smartDownload(t);
-  else { openPaste(); analyzeInModal(t); }
+  startOnce(() => startFromUrl(t));
 });
 </script>
 </body>

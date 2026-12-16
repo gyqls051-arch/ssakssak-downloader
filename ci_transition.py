@@ -33,6 +33,8 @@ def main():
     candidate_info=json.loads(candidate_health.read_text(encoding='utf-8'))
     if candidate_info.get('version')!=release.version or candidate_info.get('publisher_key')!=trust.PUBLIC_KEY:
         raise RuntimeError('Candidate identity mismatch: '+str(candidate_info))
+    if candidate_info.get('pot_provider') is not True or candidate_info.get('pot_server') is not True:
+        raise RuntimeError('Installed EXE did not load the bundled PO-token provider: '+str(candidate_info))
     print('Installed candidate health:',candidate_info,flush=True)
     old=root/'old-setup.exe'
     url='https://github.com/'+trust.REPOSITORY+'/releases/download/icons-20261024-v1.10/SsakSsakKimchiDownloader-Setup-v1.10.exe'
@@ -77,6 +79,8 @@ def main():
     state=json.loads((root/'publisher/state.json').read_text(encoding='utf-8'))
     if state.get('installed')!=release.version:raise RuntimeError('Transition/rollback result: '+str(state))
     if hashlib.sha256((installed/exe_name).read_bytes()).hexdigest()!=expected:raise ValueError('Installed app does not match tested candidate')
+    tree=lambda base:{p.relative_to(base).as_posix() for p in (base/'potprovider').rglob('*')}
+    if tree(installed)!=tree(candidate):raise RuntimeError('Files of the old PO-token bundle survived: '+str(sorted(tree(installed)^tree(candidate))[:10]))
     wait_for(lambda:log.is_file() and ('v'+release.version) in log.read_text(encoding='utf-8',errors='replace'),60,'New app did not relaunch')
     print('REAL TRANSITION PASS: pinned old Setup -> signed helper -> verified new Setup -> startup health check -> relaunch',flush=True)
 

@@ -27,6 +27,7 @@ import logging
 import logging.handlers
 import os
 import re
+import queue
 import secrets
 import shutil
 import socket
@@ -39,6 +40,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import weakref
 import webbrowser
 import zipfile
 from dataclasses import dataclass, field
@@ -249,10 +251,23 @@ SOCKET_TIMEOUT = 30
 # 유튜브가 SABR 스트리밍을 강제하면서, PO Token 없이는 어떤 재생 클라이언트로도
 # 실제 스트림을 받을 수 없다(포맷 목록이 비거나, 받아도 10MB 즈음 403 Forbidden).
 # bgutil POT 공급자를 로컬 HTTP 서버로 띄우고 yt-dlp 플러그인이 토큰을 받아온다.
-# 번들 구성: potprovider/{node.exe, server/build/main.js, server/node_modules, plugin/}
-POT_PORT = 4416
-POT_BASE_URL = f"http://127.0.0.1:{POT_PORT}"
+# 번들 구성: potprovider/{node.exe, server/build/ssak_guard.js, server/node_modules,
+#                        plugin/bgutil/yt_dlp_plugins/extractor}
+# 서버 진입점은 pot_guard/ssak_guard.js 하나만 쓴다.
+# 포트는 OS 가 매번 정하고, 인증 토큰은 인스턴스마다 새로 만든다.
+POT_ENTRYPOINT = ("server", "build", "ssak_guard.js")
+POT_HOST = "127.0.0.1"
+# 서버가 없을 때 플러그인에 넘기는 주소. 생략하지 않고 항상 명시하며,
+# 아래 transport 가 연결 전에 반드시 거부하는 주소여야 한다.
+POT_UNAVAILABLE_URL = f"http://{POT_HOST}:0"
 POT_STARTUP_TIMEOUT = 25.0        # 서버 기동 대기 상한(초)
+# yt-dlp 는 등록한 폴더(plugin)의 '각 하위 항목'(bgutil) 아래에서 yt_dlp_plugins 를 찾는다.
+POT_PLUGIN_PACKAGE = ("bgutil", "yt_dlp_plugins", "extractor")
+# 로드를 허용하는 플러그인 전부. prepare_bundle.py 의 PLUGIN_FILES 와 같아야 한다(release_gate 가 검사).
+POT_PLUGIN_FILES = {
+    "getpot_bgutil.py": "9f483b375be590d0e7dbfdf11a702a9324247c39cae072f3cd0ca34913766ce9",
+    "getpot_bgutil_http.py": "af05a9eeb7a96a132fe79083b7e5f292d3115432eb5f557bfb8373a13be09501",
+}
 
 # 유튜브 재생 클라이언트 재시도 순서. None = yt-dlp 기본 선택(화질 목록이 가장
 # 풍부하지만, 종종 스트림이 10MB 즈음 403 으로 끊긴다). 그다음부터는 실제
@@ -496,24 +511,8 @@ def validate_public_http_url(url: object, *, require_https: bool = False,
 
 
 def _is_owned_pot_url(url: object) -> bool:
-    """앱이 직접 띄운 PO-token 서버의 정확한 두 endpoint만 식별한다."""
-    if not isinstance(url, str):
-        return False
-    try:
-        parsed = urllib.parse.urlsplit(url)
-        port = parsed.port
-    except ValueError:
-        return False
-    return (
-        parsed.scheme.lower() == "http"
-        and parsed.hostname == "127.0.0.1"
-        and port == POT_PORT
-        and parsed.username is None
-        and parsed.password is None
-        and not parsed.query
-        and not parsed.fragment
-        and parsed.path in ("/ping", "/get_pot")
-    )
+    """앱이 직접 띄워 지금 살아 있는 PO-token 서버의 정확한 두 endpoint만 식별한다."""
+    return POT.server_for(url) is not None
 
 
 def _validate_ytdlp_request_url(url: object, *, allow_owned_pot: bool) -> str:
@@ -531,7 +530,8 @@ def _public_create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
     except (TypeError, ValueError) as exc:
         raise OSError("invalid network address") from exc
     host_text = str(host).rstrip(".")
-    owned_pot = host_text == "127.0.0.1" and port == POT_PORT
+    pot_server = POT.current_server() if host_text == POT_HOST else None
+    owned_pot = pot_server is not None and port == pot_server.port
     try:
         infos = socket.getaddrinfo(host_text, port, 0, socket.SOCK_STREAM)
     except (OSError, ValueError) as exc:
@@ -560,6 +560,10 @@ def _public_create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
             if source_address:
                 sock.bind(source_address)
             sock.connect(sockaddr)
+            # 헤더를 보내기 전 마지막 확인. 서버는 살아 있는 동안 이 포트를 놓지 않으므로
+            # 연결 뒤에도 같은 자식이 살아 있으면 상대는 그 자식이다.
+            if owned_pot and POT.current_server() is not pot_server:
+                raise OSError("PO-token server changed while connecting")
             return sock
         except OSError as exc:
             last_error = exc
@@ -642,11 +646,17 @@ def _secure_ytdl_class():
                                        get_suitable_downloader)
         from yt_dlp.networking import _urllib as ytdlp_urllib
         from yt_dlp.networking.exceptions import UnsupportedRequest
+        from yt_dlp.postprocessor import EmbedThumbnailPP
     except ImportError as exc:
         raise RuntimeError("안전한 yt-dlp 네트워크 transport를 구성할 수 없습니다") from exc
 
     class PinnedYtdlpHTTPHandler(ytdlp_urllib.HTTPHandler):
         def http_open(self, req):
+            # bgutil 플러그인은 커스텀 헤더를 지원하지 않는다. 앱이 띄운 서버로 가는
+            # 요청에만 소켓 직전에 인증을 붙인다(unredirected → redirect 로 새지 않음).
+            authorization = POT.authorization_for(req.full_url)
+            if authorization:
+                req.add_unredirected_header("Authorization", authorization)
             factory = functools.partial(
                 _pinned_connection_factory, http.client.HTTPConnection,
                 self._source_address)
@@ -711,6 +721,8 @@ def _secure_ytdl_class():
             return super().build_request_director((PublicUrllibRH,), preferences)
 
         def urlopen(self, req):
+            if _is_set(getattr(self, "_ssak_cancel", None)):
+                raise yt_dlp.utils.DownloadCancelled("분석을 취소했습니다")
             url = req if isinstance(req, str) else (
                 getattr(req, "url", None) or getattr(req, "full_url", None))
             _validate_ytdlp_request_url(url, allow_owned_pot=True)
@@ -729,21 +741,41 @@ def _secure_ytdl_class():
                         "외부 네트워크 downloader가 필요한 형식은 안전상 지원하지 않습니다")
             return super().process_info(info_dict)
 
+        def run_pp(self, pp, infodict):
+            # MKV 표지는 ffprobe 로 기존 첨부를 확인해야 하는데 앱은 ffmpeg.exe 만 설치한다.
+            # 표지만 빼고 영상·메타데이터는 저장한다(MP4·MP3 는 ffprobe 없이 된다).
+            if (isinstance(pp, EmbedThumbnailPP)
+                    and infodict.get("ext") in ("mkv", "mka")
+                    and not pp.probe_available):
+                log.info("ffprobe 가 없어 MKV 표지 삽입을 건너뜁니다")
+                return infodict
+            return super().run_pp(pp, infodict)
+
     _SECURE_YTDL_CLASS = SecureYoutubeDL
     _SECURE_YTDL_BASE = base
     return SecureYoutubeDL
 
 
-def _guarded_youtube_dl(opts: dict):
+def _is_set(cancel: threading.Event | None) -> bool:
+    return cancel is not None and cancel.is_set()
+
+
+def _guarded_youtube_dl(opts: dict, cancel: threading.Event | None = None):
+    """cancel 이 켜지면 다음 네트워크 요청부터 거부한다(이미 보낸 요청은 끊지 못한다)."""
     if not SECURE_YTDLP_TRANSPORT_ENABLED:
         raise RuntimeError("안전한 yt-dlp 네트워크 transport가 비활성화되었습니다")
+    _track_ytdlp_children()
+    if hasattr(yt_dlp, "__path__"):
+        POT.activate_plugin()
     secured = dict(opts)
     secured.update({
         "proxy": "",
         "external_downloader": {"default": "native"},
         "hls_prefer_native": True,
     })
-    return _secure_ytdl_class()(secured)
+    ydl = _secure_ytdl_class()(secured)
+    ydl._ssak_cancel = cancel
+    return ydl
 
 
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -789,6 +821,20 @@ def _require_trusted_response_url(response, requested_url: str,
     getter = getattr(response, "geturl", None)
     final_url = getter() if callable(getter) else requested_url
     _require_trusted_https_url(final_url or requested_url, hosts, label)
+
+
+PROMO_HOSTS = frozenset({"offcut.dev", "www.offcut.dev"})
+
+
+def open_promo_url(url: str) -> bool:
+    """홍보 링크는 https 의 지정 호스트로만 연다."""
+    try:
+        _require_trusted_https_url(url, PROMO_HOSTS, "홍보 주소")
+    except RuntimeError:
+        log.warning("promo url blocked: %s", safe_url_for_log(url))
+        return False
+    webbrowser.open(url)
+    return True
 
 
 def safe_open_url(url: str | None) -> bool:
@@ -888,116 +934,381 @@ def potprovider_dir() -> Path | None:
     """번들된 PO Token 공급자 폴더를 찾는다. 번들 안 돼 있으면 None."""
     bases: list[Path] = []
     if getattr(sys, "frozen", False):
-        bases.append(Path(getattr(sys, "_MEIPASS", "")))
+        bundled = getattr(sys, "_MEIPASS", "")
+        if os.path.isabs(bundled):      # 절대 경로만 쓴다
+            bases.append(Path(bundled))
         bases.append(Path(sys.executable).parent)
     else:
         bases.append(Path(__file__).parent)
     for b in bases:
         d = b / "potprovider"
-        if (d / "node.exe").exists() and (d / "server" / "build" / "main.js").exists():
+        if (d / "node.exe").exists() and d.joinpath(*POT_ENTRYPOINT).exists():
             return d
     return None
+
+
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    """앱이 직접 띄운 프로세스와 그 자식을 모두 끝낸다."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        taskkill = Path(os.environ.get("SystemRoot") or "C:/Windows") / "System32" / "taskkill.exe"
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run([str(taskkill), "/PID", str(proc.pid), "/T", "/F"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=5, check=False,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    with contextlib.suppress(OSError):
+        proc.kill()
+    with contextlib.suppress(subprocess.SubprocessError):
+        proc.wait(timeout=5)
+
+
+_YTDLP_CHILDREN: weakref.WeakSet[subprocess.Popen] = weakref.WeakSet()
+
+
+def _track_ytdlp_children() -> None:
+    """yt-dlp 가 직접 띄우는 ffmpeg(병합·변환)를 종료 때 정리할 수 있게 기록한다."""
+    popen = getattr(yt_dlp.utils, "Popen", None)
+    if popen is None or getattr(popen, "_ssak_tracked", False):
+        return
+    original = popen.__init__
+
+    @functools.wraps(original)
+    def tracked(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        _YTDLP_CHILDREN.add(self)
+
+    popen.__init__ = tracked
+    popen._ssak_tracked = True
+
+
+def _kill_ytdlp_children() -> None:
+    for proc in list(_YTDLP_CHILDREN):
+        if proc.poll() is None:
+            log.info("stopping leftover yt-dlp child (pid %s)", proc.pid)
+            _kill_process_tree(proc)
+
+
+@dataclass(frozen=True)
+class _PotServer:
+    proc: subprocess.Popen
+    port: int
+    token: str = field(repr=False)
+    generation: int = 0
+
+    @property
+    def alive(self) -> bool:
+        return self.proc.poll() is None
+
+    def owns(self, url: object) -> bool:
+        base = f"http://{POT_HOST}:{self.port}"
+        return url in (f"{base}/ping", f"{base}/get_pot")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """인증을 붙인 요청은 어떤 주소로도 따라가지 않는다(3xx 는 HTTPError 가 된다)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class _PotPingHandler(urllib.request.HTTPHandler):
+    """연결한 뒤에도 그 자식이 살아 있을 때만 요청을 보낸다."""
+
+    def __init__(self, server: _PotServer) -> None:
+        super().__init__()
+        self._server = server
+
+    def _connect(self, address, timeout=None, source_address=None):
+        sock = socket.create_connection(address, timeout, source_address)
+        if not self._server.alive:
+            sock.close()
+            raise OSError("PO-token server exited")
+        return sock
+
+    def http_open(self, req):
+        def connection(*args, **kwargs):
+            conn = http.client.HTTPConnection(*args, **kwargs)
+            conn._create_connection = self._connect
+            return conn
+
+        return self.do_open(connection, req)
 
 
 class PotProvider:
     """번들 node.exe 로 PO Token 서버를 띄우고 수명을 관리한다(앱당 1개).
 
     - 유튜브 URL 을 만났을 때만 지연 기동한다(다른 사이트만 쓰면 아예 안 뜬다).
-    - 이미 응답하는 서버가 있으면(앱 중복 실행 등) 그걸 재사용한다.
-    - 앱 종료 시 stop() 으로 정리한다.
+    - 앱이 직접 띄운 프로세스만 신뢰한다. 포트는 그 자식의 stdout 파이프로만 받고,
+      인증 토큰은 stdin 파이프로만 준다(argv·환경변수·로그에 남기지 않는다).
+    - stdin 파이프는 계속 열어 둔다. 앱이 비정상 종료돼도 EOF 로 서버가 스스로 끝난다.
+    - 자식이 끝나면 포트·토큰을 바로 버린다(stdout EOF 감시 + 사용할 때마다 생존 확인).
+    - 앱 종료 시 stop() 으로 정리하며, 그 뒤에는 다시 띄우지 않는다.
     """
 
     def __init__(self) -> None:
-        self._proc: subprocess.Popen | None = None
+        self._server: _PotServer | None = None
+        self._generation = 0
         self._lock = threading.Lock()
+        self._plugin_lock = threading.Lock()
+        self._plugin_checked = False
+        self._closed = threading.Event()
         self._dir = potprovider_dir()
-        self._ready = False
-        if self._dir:
-            self._register_plugin()
-        else:
+        if self._dir is None:
             log.warning("POT provider not bundled — 유튜브 다운로드가 막힐 수 있음")
+        self._restrict_plugin_search()
 
     @property
     def available(self) -> bool:
         return self._dir is not None
 
-    def _register_plugin(self) -> None:
-        """번들 플러그인 폴더를 yt-dlp 플러그인 경로에 등록(pip 설치 불필요).
-        PyInstaller 배포본에선 네임스페이스 패키지 자동탐색이 안 되므로 필수."""
+    def current_server(self) -> _PotServer | None:
+        """살아 있는 현재 세대의 서버. 자식이 끝났으면 상태를 버리고 None."""
+        server = self._server
+        if server is None:
+            return None
+        if not server.alive:
+            self._discard(server.proc)
+            return None
+        return server
+
+    def _discard(self, proc: subprocess.Popen) -> None:
+        """그 자식의 포트·토큰을 버린다. 이미 새 세대로 바뀌었으면 건드리지 않는다."""
+        server = self._server
+        if server is not None and server.proc is proc:
+            self._server = None
+
+    @property
+    def port(self) -> int | None:
+        server = self.current_server()
+        return server.port if server is not None else None
+
+    @property
+    def base_url(self) -> str:
+        port = self.port
+        return POT_UNAVAILABLE_URL if port is None else f"http://{POT_HOST}:{port}"
+
+    def server_for(self, url: object) -> _PotServer | None:
+        """앱이 띄운 서버의 정확한 endpoint URL 이면 그 서버를 준다."""
+        server = self.current_server()
+        return server if server is not None and server.owns(url) else None
+
+    def authorization_for(self, url: object) -> str | None:
+        """앱이 띄운 서버의 정확한 endpoint 일 때만 인증 헤더 값을 준다."""
+        server = self.server_for(url)
+        return None if server is None else f"Bearer {server.token}"
+
+    # ---- yt-dlp 플러그인: 번들한 HTTP 공급자 하나만 허용한다 ----
+
+    def _restrict_plugin_search(self) -> None:
+        """yt-dlp 기본 탐색(사용자·시스템 설정 폴더, 실행 파일 주변, sys.path)을 없앤다.
+        YoutubeDL 을 처음 만들기 전에 끝나야 한다."""
         try:
             import yt_dlp.globals as g
-            path = str(self._dir / "plugin")            # type: ignore[operator]
-            if path not in g.plugin_dirs.value:
-                g.plugin_dirs.value = [*g.plugin_dirs.value, path]
-                log.info("POT plugin dir registered: %s", path)
-        except Exception:
-            log.exception("failed to register POT plugin dir")
+        except ImportError:                 # test 의 최소 stub
+            return
+        g.plugin_dirs.value = (
+            [str(self._dir.resolve() / "plugin")] if self._plugin_files_ok() else [])
+
+    def _plugin_root(self) -> Path:
+        return self._dir.resolve() / "plugin"               # type: ignore[union-attr]
+
+    def _plugin_files_ok(self) -> bool:
+        """plugin 폴더에 고정된 파일만, 고정된 내용으로 있는지 본다."""
+        if self._dir is None:
+            return False
+        root = self._plugin_root()
+        expected = {root.joinpath(*POT_PLUGIN_PACKAGE, name): digest
+                    for name, digest in POT_PLUGIN_FILES.items()}
+        folders = {root.joinpath(*POT_PLUGIN_PACKAGE[:depth])
+                   for depth in range(1, len(POT_PLUGIN_PACKAGE) + 1)}
+        try:
+            entries = list(root.rglob("*"))
+            actual = {path: hashlib.sha256(path.read_bytes()).hexdigest()
+                      for path in entries if not path.is_dir()}
+            if actual == expected and {p for p in entries if p.is_dir()} == folders:
+                return True
+        except OSError:
+            log.warning("POT plugin files are unreadable", exc_info=True)
+        log.error("POT plugin files do not match the pinned bundle; provider disabled")
+        self._dir = None
+        return False
+
+    def activate_plugin(self) -> None:
+        """플러그인을 로드하고, 실제로 로드된 모듈의 출처를 확인한다(YoutubeDL 생성 직전).
+        번들 허용 목록과 다르면 공급자를 모두 빼고 토큰 없이 진행한다."""
+        with self._plugin_lock:
+            if self._plugin_checked:
+                return
+            self._plugin_checked = True
+            from yt_dlp import globals as g, plugins
+            self._restrict_plugin_search()      # 검증한 직후의 파일만 로드한다
+            previous, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+            try:
+                if not g.all_plugins_loaded.value:
+                    plugins.load_all_plugins()
+            finally:
+                sys.dont_write_bytecode = previous
+            if self._dir is None or self._loaded_plugins_ok():
+                return
+            log.error("unexpected yt-dlp plugin was loaded; all plugins disabled")
+            self._dir = None
+            g.plugin_dirs.value = []
+            self._unregister_plugins()
+
+    def _loaded_plugins_ok(self) -> bool:
+        from yt_dlp.extractor.youtube.pot._registry import _pot_providers
+        package = self._plugin_root().joinpath(*POT_PLUGIN_PACKAGE)
+        loaded = {name: Path(module.__file__).resolve()
+                  for name, module in list(sys.modules.items())
+                  if name.startswith("yt_dlp_plugins.") and getattr(module, "__file__", None)}
+        providers = {cls.PROVIDER_NAME for cls in _pot_providers.value.values()
+                     if cls.__module__.startswith("yt_dlp_plugins.")}
+        return (loaded == {f"yt_dlp_plugins.extractor.{Path(name).stem}": package / name
+                           for name in POT_PLUGIN_FILES}
+                and providers == {"bgutil:http"})
 
     @staticmethod
-    def _ping(timeout: float = 1.0) -> bool:
+    def _unregister_plugins() -> None:
+        from yt_dlp import globals as g
+        from yt_dlp.extractor.youtube.pot._registry import _pot_providers
+        for registry in (_pot_providers.value, g.extractors.value, g.postprocessors.value,
+                         g.plugin_ies.value, g.plugin_pps.value):
+            for key, cls in list(registry.items()):
+                if str(getattr(cls, "__module__", "")).startswith("yt_dlp_plugins"):
+                    del registry[key]
+        g.plugin_ies_overrides.value.clear()
+
+    @staticmethod
+    def _ping(server: _PotServer | None, timeout: float = 1.0) -> bool:
+        if server is None or not server.alive:
+            return False
+        request = urllib.request.Request(f"http://{POT_HOST}:{server.port}/ping")
+        request.add_unredirected_header("Authorization", f"Bearer {server.token}")
         try:
-            with urllib.request.urlopen(f"{POT_BASE_URL}/ping", timeout=timeout):
-                return True
+            # 시스템 프록시나 리디렉션으로 토큰이 새지 않게 항상 직접 연결만 한다.
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}), _NoRedirectHandler(), _PotPingHandler(server))
+            with opener.open(request, timeout=timeout) as response:
+                return response.status == 200
         except Exception:
             return False
 
     def ensure_running(self) -> bool:
         """서버가 응답 가능한 상태임을 보장. 실패해도 예외 없이 False 만 돌려주고
         다운로드는 계속 진행한다(유튜브 외 사이트는 토큰이 필요 없으므로)."""
-        if self._ready and self._ping():
+        if self._closed.is_set():
+            return False
+        if self._ping(self.current_server()):
             return True
         with self._lock:
-            if self._ping():                 # 이미 떠 있으면 재사용
-                self._ready = True
-                return True
-            if not self._dir:
+            if self._closed.is_set() or not self._dir:
                 return False
-            self._spawn()
-            deadline = time.monotonic() + POT_STARTUP_TIMEOUT
-            while time.monotonic() < deadline:
-                if self._ping():
-                    self._ready = True
-                    log.info("POT server ready")
-                    return True
-                if self._proc is not None and self._proc.poll() is not None:
-                    log.error("POT server exited early (code %s)",
-                              self._proc.returncode)
-                    return False
-                time.sleep(0.3)
-            log.error("POT server startup timed out")
-            return False
+            # 토큰 계산 중이면 잠깐 응답이 늦을 수 있다. 다른 다운로드가 쓰는 서버를
+            # 섣불리 끊지 않도록 한 번 더 길게 확인한다.
+            if self._ping(self.current_server(), timeout=5.0):
+                return True
+            stale, self._server = self._server, None    # 죽이기 전에 자격부터 버린다
+            if stale is not None:
+                _kill_process_tree(stale.proc)
+            server = self._spawn()
+            if server is None:
+                return False
+            if not self._ping(server, timeout=5.0):
+                log.error("POT server did not accept its own credentials")
+                _kill_process_tree(server.proc)
+                return False
+            self._server = server
+            if self.current_server() is None:           # 등록하는 사이에 끝난 경우
+                return False
+            log.info("POT server ready (pid %s, port %s)", server.proc.pid, server.port)
+            return True
 
-    def _spawn(self) -> None:
-        """node.exe 로 서버를 백그라운드 기동(콘솔 창 안 뜨게)."""
-        if self._dir is None:
-            return
-        srv = self._dir / "server"
+    def _command(self) -> list[str]:
+        root = self._dir.resolve()                      # type: ignore[union-attr]
+        return [
+            str(root / "node.exe"),
+            # 서버는 구글이 준 BotGuard JavaScript 를 실행한다. 파일 쓰기·자식 프로세스·
+            # 네이티브 애드온을 막고, 읽기는 서버 폴더로 제한한다.
+            "--permission", f"--allow-fs-read={root / 'server'}",
+            str(root.joinpath(*POT_ENTRYPOINT)),
+        ]
+
+    @staticmethod
+    def _environment() -> dict[str, str]:
+        """사용자 환경변수(비밀·프록시·NODE_OPTIONS)를 서버에 물려주지 않는다."""
+        allowed = ("SYSTEMROOT", "WINDIR", "TEMP", "TMP")
+        return {key: value for key, value in os.environ.items() if key.upper() in allowed}
+
+    def _spawn(self) -> _PotServer | None:
+        """서버를 백그라운드로 띄우고 파이프로 토큰을 주고 포트를 받는다."""
+        token = secrets.token_urlsafe(32)
         try:
-            self._proc = subprocess.Popen(
-                [str(self._dir / "node.exe"), str(srv / "build" / "main.js"),
-                 "--port", str(POT_PORT)],
-                cwd=str(srv),
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                stdin=subprocess.DEVNULL,
+            proc = subprocess.Popen(
+                self._command(),
+                cwd=str(self._dir.resolve() / "server"),  # type: ignore[union-attr]
+                env=self._environment(),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            log.info("POT server spawned (pid %s)", self._proc.pid)
         except OSError:
             log.exception("failed to spawn POT server")
-            self._proc = None
+            return None
+        log.info("POT server spawned (pid %s)", proc.pid)
+
+        first_line: queue.Queue[bytes] = queue.Queue(maxsize=1)
+
+        def drain() -> None:
+            # 첫 줄 뒤에도 계속 비워 파이프가 차서 서버가 멈추는 일을 막는다.
+            with contextlib.suppress(OSError, ValueError):
+                first_line.put(proc.stdout.readline(4096))  # type: ignore[union-attr]
+                while proc.stdout.read(65536):              # type: ignore[union-attr]
+                    pass
+            # stdout 이 닫혔다 = 자식이 끝났거나 더는 정상이 아니다.
+            self._discard(proc)
+
+        threading.Thread(target=drain, name="pot-stdout", daemon=True).start()
+        try:
+            proc.stdin.write(json.dumps({"token": token}).encode("ascii") + b"\n")  # type: ignore[union-attr]
+            proc.stdin.flush()                              # type: ignore[union-attr]
+            deadline = time.monotonic() + POT_STARTUP_TIMEOUT
+            while True:
+                if self._closed.is_set():
+                    raise RuntimeError("app is shutting down")
+                try:
+                    line = first_line.get(timeout=0.2)
+                    break
+                except queue.Empty:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("startup timed out") from None
+            if not line:
+                raise RuntimeError("exited before becoming ready")
+            ready = json.loads(line)
+            port = ready.get("port")
+            if (ready.get("ready") is not True or ready.get("pid") != proc.pid
+                    or type(port) is not int or not 0 < port < 65536):
+                raise RuntimeError("invalid handshake")
+            self._generation += 1
+            return _PotServer(proc, port, token, self._generation)
+        except (OSError, RuntimeError, ValueError, AttributeError) as exc:
+            log.error("POT server startup failed: %s", exc)
+            _kill_process_tree(proc)
+            return None
 
     def stop(self) -> None:
         """앱 종료 시 서버 프로세스 정리(좀비 node.exe 방지)."""
+        self._closed.set()           # 기동 대기 중인 스레드도 바로 풀려나게 잠금 전에 알린다.
         with self._lock:
-            proc, self._proc, self._ready = self._proc, None, False
-        if proc is None or proc.poll() is not None:
+            server, self._server = self._server, None
+        if server is None:
             return
-        try:
-            proc.terminate()
-            proc.wait(timeout=5)
-        except Exception:
-            with contextlib.suppress(Exception):
-                proc.kill()
+        with contextlib.suppress(OSError):
+            server.proc.stdin.close()                       # type: ignore[union-attr]
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            server.proc.wait(timeout=1)
+        _kill_process_tree(server.proc)
         log.info("POT server stopped")
 
 
@@ -1013,7 +1324,7 @@ def youtube_extractor_args(client: str | None = None) -> dict:
     아예 포맷이 비었고, yt-dlp 기본 선택에 맡겨야 144p~2160p 가 다 나온다.
     어떤 클라이언트가 살아 있는지는 유튜브 사정에 따라 계속 바뀌므로,
     client=None(기본)으로 먼저 시도하고 실패하면 사다리를 내려간다."""
-    args: dict = {"youtubepot-bgutilhttp": {"base_url": [POT_BASE_URL]}}
+    args: dict = {"youtubepot-bgutilhttp": {"base_url": [POT.base_url]}}
     if client:
         args["youtube"] = {"player_client": [client]}
     return args
@@ -1267,9 +1578,17 @@ class EngineUpdater:
             shutil.rmtree(staging, ignore_errors=True)
 
 
+def looks_like_bot_check(err: str) -> bool:
+    """'로봇이 아님을 확인' 요구. 'Sign in' 문구가 들어 있지만 로그인 영상이 아니다."""
+    e = (err or "").lower()
+    return "not a bot" in e or "unusual traffic" in e or "captcha" in e
+
+
 def looks_like_login_error(err: str) -> bool:
     """yt-dlp 오류 메시지가 '로그인/인증 필요'로 보이면 True.
     이때만 쿠키를 자동으로 한 번 더 시도한다(평소엔 쿠키를 건드리지 않음)."""
+    if looks_like_bot_check(err):
+        return False
     e = (err or "").lower()
     keys = (
         "login", "log in", "sign in", "private", "members-only", "member-only",
@@ -1338,6 +1657,44 @@ def looks_like_output_error(err: str) -> bool:
     return any(k in e for k in OUTPUT_ERROR_HINTS)
 
 
+# 오류 종류 → 원문에 들어 있는 표현. 위에서부터 먼저 맞는 것을 쓴다.
+# 이름은 web_ui/index.html 의 ERROR_GUIDE 와 같아야 한다(test_ui.cjs 가 검사).
+_ERROR_KIND_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (kind, re.compile(pattern, re.IGNORECASE)) for kind, pattern in (
+        ("quality", r"requested format is not available|이 화질로는"),
+        ("cookie_locked", r"could not copy.*cookie|쿠키를 읽지 못"),
+        ("busy", r"분석 작업이 많|대기 중인 작업이"),
+        ("expired", r"만료되었습니다"),
+        ("url", r"unsupported url|올바른 공개 링크|내부·로컬|non-global"),
+        ("rate_limit", r"\b429\b|too many requests"),
+        ("ffmpeg", r"ffmpeg|ffprobe"),
+    ))
+_ERROR_KIND_FALLBACK: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (kind, re.compile(pattern, re.IGNORECASE)) for kind, pattern in (
+        ("forbidden", r"\b403\b|forbidden"),
+        ("unavailable", r"\b404\b|unavailable|not available|removed"),
+        ("network", r"timed? ?out|getaddrinfo|서버 주소를 확인|connection|network|"
+                    r"unreachable|resolve"),
+    ))
+
+
+def classify_error(err: str | None) -> str:
+    """yt-dlp/OS 오류 '원문'을 화면 안내에 쓸 종류로 나눈다."""
+    err = err or ""
+    if looks_like_bot_check(err):
+        return "bot_check"
+    if looks_like_drm(err):
+        return "drm"
+    if looks_like_output_error(err) or "저장 폴더" in err:
+        return "output"
+    for kind, pattern in _ERROR_KIND_PATTERNS:
+        if pattern.search(err):
+            return kind
+    if looks_like_login_error(err):
+        return "login"
+    return next((kind for kind, pattern in _ERROR_KIND_FALLBACK if pattern.search(err)), "unknown")
+
+
 def friendly_error(err: str) -> str:
     """yt-dlp/OS 의 원문 오류를 사용자가 읽을 수 있는 한 줄로 바꾼다.
 
@@ -1350,6 +1707,8 @@ def friendly_error(err: str) -> str:
         return ("저장 폴더에 파일을 쓰지 못했습니다 — 같은 이름의 파일이 "
                 "재생 중이거나 다른 프로그램에서 열려 있는지 확인해 주세요.")
     e = err.lower()
+    if looks_like_bot_check(err):
+        return "사이트가 자동 접속인지 확인하려고 요청을 잠시 막았습니다."
     if "requested format is not available" in e:
         return "이 화질로는 받을 수 없습니다. 다른 화질로 시도해 주세요."
     if "could not copy" in e and "cookie" in e:
@@ -1375,7 +1734,8 @@ class AnalysisResult:
 class VideoAnalyzer:
     """yt-dlp로 메타데이터만 가져온다 (다운로드 X). UI 비의존."""
 
-    def probe(self, url: str, cookies_browser: str | None = None) -> AnalysisResult:
+    def probe(self, url: str, cookies_browser: str | None = None,
+              cancel: threading.Event | None = None) -> AnalysisResult:
         validate_public_http_url(url)
         if cookies_browser is not None and cookies_browser not in COOKIE_BROWSERS:
             raise ValueError("지원하지 않는 브라우저 쿠키 설정입니다")
@@ -1392,15 +1752,18 @@ class VideoAnalyzer:
             # (browser, profile, keyring, container) 4-튜플이어야 한다.
             opts["cookiesfrombrowser"] = (cookies_browser, None, None, None)
         try:
-            with _guarded_youtube_dl(opts) as ydl:
+            with _guarded_youtube_dl(opts, cancel) as ydl:
                 info = ydl.extract_info(url, download=False)
         except Exception as first_exc:
-            if (is_youtube(url) or "http_headers" in opts
+            if (_is_set(cancel) or is_youtube(url) or "http_headers" in opts
                     or looks_like_login_error(str(first_exc))):
                 raise
             retry_opts = {**opts, "http_headers": Downloader._headers_for(url)}
-            with _guarded_youtube_dl(retry_opts) as ydl:
+            with _guarded_youtube_dl(retry_opts, cancel) as ydl:
                 info = ydl.extract_info(url, download=False)
+
+        if _is_set(cancel):
+            raise yt_dlp.utils.DownloadCancelled("분석을 취소했습니다")
 
         if info.get("_type") == "playlist":
             entries = info.get("entries") or []
@@ -1410,7 +1773,8 @@ class VideoAnalyzer:
             return AnalysisResult(
                 title=title, meta=meta,
                 heights=self._heights(first or {}),
-                thumbnail=self._thumb(first or {}) or self._thumb(info),
+                thumbnail=(self._thumb(first or {}, cancel)
+                           or self._thumb(info, cancel)),
             )
 
         title = info.get("title", "(제목 없음)")
@@ -1427,7 +1791,7 @@ class VideoAnalyzer:
         parts.append(f"⏱ {m}:{s:02d}")
         parts.append(max_str)
         return AnalysisResult(title=title, meta="  ·  ".join(parts),
-                              heights=heights, thumbnail=self._thumb(info))
+                              heights=heights, thumbnail=self._thumb(info, cancel))
 
     @staticmethod
     def _heights(info: dict) -> list[int]:
@@ -1493,9 +1857,11 @@ class VideoAnalyzer:
         return ""
 
     @classmethod
-    def _thumb(cls, info: dict) -> str:
+    def _thumb(cls, info: dict, cancel: threading.Event | None = None) -> str:
         """WebView 외부 직접 요청 대신 backend pinned HTTPS로 받아 data URI로 반환."""
         for candidate in cls._thumb_candidates(info):
+            if _is_set(cancel):
+                return ""
             try:
                 safe_url = validate_public_http_url(candidate, require_https=True)
                 req = urllib.request.Request(safe_url, headers={
@@ -1591,14 +1957,18 @@ class Downloader:
         # 사용자가 고른 화질(짧은 변 px). run() 이 cfg에서 채운다.
         self._target_height: int | None = None
         self._expected_height: int | None = None
+        # 마지막 실패의 종류. 화면 문구로 바꾸기 전 원문에서 정한다.
+        self.error_kind: str | None = None
 
-    def cancel(self) -> None:
-        """성공 확정 전 취소만 terminal state에 반영한다."""
+    def cancel(self) -> bool:
+        """성공 확정 전 취소만 terminal state에 반영한다. 이미 저장이 끝났으면 False."""
         with self._terminal_lock:
-            if self._terminal_state != "running":
-                return
-            self._terminal_state = "cancelled"
-            self._cancel_event.set()
+            if self._terminal_state == "succeeded":
+                return False
+            if self._terminal_state == "running":
+                self._terminal_state = "cancelled"
+                self._cancel_event.set()
+            return True
 
     def _raise_if_cancelled(self) -> None:
         if self._cancel_event.is_set():
@@ -2037,6 +2407,7 @@ class Downloader:
             except HarvestError as e:
                 # 네트워크 문제가 아니라 최종 저장 확정 실패다. 재시도하면 대용량
                 # 영상을 다시 받을 뿐이며 보존된 완성본까지 위험해질 수 있다.
+                self.error_kind = "output"
                 self._on_done(False, str(e))
                 return
             except yt_dlp.utils.DownloadCancelled:
@@ -2045,8 +2416,10 @@ class Downloader:
                 return
             except Exception as e:
                 msg = str(e)
+                self.error_kind = classify_error(first_err if first_err is not None else msg)
                 if looks_like_drm(msg):
                     log.info("DRM content detected; bypass not attempted")
+                    self.error_kind = "drm"
                     self._on_done(False, "DRM 보호 콘텐츠는 지원하지 않습니다.")
                     return
                 if first_err is None:
@@ -2058,6 +2431,7 @@ class Downloader:
                 # 디스크에 못 쓴 거라면 방식을 바꿔 받아봐야 똑같이 실패한다.
                 if looks_like_output_error(msg):
                     log.error("output write failed; stopping retries")
+                    self.error_kind = "output"
                     self._on_done(False, friendly_error(msg))
                     return
 
@@ -2070,6 +2444,7 @@ class Downloader:
                     self._on_done(True, None)
                     return
             except HarvestError as e:
+                self.error_kind = "output"
                 self._on_done(False, str(e))
                 return
             except yt_dlp.utils.DownloadCancelled:
@@ -3209,6 +3584,7 @@ class Api:
         self._analysis_condition = threading.Condition(self._state_lock)
         self._analysis_active = 0
         self._analysis_slots = threading.BoundedSemaphore(2)
+        self._analysis_cancels: dict[str, threading.Event] = {}   # 요청 id → 취소 신호
         self._closing = False
         self._shutdown_complete = threading.Event()
         self._cfg["cookie_opt_in"] = self._cfg.get("cookie_opt_in") is True
@@ -3416,6 +3792,7 @@ class Api:
                 if dl is not None:
                     dl._preserve_tmpdir = True
             log.warning("shutdown timeout; preserving %d download work folders", len(alive_ids))
+        _kill_ytdlp_children()
         POT.stop()
         self._shutdown_complete.set()
 
@@ -3425,17 +3802,25 @@ class Api:
         max_h = max(result.heights)
         return [lbl for lbl, h in QUALITY_TABLE if h is None or h == -1 or h <= max_h]
 
-    def _probe_auto(self, url: str) -> tuple[AnalysisResult, str | None]:
+    def _probe_auto(self, url: str, cancel: threading.Event | None = None,
+                    ) -> tuple[AnalysisResult, str | None]:
         try:
-            return self._analyzer.probe(url, None), None
+            return self._analyzer.probe(url, None, cancel), None
         except Exception as e:
-            if not self._cookie_opted_in() or not looks_like_login_error(str(e)):
+            if _is_set(cancel) or not self._cookie_opted_in() or not looks_like_login_error(str(e)):
                 raise
             browser = detect_cookie_browser()
             if not browser:
                 raise
             log.info("retrying analysis with explicitly enabled %s cookies", browser)
-            return self._analyzer.probe(url, browser), browser
+            return self._analyzer.probe(url, browser, cancel), browser
+
+    def _cancel_signal_locked(self, request_id: str) -> threading.Event:
+        """_state_lock 보유 상태에서 요청 id 의 취소 신호를 얻는다. 취소가 분석보다
+        먼저 도착해도 잃지 않도록 어느 쪽이 먼저 오든 같은 신호를 쓴다."""
+        while len(self._analysis_cancels) >= MAX_ANALYSIS_CONTEXTS:
+            self._analysis_cancels.pop(next(iter(self._analysis_cancels)))
+        return self._analysis_cancels.setdefault(request_id, threading.Event())
 
     def _remember_analysis(self, url: str, browser: str | None,
                            max_height: int | None = None) -> str:
@@ -3487,7 +3872,6 @@ class Api:
             "cookie_opt_in": cfg.get("cookie_opt_in") is True,
             "qualities": [lbl for lbl, _ in QUALITY_TABLE],
             "formats": [lbl for lbl, _ in FORMAT_TABLE],
-            "promo_url": PROMO_URL,
             "hint": "영상 주소를 복사한 뒤 '링크 붙여넣기'를 누르면 화질·포맷 선택 팝업이 뜹니다.",
         }
 
@@ -3509,7 +3893,29 @@ class Api:
     def read_clipboard(self) -> str:
         return read_clipboard_text()
 
-    def analyze(self, url: str) -> dict:
+    def cancel_analysis(self, request_id: str) -> None:
+        """분석 창을 닫았을 때. 다음 네트워크 요청부터 멈추고 쿠키 재시도도 하지 않는다."""
+        if not self._valid_job_id(request_id):
+            return
+        with self._state_lock:
+            self._cancel_signal_locked(request_id).set()
+
+    def analyze(self, url: str, request_id: str = "") -> dict:
+        cancel = None
+        if self._valid_job_id(request_id):
+            with self._state_lock:
+                cancel = self._cancel_signal_locked(request_id)
+        try:
+            result = self._analyze(url, cancel)
+        finally:
+            if cancel is not None:
+                with self._state_lock:
+                    self._analysis_cancels.pop(request_id, None)
+        if not result["ok"]:
+            result.setdefault("error_kind", classify_error(result.get("error")))
+        return result
+
+    def _analyze(self, url: str, cancel: threading.Event | None) -> dict:
         if not isinstance(url, str):
             return {"ok": False, "error": "올바른 공개 링크(http/https)가 아닙니다"}
         url = url.strip()
@@ -3517,6 +3923,8 @@ class Api:
             validate_public_http_url(url)
         except RuntimeError as e:
             return {"ok": False, "error": str(e)}
+        if _is_set(cancel):
+            return {"ok": False, "error": "분석을 취소했습니다", "error_kind": "cancelled"}
         if not self._analysis_slots.acquire(blocking=False):
             return {"ok": False, "error": "분석 작업이 많습니다. 잠시 후 다시 시도해 주세요"}
         with self._analysis_condition:
@@ -3525,17 +3933,21 @@ class Api:
                 return {"ok": False, "error": "앱을 종료하는 중입니다"}
             self._analysis_active += 1
         try:
-            result, browser = self._probe_auto(url)
+            result, browser = self._probe_auto(url, cancel)
         except Exception as e:
+            if _is_set(cancel):
+                return {"ok": False, "error": "분석을 취소했습니다", "error_kind": "cancelled"}
             safe_error = redact_urls_in_text(e)
             log.info("analyze failed: %s", safe_error)
-            return {"ok": False,
+            return {"ok": False, "error_kind": classify_error(str(e)),
                     "error": (safe_error.splitlines()[-1] if safe_error else "분석 실패")[:140]}
         finally:
             with self._analysis_condition:
                 self._analysis_active -= 1
                 self._analysis_condition.notify_all()
             self._analysis_slots.release()
+        if _is_set(cancel):
+            return {"ok": False, "error": "분석을 취소했습니다", "error_kind": "cancelled"}
         max_probed_height = max(result.heights) if result.heights else None
         analysis_id = self._remember_analysis(url, browser, max_probed_height)
         if not analysis_id:
@@ -3554,6 +3966,13 @@ class Api:
 
     def start_download(self, job_id: str, url: str, quality: str, fmt: str,
                        analysis_id: str = "") -> dict:
+        result = self._start_download(job_id, url, quality, fmt, analysis_id)
+        if not result["ok"]:
+            result["error_kind"] = classify_error(result["error"])
+        return result
+
+    def _start_download(self, job_id: str, url: str, quality: str, fmt: str,
+                        analysis_id: str) -> dict:
         if not self._valid_job_id(job_id):
             return {"ok": False, "error": "잘못된 작업 식별자입니다"}
         if not isinstance(url, str):
@@ -3671,30 +4090,26 @@ class Api:
         if no_active:
             self._js("setBusy(false)")
 
-    def forget_item(self, job_id: str) -> None:
-        """목록에서 항목 제거(X): 대기열이면 즉시 제거, 진행 중이면 취소."""
+    def forget_item(self, job_id: str) -> dict:
+        """목록에서 항목 제거(X): 대기열이면 즉시 제거, 진행 중이면 취소.
+
+        화면은 이 응답의 ok 를 본 뒤에만 항목을 지운다. finished 는 취소보다 저장
+        확정이 먼저라 파일이 남았다는 뜻이다(목록에도 남겨 두어야 한다)."""
         if not self._valid_job_id(job_id):
-            return
-        removed_queued: Downloader | None = None
+            return {"ok": False, "error": "잘못된 작업 식별자입니다"}
         with self._state_lock:
             dl = self._active.get(job_id)
-            if self._queued:
-                kept: deque[tuple[str, Downloader, DownloadConfig, str]] = deque()
-                for item in self._queued:
-                    if item[0] == job_id:
-                        removed_queued = item[1]
-                    else:
-                        kept.append(item)
-                self._queued = kept
+            if dl is not None and not dl.cancel():
+                return {"ok": True, "finished": True}
+            for item in [item for item in self._queued if item[0] == job_id]:
+                self._queued.remove(item)
+                item[1].cancel()
             self._files.pop(job_id, None)
             self._job_roots.pop(job_id, None)
             no_active = not self._active and not self._queued
-        if removed_queued is not None:
-            removed_queued.cancel()
-        if dl:
-            dl.cancel()
         if no_active:
             self._js("setBusy(false)")
+        return {"ok": True, "finished": False}
 
     def pick_folder(self) -> str | None:
         with self._state_lock:
@@ -3768,6 +4183,9 @@ class Api:
     def open_url(self, url: str) -> None:
         safe_open_url(url)
 
+    def open_promo(self) -> None:
+        open_promo_url(PROMO_URL)
+
     def start_app_update(self) -> dict:
         """팝업·배너의 '지금 업데이트' → 서명 검증된 새 설치본을 받아 재설치한다."""
         with self._state_lock:
@@ -3820,6 +4238,18 @@ class Api:
     def win_close(self) -> None:
         # 유휴 상태는 즉시 종료, 진행 중 다운로드는 JS 확인 후 종료
         self._js("showExit()")
+
+    def _on_window_closing(self) -> bool | None:
+        """Alt+F4·작업 표시줄 닫기. 진행 중 작업이 있으면 막고 앱의 확인창을 띄운다.
+
+        창(UI) 스레드에서 불린다. _state_lock 을 쥔 다른 스레드가 evaluate_js 로
+        이 스레드를 기다릴 수 있으므로 여기서는 잠금도 evaluate_js 도 쓰지 않는다."""
+        if self._closing or not self._ui_ready.is_set():
+            return None
+        if not self._active and not self._queued:
+            return None
+        threading.Thread(target=self.win_close, name="close-confirm", daemon=True).start()
+        return False
 
     def exit_confirmed(self) -> None:
         self._shutdown()
@@ -3911,7 +4341,10 @@ class Api:
             self._js_call("dlCancelled", jid)
         elif not ok:
             msg = redact_urls_in_text((err or "실패").splitlines()[-1])[:300]
-            self._js_call("dlError", jid, msg)
+            with self._state_lock:
+                dl = self._active.get(jid)
+            kind = getattr(dl, "error_kind", None) or classify_error(err)
+            self._js_call("dlError", jid, msg, kind)
 
     # ---------------- 백그라운드 (시작 후) ----------------
 
@@ -4092,7 +4525,11 @@ def main() -> None:
     if len(sys.argv) in (2, 3) and sys.argv[1] == "--self-test":
         assert potprovider_dir() is not None, "Missing runtime side bundle"
         assert Path(_ui_html_path()).is_file(), "Missing packaged UI"
-        health = {"version": APP_VERSION, "engine": yt_dlp.version.__version__, "publisher_key": publisher_update.PUBLIC_KEY}
+        with _guarded_youtube_dl({"quiet": True}):
+            pass                            # 번들 플러그인을 실제로 로드하고 출처를 확인한다
+        health = {"version": APP_VERSION, "engine": yt_dlp.version.__version__, "publisher_key": publisher_update.PUBLIC_KEY,
+                  "pot_provider": POT.available, "pot_server": POT.ensure_running()}
+        POT.stop()
         if len(sys.argv) == 3:
             publisher_update.atomic_json(Path(sys.argv[2]), health)
         elif sys.stdout is not None:
@@ -4128,6 +4565,7 @@ def main() -> None:
         background_color="#ffffff",
     )
     api._set_window(window)
+    window.events.closing += api._on_window_closing
     window.events.loaded += lambda: log.info("WebView UI ready")
     try:
         icon_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))

@@ -34,6 +34,7 @@ echo [3/8] Installing the reviewed hash-locked dependency set...
 echo.
 echo [4/8] Preparing the pinned PO-token side bundle (potprovider\)...
 "%RELEASE_PY%" prepare_bundle.py --force --release-lock bundle-release-lock.json || goto :error
+"%RELEASE_PY%" release_gate.py bundle || goto :error
 
 REM Never sign an app that silently bundled a workstation-local ffmpeg.exe.
 REM ffmpeg is prepared at runtime through the separately verified installer.

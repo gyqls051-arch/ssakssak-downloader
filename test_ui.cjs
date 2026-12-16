@@ -1,0 +1,292 @@
+// 화면 스크립트 전체를 최소 DOM 위에서 실행해 동작을 확인한다(외부 패키지 없음).
+// 실제 배치·포커스 이동은 브라우저에서 따로 본다.
+const {test}=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
+const html=fs.readFileSync(__dirname+'/web_ui/index.html','utf8');
+const script=html.slice(html.lastIndexOf('<script>')+8,html.lastIndexOf('</script>'));
+const flush=async()=>{for(let i=0;i<20;i++)await new Promise(setImmediate);};
+const deferred=()=>{const d={};d.promise=new Promise((res,rej)=>{d.resolve=res;d.reject=rej;});return d;};
+
+class Classes extends Set{
+ contains(c){return this.has(c);} remove(c){this.delete(c);}
+ toggle(c,on=!this.has(c)){on?this.add(c):this.delete(c);}
+}
+class El{
+ constructor(doc,tag='div'){Object.assign(this,{doc,tagName:tag.toUpperCase(),children:[],style:{},dataset:{},
+  classList:new Classes(),attrs:{},textContent:'',value:'',title:'',disabled:false,inert:false,tabIndex:0,isConnected:true});}
+ set className(v){this.classList=new Classes(v.split(/\s+/).filter(Boolean));} get className(){return [...this.classList].join(' ');}
+ set innerHTML(v){this.html=v;this.children=[];} get innerHTML(){return this.html||'';}
+ append(...c){this.children.push(...c);} replaceChildren(...c){this.children=c;} appendChild(c){this.children.push(c);return c;}
+ setAttribute(k,v){this.attrs[k]=v;} getAttribute(k){return this.attrs[k];}
+ all(){return this.children.flatMap(c=>c instanceof El?[c,...c.all()]:[]);}
+ querySelectorAll(sel){return this.all().filter(e=>sel.startsWith('.')?e.classList.has(sel.slice(1)):sel==='[data-act]'?e.dataset.act:e.tagName===sel.toUpperCase());}
+ querySelector(sel){return this.querySelectorAll(sel)[0]||(this.ghost||(this.ghost={}))[sel]||(this.ghost[sel]=new El(this.doc));}
+ contains(e){return e===this||this.all().includes(e);}
+ getClientRects(){return [1];} scrollIntoView(){} addEventListener(){}
+ focus(){this.doc.activeElement=this;} click(){return this.onclick&&this.onclick();}
+}
+/** 앱 화면을 띄운다. backend 는 바꿔 끼울 pywebview.api 함수들. */
+async function open(backend={},init={}){
+ const ids={},listeners={},calls=[];
+ const document={title:'',getElementById:id=>ids[id]||(ids[id]=new El(document)),createElement:t=>new El(document,t),
+  addEventListener:(n,f)=>(listeners[n]||(listeners[n]=[])).push(f),
+  querySelector:sel=>sel==='.overlay.on'?Object.values(ids).find(e=>/^ov/.test(e.id||'')&&e.classList.has('on'))||null:sel==='.app'?app:null,
+  querySelectorAll:sel=>sel==='.js-start'?[ids.pasteBtn,ids.mConfirm]:sel==='[data-act]'?ids.list.querySelectorAll(sel):[]};
+ const app=new El(document);app.contains=()=>true;document.body=new El(document);document.activeElement=document.body;
+ for(const id of ['pasteBtn','mConfirm','list','ovPaste','ovStop','ovExit','ovTos','ovSettings','ovUpdate'])document.getElementById(id).id=id;
+ const answers={get_init:async()=>({tos_accepted:true,ffmpeg_ok:true,save_dir:'C:\\v',quality:'1080p (FHD)',format:'MP4',formats:['MP4'],qualities:['1080p (FHD)'],...init}),
+  analyze:async url=>({ok:true,url,analysis_id:'a',title:'영상 '+url.at(-1),meta:'',thumbnail:'',qualities:['1080p (FHD)'],quality:'1080p (FHD)'}),
+  start_download:async()=>({ok:true}),forget_item:async()=>({ok:true,finished:false}),read_clipboard:async()=>'https://e.com/1',...backend};
+ const api=new Proxy({},{get:(_,name)=>(...args)=>{calls.push([name,...args]);return answers[name]?answers[name](...args):Promise.resolve(null);}});
+ const window={pywebview:{api},crypto:{randomUUID:()=>`0000-${calls.length}-${Math.random().toString(16).slice(2,10)}`},addEventListener(){}};
+ const ctx=vm.createContext({window,document,URL,Uint8Array,console,setTimeout:()=>0,clearTimeout(){},
+  localStorage:{getItem:k=>k==='ssk_smart'&&init.smart?'1':null,setItem(){}}});
+ vm.runInContext(script+`;Object.assign(globalThis,{S,overlays,ERROR_GUIDE,isStarting:()=>starting})`,ctx);
+ await flush();
+ return {ctx,ids,calls,S:ctx.S,count:n=>calls.filter(c=>c[0]===n).length,
+  open:id=>ctx.overlays.some(o=>o.id===id),
+  paste:text=>listeners.paste.forEach(f=>f({target:document.body,clipboardData:{getData:()=>text}})),
+  key:e=>listeners.keydown.forEach(f=>f({preventDefault(){},target:document.body,...e})),
+  toast:()=>document.getElementById('toast').textContent,summary:()=>document.getElementById('stSummary').textContent,
+  jobs:()=>Array.from(ctx.S.order,id=>ctx.S.jobs[id])};
+}
+/** 스마트 모드로 작업 n개를 시작해 id 를 시작한 순서대로 준다. */
+async function startJobs(ui,n){for(let i=0;i<n;i++){ui.paste('https://e.com/'+i);await flush();}return [...ui.S.order].reverse();}
+
+// ---------------- M5 분석 취소 ----------------
+for(const [how,close] of [['닫기 버튼',ui=>ui.ctx.closePaste()],['Esc',ui=>ui.key({key:'Escape'})]])
+ test(`closing the analysis (${how}) cancels it and drops the late answer`,async()=>{
+  const answer=deferred();const ui=await open({analyze:()=>answer.promise});
+  ui.paste('https://e.com/1');await flush();
+  assert.ok(ui.open('ovPaste'));
+  const request=ui.calls.find(c=>c[0]==='analyze')[2];assert.ok(request);
+  close(ui);await flush();
+  assert.deepEqual(ui.calls.filter(c=>c[0]==='cancel_analysis'),[['cancel_analysis',request]]);
+  answer.resolve({ok:true,url:'https://e.com/1',title:'늦은 영상',qualities:['1080p (FHD)'],quality:'1080p (FHD)'});await flush();
+  assert.equal(ui.open('ovPaste'),false);assert.equal(ui.S.analyze,null);assert.notEqual(ui.ids.mTitle?.textContent,'늦은 영상');
+ });
+test('a late answer never overwrites a newer analysis or another use of the dialog',async()=>{
+ const answers=[deferred(),deferred()];let n=0;const ui=await open({analyze:()=>answers[n++].promise});
+ ui.paste('https://e.com/1');await flush();ui.ctx.closePaste();ui.paste('https://e.com/2');await flush();
+ const result=t=>({ok:true,url:'https://e.com/'+t,title:'영상 '+t,qualities:['1080p (FHD)'],quality:'1080p (FHD)'});
+ answers[1].resolve(result(2));await flush();answers[0].resolve(result(1));await flush();
+ assert.equal(ui.S.analyze.title,'영상 2');
+ // 실패 안내로 창을 쓰는 동안에도 이전 분석은 무효다.
+ const slow=deferred();const ui2=await open({analyze:()=>slow.promise});
+ ui2.ctx.addJob('x','실패한 작업','','MP4','https://e.com/9');ui2.ctx.dlError('x','HTTP Error 429','rate_limit');
+ ui2.paste('https://e.com/1');await flush();ui2.ctx.showJobError('x');
+ slow.resolve(result(1));await flush();
+ assert.equal(ui2.S.analyze,null);assert.match(ui2.ids.mErrTitle.textContent,/실패한 작업/);
+});
+test('the loading button says what it does',()=>{
+ assert.match(html,/id="mLoadClose"[^>]*>창 닫기</);assert.doesNotMatch(html,/분석 취소/);
+});
+
+// ---------------- M6 중복 시작 · 확인 없는 삭제 ----------------
+test('every start path shares one lock',async()=>{
+ const clip=deferred();const ui=await open({read_clipboard:()=>clip.promise},{smart:true});
+ ui.ctx.pasteAnalyze();ui.ctx.pasteAnalyze();ui.paste('https://e.com/2');
+ assert.equal(ui.ids.pasteBtn.disabled,true);assert.match(ui.ctx.emptyHTML(),/js-start" disabled/);
+ clip.resolve('https://e.com/1');await flush();
+ assert.equal(ui.count('read_clipboard'),1);assert.equal(ui.count('analyze'),1);assert.equal(ui.count('start_download'),1);
+ assert.equal(ui.ids.pasteBtn.disabled,false);
+});
+test('double click on 다운로드 starts one job',async()=>{
+ const started=deferred();const ui=await open({start_download:()=>started.promise});
+ ui.paste('https://e.com/1');await flush();
+ ui.ctx.confirmDownload();ui.ctx.confirmDownload();await flush();
+ assert.equal(ui.count('start_download'),1);assert.equal(ui.ids.mConfirm.disabled,true);
+ started.resolve({ok:true});await flush();
+ assert.equal(ui.open('ovPaste'),false);assert.equal(ui.S.order.length,1);assert.equal(ui.ids.mConfirm.disabled,false);
+});
+test('the lock is released after every kind of failure',async()=>{
+ for(const backend of [{read_clipboard:async()=>{throw new Error('x');}},{analyze:async()=>{throw new Error('timed out');}},
+   {analyze:async()=>null},{start_download:async()=>{throw new Error('x');}},{start_download:async()=>({ok:false,error:'만료',error_kind:'expired'})}]){
+  const ui=await open(backend,{smart:true});await ui.ctx.pasteAnalyze();await flush();
+  assert.equal(ui.ctx.isStarting(),false);assert.equal(ui.ids.pasteBtn.disabled,false);assert.equal(ui.S.order.length,0);
+ }
+});
+test('a job that looks queued still asks before it is removed',async()=>{
+ const ui=await open({},{smart:true});const [id]=await startJobs(ui,1);
+ assert.equal(ui.S.jobs[id].status,'queued');
+ ui.ctx.askStop(id);await flush();
+ assert.ok(ui.open('ovStop'));assert.equal(ui.count('forget_item'),0);assert.equal(ui.S.order.length,1);
+ ui.ctx.closeStop();assert.equal(ui.S.order.length,1);
+ ui.ctx.askStop(id);await ui.ctx.confirmStop();
+ assert.equal(ui.count('forget_item'),1);assert.equal(ui.S.order.length,0);
+});
+test('a job leaves the list only after the backend confirmed',async()=>{
+ const answer=deferred();let reply=()=>answer.promise;const ui=await open({forget_item:()=>reply()},{smart:true});
+ const [id]=await startJobs(ui,1);
+ ui.ctx.askStop(id);const stopping=ui.ctx.confirmStop();await flush();
+ assert.equal(ui.S.order.length,1);assert.equal(ui.ctx.metaFor(ui.S.jobs[id]).meta,'중단하는 중…');
+ ui.ctx.askStop(id);assert.equal(ui.open('ovStop'),false);
+ answer.resolve({ok:false,error:'x'});await stopping;
+ assert.equal(ui.S.order.length,1);assert.match(ui.toast(),/중단하지 못했습니다/);
+ reply=async()=>{throw new Error('bridge');};ui.ctx.askStop(id);await ui.ctx.confirmStop();assert.equal(ui.S.order.length,1);
+ reply=async()=>({ok:true,finished:true});ui.ctx.askStop(id);await ui.ctx.confirmStop();
+ assert.equal(ui.S.order.length,1);assert.match(ui.toast(),/저장이 끝났습니다/);
+});
+test('stopping during the start request waits for the start to land first',async()=>{
+ const started=deferred();const ui=await open({start_download:()=>started.promise},{smart:true});
+ ui.paste('https://e.com/1');await flush();const [id]=ui.S.order;
+ ui.ctx.askStop(id);const stopping=ui.ctx.confirmStop();await flush();
+ assert.equal(ui.count('forget_item'),0);
+ started.resolve({ok:true});await stopping;
+ assert.deepEqual(ui.calls.filter(c=>/start_download|forget_item/.test(c[0])).map(c=>c[0]),['start_download','forget_item']);
+ assert.equal(ui.S.order.length,0);
+});
+test('a job that finished while the confirmation was open stays in the list',async()=>{
+ const ui=await open({},{smart:true});const [id]=await startJobs(ui,1);
+ ui.ctx.askStop(id);ui.ctx.dlDone(id,{file:'a.mp4'});await ui.ctx.confirmStop();
+ assert.equal(ui.S.jobs[id].status,'done');assert.equal(ui.count('forget_item'),0);
+});
+
+// ---------------- M7 혼합 결과 ----------------
+test('mixed results are counted separately and never reported as all complete',async()=>{
+ const ui=await open({},{smart:true});const [a,b,c]=await startJobs(ui,3);
+ ui.ctx.dlDone(a,{file:'a.mp4'});ui.ctx.dlError(b,'HTTP Error 429','rate_limit');
+ assert.equal(ui.summary(),'1개 대기 중 · 완료 1 · 실패 1');
+ ui.ctx.dlCancelled(c);
+ assert.equal(ui.summary(),'완료 1 · 실패 1 · 취소 1');
+ await ui.ctx.clearDone();
+ assert.deepEqual(ui.jobs().map(j=>j.status).sort(),['cancelled','error']);
+ assert.equal(ui.summary(),'실패 1 · 취소 1');
+ await ui.ctx.clearDone();assert.equal(ui.S.order.length,2);
+});
+test('모든 다운로드 완료 appears only when nothing failed',async()=>{
+ const ui=await open({},{smart:true});const ids=await startJobs(ui,2);
+ for(const id of ids)ui.ctx.dlDone(id,{file:'a.mp4'});
+ assert.equal(ui.summary(),'모든 다운로드 완료');
+});
+test('the backend kind decides the guidance, not the wording of the message',async()=>{
+ const ui=await open();
+ ui.ctx.addJob('x','작업','','MP4','https://e.com/1');
+ ui.ctx.dlError('x','사이트가 자동 접속인지 확인하려고 요청을 잠시 막았습니다.','bot_check');
+ ui.ctx.showJobError('x');
+ const shown=Object.values(ui.ids).map(e=>e.textContent).join('\n');
+ assert.match(shown,/로그인 문제가 아닙니다/);assert.doesNotMatch(shown,/쿠키 사용을 켠/);
+ assert.equal(ui.ctx.explainError('login required','network').kind,'network');
+ await ui.ids.mErrRetry.onclick();await flush();
+ assert.equal(ui.count('analyze'),1);assert.equal(ui.S.order.length,0);
+});
+/** 실패한 작업 a·b 가 있고 a 의 정리 응답이 늦는 화면. from 은 재시도를 누른 자리. */
+async function slowRetry(from){
+ const removed=deferred();const ui=await open({forget_item:()=>removed.promise});
+ for(const id of ['a','b']){ui.ctx.addJob(id,'작업 '+id,'','MP4','https://e.com/'+id);ui.ctx.dlError(id,'HTTP Error 429','rate_limit');}
+ if(from==='detail'){ui.ctx.showJobError('a');ui.ids.mErrRetry.onclick();}
+ else ui.ids.list.querySelectorAll('[data-act]').find(b=>b.dataset.act==='retry'&&b.dataset.id==='a').click();
+ await flush();
+ return {ui,finish:async()=>{removed.resolve({ok:true,finished:false});await flush();}};
+}
+for(const from of ['list','detail']){
+ test(`retry from the ${from} holds the start lock until its analysis opens`,async()=>{
+  const {ui,finish}=await slowRetry(from);
+  assert.equal(ui.ctx.isStarting(),true);assert.equal(ui.ids.pasteBtn.disabled,true);
+  ui.ctx.pasteAnalyze();ui.paste('https://e.com/new');ui.ctx.retryJob('b');await flush();
+  assert.equal(ui.count('analyze'),0);assert.equal(ui.count('forget_item'),1);
+  await finish();
+  assert.deepEqual(ui.calls.filter(c=>c[0]==='analyze').map(c=>c[1]),['https://e.com/a']);
+  assert.equal(ui.S.analyze.url,'https://e.com/a');assert.equal(ui.ctx.isStarting(),false);
+ });
+ test(`a late cleanup after retry from the ${from} never covers another failure`,async()=>{
+  const {ui,finish}=await slowRetry(from);
+  ui.ctx.showJobError('b');await finish();
+  assert.match(ui.ids.mErrTitle.textContent,/작업 b/);assert.equal(ui.ids.mErr.style.display,'flex');
+  assert.equal(ui.count('analyze'),0);assert.equal(ui.ctx.isStarting(),false);
+ });
+ test(`a late cleanup after retry from the ${from} never covers a newer analysis`,async()=>{
+  const {ui,finish}=await slowRetry(from);
+  ui.ctx.openPaste();await ui.ctx.analyzeInModal('https://e.com/new');await finish();
+  assert.equal(ui.S.analyze.url,'https://e.com/new');assert.equal(ui.count('analyze'),1);
+ });
+}
+for(const [how,close] of [['닫기 버튼',ui=>ui.ctx.closePaste()],['Esc',ui=>ui.key({key:'Escape'})]])
+ test(`closing the failure details (${how}) during a retry keeps them closed`,async()=>{
+  const {ui,finish}=await slowRetry('detail');
+  close(ui);await finish();
+  assert.equal(ui.open('ovPaste'),false);assert.equal(ui.count('analyze'),0);assert.equal(ui.ctx.isStarting(),false);
+ });
+test('merging and retrying count as in progress, only a pure queue waits',async()=>{
+ const ui=await open({},{smart:true});const [a,b]=await startJobs(ui,2);
+ assert.equal(ui.summary(),'2개 대기 중');
+ ui.ctx.dlMerging(a);assert.equal(ui.summary(),'2개 진행 중');
+ ui.ctx.dlDone(b,{file:'b.mp4'});assert.equal(ui.summary(),'1개 진행 중 · 완료 1');
+ ui.ctx.dlStatus(a,'다시 시도 중…');assert.equal(ui.summary(),'1개 진행 중 · 완료 1');
+ ui.ctx.dlProgress(a,{pct:10,done:1,total:10,speed:2});assert.equal(ui.summary(),'2.0 MB/s · 1개 진행 중 · 완료 1');
+});
+test('the open tab, the selected row and the sent quality always agree',async()=>{
+ const qualities=['최고화질 (자동)','1080p (FHD)','음성만 (MP3)'];
+ const show=async quality=>{const ui=await open({analyze:async url=>({ok:true,url,analysis_id:'a',title:'t',qualities,quality})});
+  ui.paste('https://e.com/1');await flush();return ui;};
+ const selected=ui=>[...ui.ids.mPicker.innerHTML.matchAll(/class="qrow on" data-val="([^"]+)"/g)].map(m=>m[1]);
+ const sent=async ui=>{await ui.ctx.confirmDownload();return ui.calls.find(c=>c[0]==='start_download')[3];};
+ // 지난번에 음원을 받았으면 음원 탭으로 연다.
+ let ui=await show('음성만 (MP3)');
+ assert.ok(ui.ids.tabAudio.classList.has('on'));assert.deepEqual(selected(ui),['음성만 (MP3)']);assert.equal(await sent(ui),'음성만 (MP3)');
+ // 거기서 동영상 탭으로 가면 동영상 화질이 선택된다.
+ ui=await show('음성만 (MP3)');ui.ctx.pickTab('video');
+ assert.equal(selected(ui).length,1);assert.doesNotMatch(selected(ui)[0],/음성만/);
+ const [shown]=selected(ui);assert.equal(await sent(ui),shown);
+ ui=await show('1080p (FHD)');
+ assert.ok(ui.ids.tabVideo.classList.has('on'));assert.deepEqual(selected(ui),['1080p (FHD)']);assert.equal(await sent(ui),'1080p (FHD)');
+});
+test('error kinds are the same in main.py and the guidance table',async()=>{
+ const py=fs.readFileSync(__dirname+'/main.py','utf8');
+ const area=py.slice(py.indexOf('_ERROR_KIND_PATTERNS'),py.indexOf('def friendly_error'));
+ const kinds=new Set([...area.matchAll(/^\s+\("(\w+)", r"/gm),...area.matchAll(/return "(\w+)"/g),...area.matchAll(/, "(unknown)"\)/g)].map(m=>m[1]));
+ const ui=await open();
+ assert.ok(kinds.size>=15);
+ assert.deepEqual([...kinds].sort(),Array.from(ui.ctx.ERROR_GUIDE,g=>g[0]).sort());
+});
+
+// ---------------- M8 접근성 ----------------
+test('every dialog has a name that exists',()=>{
+ const dialogs=[...html.matchAll(/<div class="modal"[^>]*>/g)].map(m=>m[0]);
+ assert.equal(dialogs.length,6);
+ for(const tag of dialogs){
+  assert.match(tag,/role="dialog" aria-modal="true"/);
+  const id=/aria-labelledby="(\w+)"/.exec(tag)?.[1];
+  assert.match(html,new RegExp(`id="${id}"[^>]*>[^<\\s]`),tag);
+ }
+ assert.doesNotMatch(script,/\$\('ov\w+'\)\.classList/);
+});
+test('an open dialog disables the page, traps Tab and gives focus back',async()=>{
+ const ui=await open();const doc=ui.ctx.document,app=doc.querySelector('.app');
+ const opener=ui.ids.setBtn=new El(doc);opener.focus();
+ const [first,last]=[new El(doc),new El(doc)];ui.ids.ovSettings.querySelectorAll=()=>[first,last];
+ ui.ctx.openSettings();assert.equal(app.inert,true);
+ last.focus();ui.key({key:'Tab'});assert.equal(doc.activeElement,first);
+ ui.key({key:'Tab',shiftKey:true});assert.equal(doc.activeElement,last);
+ ui.ctx.updateAvailable('9.9.9','https://example.com','',false);
+ assert.equal(ui.ids.ovSettings.inert,true);assert.equal(ui.ids.ovUpdate.inert,false);
+ ui.ctx.closeUpdateModal();assert.equal(ui.ids.ovSettings.inert,false);assert.equal(app.inert,true);
+ ui.ctx.closeSettings();assert.equal(app.inert,false);assert.equal(doc.activeElement,opener);
+});
+test('Esc cannot skip the terms',async()=>{
+ const ui=await open({},{tos_accepted:false});assert.ok(ui.open('ovTos'));
+ ui.key({key:'Escape'});assert.ok(ui.open('ovTos'));
+});
+test('text colours reach 4.5:1 on every background they are used on',()=>{
+ const vars=Object.fromEntries([...html.slice(0,html.indexOf('</style>')).matchAll(/(--[\w-]+):\s*(#[0-9a-f]{3,6})\b/gi)].map(m=>[m[1],m[2]]));
+ const hex=c=>{c=vars[c]||c;assert.match(c,/^#/,c);c=c.slice(1);if(c.length===3)c=[...c].map(x=>x+x).join('');return [0,2,4].map(i=>parseInt(c.slice(i,i+2),16)/255);};
+ const lum=c=>{const [r,g,b]=hex(c).map(v=>v<=.04045?v/12.92:((v+.055)/1.055)**2.4);return .2126*r+.7152*g+.0722*b;};
+ const ratio=(a,b)=>{const [x,y]=[lum(a),lum(b)].sort((p,q)=>q-p);return (x+.05)/(y+.05);};
+ assert.equal(ratio('#000','#fff').toFixed(1),'21.0');
+ const surfaces=['#fff','#FAFAFB','#FBFBFC','#F5F5F7'];
+ for(const ink of ['--ink','--ink3','--muted','--muted2','--muted3','--green','--warn','--danger','--accent-strong'])
+  for(const surface of surfaces)assert.ok(ratio(ink,surface)>=4.5,`${ink} on ${surface}: ${ratio(ink,surface).toFixed(2)}`);
+ assert.ok(ratio('#fff','--accent-strong')>=4.5);assert.ok(ratio('--accent-strong','--accent-soft')>=4.5);
+ assert.ok(ratio('#6B6B6F','#fff')>=4.5);
+ // 밝은 주황(흰색과 2.6:1)은 글자색이나 흰 글자의 바탕으로 쓰지 않는다.
+ assert.doesNotMatch(html,/[;{"\s]color:\s*var\(--accent\)/);
+ assert.doesNotMatch(html,/background:\s*var\(--accent\);\s*color:/);
+ assert.doesNotMatch(html,/(?<![-\w])color:\s*'?#(?:7C7C80|8A8A8E|9298A0|B0B0B4|A6A6AA|A8A8AC|9A9A9E|85898F|B7791F|1F9E55)/i);
+});
+test('toast sits above the banner and the status bar',()=>{
+ const bottom=Number(/#toast\{[^}]*bottom:(\d+)px/.exec(html)[1]);
+ const bar=Number(/\.adbar\{[^}]*height:(\d+)px/.exec(html)?.[1]??100);
+ assert.ok(bottom>=bar+26+10,`${bottom} vs ${bar}`);
+});
+test('the page cannot choose the promo address',()=>{
+ assert.match(script,/function openPromo\(\)\{ api\(\)\.open_promo\(\); \}/);assert.doesNotMatch(script,/promo_url/);
+});

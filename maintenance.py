@@ -10,10 +10,12 @@ import subprocess
 import time
 import urllib.request
 import zipfile
+import release_gate
 
 ROOT=Path(__file__).resolve().parent
 REPO='gyqls051-arch/ssakssak-downloader'
 SOURCE_BRANCH='codex/family-freeware-hardening-20261023'
+VERSIONED_FILES=('main.py','version_info.txt','README.md','web/index.html','version.json')
 
 
 def api(url):
@@ -27,7 +29,34 @@ def run(*args,**kwargs):
     return subprocess.run(list(args),check=True,cwd=ROOT,**kwargs)
 
 
+def bump_version(filename,text,old,new):
+    """Move one release input to the next version. Covers links that end right after the version."""
+    if filename=='version_info.txt':
+        four=lambda version:'.'.join((version.split('.')+['0']*4)[:4])
+        text=text.replace(four(old),four(new))
+        return re.sub(r'(filevers|prodvers)=\([^)]+\)',lambda m:m.group(1)+'=('+four(new).replace('.',', ')+')',text)
+    if filename=='version.json':
+        data=json.loads(text.lstrip('\ufeff'));data['latest_version']=new
+        return json.dumps(data,ensure_ascii=False,indent=2)+'\n'
+    text=text.replace('APP_VERSION = "'+old+'"','APP_VERSION = "'+new+'"').replace('Setup-v'+old+'.exe','Setup-v'+new+'.exe')
+    return re.sub(r'/v'+re.escape(old)+r'(?!\.?\d)','/v'+new,text)
+
+
 def prepare(force=False):
+    blockers=release_gate.publication_failures()
+    if not blockers:
+        # The pin alone proves nothing: look at the uploaded file before making a candidate.
+        # A new mirror tag may still be the draft that mirror() completes and publishes.
+        try:require_mirrored_sources(draft_ok=True)
+        except ValueError as error:blockers=['B2: '+str(error)]
+    if blockers:
+        # No candidate and no commit. The refresh job still renews the channel of the released version.
+        print('[BLOCKED] No new release candidate:\n  - '+'\n  - '.join(blockers))
+        if force:raise RuntimeError('Release is blocked')
+        sha=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
+        if os.environ.get('GITHUB_OUTPUT'):
+            with open(os.environ['GITHUB_OUTPUT'],'a') as out:out.write(f'build=false\nsha={sha}\nversion=\n')
+        return
     old=re.search(r'^APP_VERSION = "([^"]+)"',(ROOT/'main.py').read_text(encoding='utf-8'),re.M).group(1)
     lock=ROOT/'requirements-release-win.lock';text=lock.read_text(encoding='utf-8')
     previous=re.search(r'^yt-dlp==([^ ]+)',text,re.M).group(1)
@@ -53,17 +82,10 @@ def prepare(force=False):
     candidate=changed or force or missing
     if candidate and not missing:
         parts=[int(x) for x in old.split('.')];parts += [0]*(3-len(parts));parts[2]+=1
-        new='.'.join(map(str,parts));four=new+'.0'
-        for filename in ['main.py','version_info.txt','README.md','web/index.html']:
-            p=ROOT/filename;s=p.read_text(encoding='utf-8')
-            if filename=='version_info.txt':
-                before=old+'.0' if len(old.split('.'))==3 else old+'.0.0'
-                s=s.replace(before,four)
-                s=re.sub(r'(filevers|prodvers)=\([^)]+\)',lambda m:m.group(1)+'=('+', '.join(map(str,parts+[0]))+')',s)
-            else:s=s.replace('APP_VERSION = "'+old+'"','APP_VERSION = "'+new+'"').replace('Setup-v'+old+'.exe','Setup-v'+new+'.exe').replace('/v'+old+'/','/v'+new+'/')
-            p.write_text(s,encoding='utf-8')
-        channel=ROOT/'version.json';data=json.loads(channel.read_text(encoding='utf-8-sig'));data['latest_version']=new
-        channel.write_text(json.dumps(data,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
+        new='.'.join(map(str,parts))
+        for filename in VERSIONED_FILES:
+            p=ROOT/filename
+            p.write_text(bump_version(filename,p.read_text(encoding='utf-8'),old,new),encoding='utf-8')
         old=new
     if changed:
         p=ROOT/'docs/THIRD-PARTY-NOTICES.md';s=p.read_text(encoding='utf-8');s=re.sub(r'(\| yt-dlp \| )[^|]+',r'\g<1>'+latest+' ',s);p.write_text(s,encoding='utf-8')
@@ -104,27 +126,79 @@ def smoke(source):
     print('Actual guarded network download -> consumer output -> FFmpeg decode PASS',media.stat().st_size)
 
 
-def mirror():
+def ffmpeg_pins():
     src=(ROOT/'main.py').read_text(encoding='utf-8')
-    tag=re.search(r'^FFMPEG_RELEASE_TAG = "([^"]+)"',src,re.M).group(1)
-    name=re.search(r'^FFMPEG_ASSET_NAME = "([^"]+)"',src,re.M).group(1)
-    up=re.search(r'^FFMPEG_UPSTREAM_TAG = "([^"]+)"',src,re.M).group(1)
-    size=int(re.search(r'^FFMPEG_ARCHIVE_SIZE = (\d+)',src,re.M).group(1))
-    sha=re.search(r'^FFMPEG_ARCHIVE_SHA256 = "([a-f0-9]{64})"',src,re.M).group(1)
-    out=subprocess.run(['gh','release','view',tag,'--repo',REPO,'--json','assets'],capture_output=True,text=True)
-    if out.returncode==0:
-        if any(a['name']==name for a in json.loads(out.stdout)['assets']):print('Already mirrored',name);return
-    else:
+    pin=lambda name,value:re.search('^FFMPEG_'+name+' = '+value,src,re.M).group(1)
+    return {'tag':pin('RELEASE_TAG','"([^"]+)"'),'name':pin('ASSET_NAME','"([^"]+)"'),'upstream':pin('UPSTREAM_TAG','"([^"]+)"'),
+            'size':int(pin('ARCHIVE_SIZE',r'(\d+)')),'sha256':pin('ARCHIVE_SHA256','"([a-f0-9]{64})"')}
+
+
+def source_pin():
+    """The reviewed source archive. It can never be the FFmpeg binary itself."""
+    pin=json.loads(release_gate.FFMPEG_SOURCES.read_text(encoding='utf-8'));binary=ffmpeg_pins()
+    if release_gate.is_ffmpeg_binary(pin,binary['name'],binary['sha256']):
+        raise ValueError('FFmpeg corresponding source pin points to the FFmpeg binary itself')
+    return pin
+
+
+def mirror_release(tag):
+    """Mirror release including drafts, which the tag lookup cannot see."""
+    out=subprocess.check_output(['gh','api','--paginate',f'repos/{REPO}/releases?per_page=100&_={time.time_ns()}',
+        '--jq','.[]|{id,tag_name,draft,assets:[.assets[]|{name,size,digest}]}'],text=True)
+    found=[r for r in map(json.loads,out.splitlines()) if r['tag_name']==tag]
+    return next((r for r in found if not r['draft']),found[0] if found else None)
+
+
+def has_asset(release,name,size,sha256):
+    """False when absent. A file with that name but other bytes is never overwritten."""
+    asset=next((a for a in release['assets'] if a['name']==name),None) if release else None
+    if asset and (asset['size']!=size or asset.get('digest')!='sha256:'+sha256):raise ValueError('Mirror asset differs from its pin: '+name)
+    return asset is not None
+
+
+def require_mirrored_sources(draft_ok=False):
+    """The mirror must serve the pinned corresponding source, as a file of its own."""
+    pin=source_pin();release=mirror_release(ffmpeg_pins()['tag'])
+    if release and release['draft'] and not draft_ok:release=None
+    if not has_asset(release,pin['asset'],pin['size'],pin['sha256']):
+        raise ValueError('FFmpeg corresponding source is missing from the mirror release')
+
+
+def file_matches(path,size,sha256):
+    return path.is_file() and path.stat().st_size==size and hashlib.sha256(path.read_bytes()).hexdigest()==sha256
+
+
+def mirror():
+    """Serve the pinned FFmpeg binary, but never before its corresponding source.
+
+    A public mirror must already hold the source. A new tag stays a draft until both files are verified.
+    """
+    blockers=release_gate.publication_failures()
+    if blockers:raise RuntimeError('Mirror is blocked: '+'; '.join(blockers))
+    pin=source_pin();ff=ffmpeg_pins();tag=ff['tag'];release=mirror_release(tag);folder=ROOT/'build'/'ffmpeg-mirror'
+    uploads=[]
+    if not has_asset(release,pin['asset'],pin['size'],pin['sha256']):
+        if release and not release['draft']:raise ValueError('FFmpeg corresponding source is missing from the mirror release')
+        if not file_matches(folder/pin['asset'],pin['size'],pin['sha256']):
+            raise ValueError('New mirror needs the reviewed source archive: upload it to a draft release of '+tag+' first')
+        uploads.append(folder/pin['asset'])
+    if not has_asset(release,ff['name'],ff['size'],ff['sha256']):
+        zip_path=folder/ff['name']
+        if not file_matches(zip_path,ff['size'],ff['sha256']):
+            zip_path.parent.mkdir(parents=True,exist_ok=True)
+            urllib.request.urlretrieve(f"https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/{ff['upstream']}/{ff['name']}",zip_path)
+            if not file_matches(zip_path,ff['size'],ff['sha256']):raise ValueError('Upstream FFmpeg asset does not match the pinned digest')
+        uploads.append(zip_path)
+    if release and not release['draft'] and not uploads:print('Already mirrored',ff['name']);return
+    if release is None:
         source=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
-        run('gh','release','create',tag,'--repo',REPO,'--title','FFmpeg mirror','--notes','앱이 사용하는 고정 FFmpeg 자산의 자체 미러. 삭제하면 ffmpeg 설치가 깨지므로 지우지 않는다.','--latest=false','--target',source)
-    zip_path=ROOT/'build'/'ffmpeg-mirror'/name
-    have=zip_path.is_file() and zip_path.stat().st_size==size and hashlib.sha256(zip_path.read_bytes()).hexdigest()==sha
-    if not have:
-        zip_path.parent.mkdir(parents=True,exist_ok=True)
-        urllib.request.urlretrieve(f'https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/{up}/{name}',zip_path)
-        if zip_path.stat().st_size!=size or hashlib.sha256(zip_path.read_bytes()).hexdigest()!=sha:raise ValueError('Upstream FFmpeg asset does not match the pinned digest')
-    run('gh','release','upload',tag,str(zip_path),'--repo',REPO,'--clobber')
-    print('Mirrored FFmpeg asset',name,'->',tag)
+        run('gh','release','create',tag,'--draft','--repo',REPO,'--title','FFmpeg mirror','--notes','앱이 사용하는 고정 FFmpeg 자산과 대응 소스의 자체 미러. 삭제하면 ffmpeg 설치가 깨지므로 지우지 않는다.','--latest=false','--target',source)
+    for path in uploads:run('gh','release','upload',tag,str(path),'--repo',REPO)
+    remote=mirror_release(tag)
+    if not (has_asset(remote,pin['asset'],pin['size'],pin['sha256']) and has_asset(remote,ff['name'],ff['size'],ff['sha256'])):
+        raise ValueError('Mirror upload is incomplete')
+    if remote['draft']:run('gh','api','-X','PATCH',f"repos/{REPO}/releases/{remote['id']}",'-F','draft=false','-f','make_latest=false')
+    print('Mirrored FFmpeg asset',ff['name'],'->',tag)
 
 
 def sign():
@@ -150,6 +224,9 @@ def sign():
 
 def publish():
     import publisher_update as trust
+    blockers=release_gate.publication_failures()
+    if blockers:raise RuntimeError('Release is blocked: '+'; '.join(blockers))
+    require_mirrored_sources()
     folder=ROOT/'release-assets'
     manifest=(folder/'publisher-manifest.json').read_bytes()
     release=trust.verify_manifest(manifest,'0.0')
