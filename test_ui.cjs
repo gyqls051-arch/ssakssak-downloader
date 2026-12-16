@@ -33,7 +33,7 @@ async function open(backend={},init={}){
   querySelectorAll:sel=>sel==='.js-start'?[ids.pasteBtn,ids.mConfirm]:sel==='[data-act]'?ids.list.querySelectorAll(sel):[]};
  const app=new El(document);app.contains=()=>true;document.body=new El(document);document.activeElement=document.body;
  for(const id of ['pasteBtn','mConfirm','list','ovPaste','ovStop','ovExit','ovTos','ovSettings','ovUpdate'])document.getElementById(id).id=id;
- const answers={get_init:async()=>({tos_accepted:true,ffmpeg_ok:true,save_dir:'C:\\v',quality:'1080p (FHD)',format:'MP4',formats:['MP4'],qualities:['1080p (FHD)'],...init}),
+ const answers={get_init:async()=>({tos_accepted:true,ffmpeg_ok:true,save_dir:'C:\\v',quality:'1080p (FHD)',format:'MP4',formats:['MP4','MKV'],qualities:['1080p (FHD)'],smart_mode:!!init.smart,...init}),
   analyze:async url=>({ok:true,url,analysis_id:'a',title:'영상 '+url.at(-1),meta:'',thumbnail:'',qualities:['1080p (FHD)'],quality:'1080p (FHD)'}),
   start_download:async()=>({ok:true}),forget_item:async()=>({ok:true,finished:false}),read_clipboard:async()=>'https://e.com/1',...backend};
  const api=new Proxy({},{get:(_,name)=>(...args)=>{calls.push([name,...args]);return answers[name]?answers[name](...args):Promise.resolve(null);}});
@@ -166,46 +166,60 @@ test('the backend kind decides the guidance, not the wording of the message',asy
  const shown=Object.values(ui.ids).map(e=>e.textContent).join('\n');
  assert.match(shown,/로그인 문제가 아닙니다/);assert.doesNotMatch(shown,/쿠키 사용을 켠/);
  assert.equal(ui.ctx.explainError('login required','network').kind,'network');
- await ui.ids.mErrRetry.onclick();await flush();
- assert.equal(ui.count('analyze'),1);assert.equal(ui.S.order.length,0);
 });
-/** 실패한 작업 a·b 가 있고 a 의 정리 응답이 늦는 화면. from 은 재시도를 누른 자리. */
-async function slowRetry(from){
- const removed=deferred();const ui=await open({forget_item:()=>removed.promise});
- for(const id of ['a','b']){ui.ctx.addJob(id,'작업 '+id,'','MP4','https://e.com/'+id);ui.ctx.dlError(id,'HTTP Error 429','rate_limit');}
- if(from==='detail'){ui.ctx.showJobError('a');ui.ids.mErrRetry.onclick();}
- else ui.ids.list.querySelectorAll('[data-act]').find(b=>b.dataset.act==='retry'&&b.dataset.id==='a').click();
+/** 실패한 작업 a 의 재시도를 from 자리에서 시작한다. */
+async function beginRetry(from,backend={}){
+ const analysis=deferred();const ui=await open({analyze:()=>analysis.promise,...backend});
+ ui.ctx.addJob('a','작업 a','','MP4','https://e.com/a','720p (HD)','MKV',true);
+ ui.ctx.dlError('a','HTTP Error 429','rate_limit');
+ let retrying;
+ if(from==='detail'){
+  ui.ctx.showJobError('a');
+  retrying=ui.ids.mErrRetry.onclick();
+ }else{
+  retrying=ui.ids.list.querySelectorAll('[data-act]').find(b=>b.dataset.act==='retry'&&b.dataset.id==='a').click();
+ }
  await flush();
- return {ui,finish:async()=>{removed.resolve({ok:true,finished:false});await flush();}};
+ return {ui,analysis,retrying};
 }
+const retryResult={ok:true,url:'https://e.com/a',analysis_id:'ra',title:'작업 a',qualities:['720p (HD)'],quality:'720p (HD)',playlist_mixed:true};
 for(const from of ['list','detail']){
- test(`retry from the ${from} holds the start lock until its analysis opens`,async()=>{
-  const {ui,finish}=await slowRetry(from);
+ test(`retry from the ${from} keeps the old item until its replacement starts`,async()=>{
+  const {ui,analysis,retrying}=await beginRetry(from);
   assert.equal(ui.ctx.isStarting(),true);assert.equal(ui.ids.pasteBtn.disabled,true);
-  ui.ctx.pasteAnalyze();ui.paste('https://e.com/new');ui.ctx.retryJob('b');await flush();
-  assert.equal(ui.count('analyze'),0);assert.equal(ui.count('forget_item'),1);
-  await finish();
-  assert.deepEqual(ui.calls.filter(c=>c[0]==='analyze').map(c=>c[1]),['https://e.com/a']);
-  assert.equal(ui.S.analyze.url,'https://e.com/a');assert.equal(ui.ctx.isStarting(),false);
+  ui.ctx.pasteAnalyze();ui.paste('https://e.com/new');await flush();
+  assert.equal(ui.count('analyze'),1);assert.equal(ui.count('forget_item'),0);
+  assert.ok(ui.S.jobs.a);
+  analysis.resolve(retryResult);await retrying;await flush();
+  assert.equal(ui.ctx.isStarting(),false);assert.equal(ui.S.analyze.url,'https://e.com/a');
+  assert.equal(ui.S.retryOf,'a');assert.equal(ui.S.modalPlaylist,true);
+  assert.equal(ui.count('forget_item'),0);assert.ok(ui.S.jobs.a);
+  await ui.ctx.confirmDownload();await flush();
+  const sent=ui.calls.find(c=>c[0]==='start_download');
+  assert.ok(sent);assert.equal(sent[2],'https://e.com/a');assert.equal(sent[3],'720p (HD)');
+  assert.equal(sent[4],'MKV');assert.equal(sent[6],true);assert.equal(sent[7],false);
+  assert.equal(ui.count('forget_item'),1);assert.equal(ui.S.jobs.a,undefined);
+  assert.equal(ui.S.order.length,1);assert.notEqual(ui.S.order[0],'a');
  });
- test(`a late cleanup after retry from the ${from} never covers another failure`,async()=>{
-  const {ui,finish}=await slowRetry(from);
-  ui.ctx.showJobError('b');await finish();
-  assert.match(ui.ids.mErrTitle.textContent,/작업 b/);assert.equal(ui.ids.mErr.style.display,'flex');
-  assert.equal(ui.count('analyze'),0);assert.equal(ui.ctx.isStarting(),false);
- });
- test(`a late cleanup after retry from the ${from} never covers a newer analysis`,async()=>{
-  const {ui,finish}=await slowRetry(from);
-  ui.ctx.openPaste();await ui.ctx.analyzeInModal('https://e.com/new');await finish();
-  assert.equal(ui.S.analyze.url,'https://e.com/new');assert.equal(ui.count('analyze'),1);
+ test(`closing a retry analysis from the ${from} keeps the old item and releases the lock`,async()=>{
+  const {ui,analysis,retrying}=await beginRetry(from);
+  ui.ctx.closePaste();
+  assert.equal(ui.count('cancel_analysis'),1);assert.equal(ui.count('forget_item'),0);
+  analysis.resolve(retryResult);await retrying;await flush();
+  assert.equal(ui.ctx.isStarting(),false);assert.equal(ui.open('ovPaste'),false);
+  assert.equal(ui.S.analyze,null);assert.ok(ui.S.jobs.a);assert.equal(ui.count('forget_item'),0);
  });
 }
-for(const [how,close] of [['닫기 버튼',ui=>ui.ctx.closePaste()],['Esc',ui=>ui.key({key:'Escape'})]])
- test(`closing the failure details (${how}) during a retry keeps them closed`,async()=>{
-  const {ui,finish}=await slowRetry('detail');
-  close(ui);await finish();
-  assert.equal(ui.open('ovPaste'),false);assert.equal(ui.count('analyze'),0);assert.equal(ui.ctx.isStarting(),false);
- });
+test('a failed replacement start never deletes the old item',async()=>{
+ const analysis=deferred();
+ const ui=await open({analyze:()=>analysis.promise,start_download:async()=>({ok:false,error:'HTTP Error 429',error_kind:'rate_limit'})});
+ ui.ctx.addJob('a','작업 a','','MP4','https://e.com/a');ui.ctx.dlError('a','HTTP Error 429','rate_limit');
+ const retrying=ui.ctx.retryJob('a');await flush();
+ analysis.resolve(retryResult);await retrying;await flush();
+ await ui.ctx.confirmDownload();await flush();
+ assert.equal(ui.count('forget_item'),0);assert.ok(ui.S.jobs.a);assert.equal(ui.S.jobs.a.status,'error');
+ assert.equal(ui.S.order.length,1);
+});
 test('merging and retrying count as in progress, only a pure queue waits',async()=>{
  const ui=await open({},{smart:true});const [a,b]=await startJobs(ui,2);
  assert.equal(ui.summary(),'2개 대기 중');
@@ -289,4 +303,76 @@ test('toast sits above the banner and the status bar',()=>{
 });
 test('the page cannot choose the promo address',()=>{
  assert.match(script,/function openPromo\(\)\{ api\(\)\.open_promo\(\); \}/);assert.doesNotMatch(script,/promo_url/);
+});
+
+// ---------------- 다운로드 목록 복원·선택값 영속화 ----------------
+test('restored history keeps interrupted and missing-file states with retry metadata',async()=>{
+ const old={id:'old1',url:'https://e.com/old',title:'중단 영상',sub:'MP4 720p',quality:'720p (HD)',fmt:'MKV',downloadPlaylist:true,
+  status:'interrupted',pct:35,fileExists:false};
+ const missing={id:'old2',url:'https://e.com/missing',title:'없어진 영상',sub:'MP4 1080p',quality:'1080p (FHD)',fmt:'MP4',
+  status:'done',file:'a.mp4',files:['a.mp4'],fileCount:1,size:'1.0 MB',fileExists:false};
+ const ui=await open({analyze:async url=>({ok:true,url,analysis_id:'a',title:'중단 영상',qualities:['1080p (FHD)','720p (HD)'],quality:'1080p (FHD)',playlist_mixed:true})}, {history:[old,missing]});
+ assert.deepEqual(Array.from(ui.S.order),['old1','old2']);
+ assert.equal(ui.S.jobs.old1.status,'interrupted');
+ assert.equal(ui.ctx.metaFor(ui.S.jobs.old1).meta,'■ 중단됨 · 다시 받기');
+ assert.equal(ui.S.jobs.old2.fileMissing,true);
+ assert.match(ui.ctx.metaFor(ui.S.jobs.old2).meta,/파일 없음 · 다시 받기/);
+ ui.ctx.retryJob('old1');await flush();
+ assert.equal(ui.calls.find(c=>c[0]==='analyze')[1],'https://e.com/old');
+ assert.equal(ui.S.modalQuality,'720p (HD)');assert.equal(ui.S.modalFormat,'MKV');
+ assert.equal(ui.S.modalPlaylist,true);assert.equal(ui.S.retryOf,'old1');
+});
+test('smart mode comes from backend state rather than local storage',async()=>{
+ const ui=await open({}, {smart_mode:true});
+ assert.equal(ui.S.smart,true);
+ const backend=[];const ui2=await open({set_smart_mode:async enabled=>{backend.push(enabled);return {ok:true,enabled};}},{smart_mode:false});
+ assert.equal(ui2.S.smart,false);
+ await ui2.ctx.toggleSmart();await flush();
+ assert.deepEqual(backend,[true]);assert.equal(ui2.S.smart,true);assert.equal(ui2.S.init.smart_mode,true);
+});
+test('automatic quality fallback is not stored as the next default',async()=>{
+ const ui=await open({analyze:async url=>({ok:true,url,analysis_id:'a',title:'낮은 영상',qualities:['720p (HD)'],quality:'720p (HD)'})});
+ ui.paste('https://e.com/low');await flush();
+ assert.equal(ui.S.modalQuality,'720p (HD)');
+ await ui.ctx.confirmDownload();await flush();
+ const sent=ui.calls.find(c=>c[0]==='start_download');
+ assert.equal(sent[3],'720p (HD)');assert.equal(sent[7],false);
+ assert.equal(ui.S.init.quality,'1080p (FHD)');
+});
+test('an explicit quality or format choice becomes the session and backend default',async()=>{
+ const ui=await open({analyze:async url=>({ok:true,url,analysis_id:'a',title:'영상',qualities:['1080p (FHD)','720p (HD)'],quality:'1080p (FHD)'})});
+ ui.paste('https://e.com/1');await flush();
+ ui.ctx.pickQuality('720p (HD)');ui.ctx.pickFormat('MKV');
+ await ui.ctx.confirmDownload();await flush();
+ const sent=ui.calls.find(c=>c[0]==='start_download');
+ assert.equal(sent[3],'720p (HD)');assert.equal(sent[4],'MKV');assert.equal(sent[7],true);
+ assert.equal(ui.S.init.quality,'720p (HD)');assert.equal(ui.S.init.format,'MKV');
+});
+test('mixed watch playlist defaults to one video and requires an explicit playlist choice',async()=>{
+ const result={ok:true,url:'https://e.com/watch?v=1&list=PL',analysis_id:'a',title:'섞인 영상',qualities:['1080p (FHD)'],quality:'1080p (FHD)',is_playlist:false,playlist_mixed:true};
+ const ui=await open({analyze:async()=>result});
+ ui.paste(result.url);await flush();
+ assert.equal(ui.ids.mPlaylistRow.style.display,'');assert.equal(ui.ids.mPlaylistAll.checked,false);
+ await ui.ctx.confirmDownload();await flush();
+ assert.equal(ui.calls.find(c=>c[0]==='start_download')[6],false);
+
+ const ui2=await open({analyze:async()=>result});
+ ui2.paste(result.url);await flush();ui2.ctx.pickPlaylist(true);
+ await ui2.ctx.confirmDownload();await flush();
+ assert.equal(ui2.calls.find(c=>c[0]==='start_download')[6],true);
+});
+test('a pure playlist remains a playlist download',async()=>{
+ const result={ok:true,url:'https://e.com/playlist?list=PL',analysis_id:'a',title:'목록',qualities:['1080p (FHD)'],quality:'1080p (FHD)',is_playlist:true,playlist_count:3};
+ const ui=await open({analyze:async()=>result});
+ ui.paste(result.url);await flush();
+ assert.equal(ui.ids.mPlaylistAll.disabled,true);assert.equal(ui.ids.mPlaylistAll.checked,true);
+ assert.match(ui.ids.mPlaylistText.textContent,/영상 3개/);
+ await ui.ctx.confirmDownload();await flush();
+ assert.equal(ui.calls.find(c=>c[0]==='start_download')[6],true);
+});
+test('update auto-check setting uses backend value and persists user choice',async()=>{
+ const seen=[];const ui=await open({set_update_auto_check:async enabled=>{seen.push(enabled);return {ok:true,enabled};}},{update_auto_check:false});
+ ui.ctx.openSettings();assert.equal(ui.ids.setUpdateAuto.checked,false);
+ ui.ids.setUpdateAuto.checked=true;await ui.ctx.setUpdateAutoCheck();await flush();
+ assert.deepEqual(seen,[true]);assert.equal(ui.S.init.update_auto_check,true);
 });
