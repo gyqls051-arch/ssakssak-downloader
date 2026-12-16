@@ -262,6 +262,8 @@ MEDIA_EXTENSIONS = frozenset({
     ".flac", ".wav", ".aac", ".mov", ".avi", ".ts", ".m2ts",
 })
 
+VIDEO_EXTENSIONS = frozenset({".mp4", ".mkv", ".webm", ".mov", ".avi", ".ts", ".m2ts"})
+
 # 다운로드 목록 영속화. config.json 과 분리해 두어 목록이 커져도 앱 설정 읽기가
 # 느려지지 않게 한다. URL 은 재시도에 필요한 값만 남기고 토큰·쿠키성 매개변수는
 # 저장하지 않는다.
@@ -269,6 +271,10 @@ HISTORY_SCHEMA_VERSION = 1
 MAX_HISTORY_ITEMS = 500
 HISTORY_THUMB_MAX_BYTES = 256 * 1024
 HISTORY_FLAGS = ("damaged", "compat_failed", "without_ffmpeg")     # Downloader 의 같은 이름 속성
+RECOVERY_MISSING = ("보관해 둔 파일을 찾을 수 없습니다. 저장 드라이브가 연결되어 있는지 확인하거나 "
+                    "다시 받아 주세요")
+HISTORY_REMOVE_FAILED = ("목록 파일을 저장하지 못해 지우지 못했습니다. "
+                         "디스크 여유 공간을 확인하고 다시 눌러 주세요")
 HISTORY_ACTIVE_STATUSES = frozenset({"queued", "downloading", "merging", "retry"})
 HISTORY_STATUSES = HISTORY_ACTIVE_STATUSES | frozenset({"done", "error", "cancelled", "interrupted"})
 
@@ -1064,12 +1070,46 @@ def _is_reparse_point(path: Path) -> bool:
         return True
 
 
-def _has_finished_media(folder: Path) -> bool:
-    """저장 폴더로 옮기지 못해 '복구 폴더'로 안내한 완성본이 있는지. 합치기 전의 조각은 세지 않는다."""
-    return any(
-        p.suffix.lower() in MEDIA_EXTENSIONS
-        and not re.search(r"(?i)(\.f[\w-]+|\.temp)$", p.stem) and ".part-" not in p.name.lower()
-        for p in folder.iterdir())
+# 저장 폴더로 옮기지 못한 완성본의 이름을 작업 폴더 안에 적어 두는 파일.
+RECOVERY_LIST = "recovered.json"
+# yt-dlp 가 합치기 전의 조각에 붙이는 이름(.f137 · .fhls-1080). '.final' 같은 제목은 조각이 아니다.
+_FRAGMENT_RE = re.compile(r"(?i)\.f(\d|hls|dash|https?|mpd|m3u8|rtmp)[^.]*$")
+
+
+def read_recovery_list(folder: Path) -> dict:
+    try:
+        data = json.loads((folder / RECOVERY_LIST).read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def finished_media(folder: Path) -> list[Path]:
+    """작업 폴더에 남은 완성본. 앱이 적어 둔 이름을 먼저 믿고, 적기 전에 꺼졌으면 조각만 뺀다."""
+    media = sorted(
+        p for p in folder.iterdir()
+        if p.is_file() and not p.is_symlink() and p.suffix.lower() in MEDIA_EXTENSIONS
+        and not p.stem.lower().endswith(".temp") and ".part-" not in p.name.lower())
+    files = read_recovery_list(folder).get("files")
+    listed = [p for p in media if isinstance(files, dict) and p.name in files]
+    return listed or [p for p in media if not _FRAGMENT_RE.search(p.stem)]
+
+
+def recovery_folder(raw: object) -> Path | None:
+    """목록에 적힌 복구 폴더. 앱이 만든 작업 폴더이고 완성본이 남아 있을 때만 돌려준다."""
+    if not isinstance(raw, str) or not raw or "\x00" in raw:
+        return None
+    folder = Path(raw)
+    try:
+        ours = folder.name.startswith("dl-") and (
+            folder.parent.name == WORKDIR_NAME
+            or os.path.normcase(folder.parent) == os.path.normcase(download_temp_root()))
+        if (ours and folder.is_dir() and not _is_reparse_point(folder)
+                and not _is_reparse_point(folder.parent) and finished_media(folder)):
+            return folder
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def cleanup_download_workdirs(save_roots: list[str], cutoff_ns: int) -> int:
@@ -1099,7 +1139,7 @@ def cleanup_download_workdirs(save_roots: list[str], cutoff_ns: int) -> int:
                     if (not child.is_dir() or not child.name.startswith("dl-")
                             or _is_reparse_point(child)):
                         continue
-                    if child.stat().st_mtime_ns >= cutoff_ns or _has_finished_media(child):
+                    if child.stat().st_mtime_ns >= cutoff_ns or finished_media(child):
                         continue
                     shutil.rmtree(child)
                     removed += 1
@@ -2324,6 +2364,19 @@ def broken_download(path: Path) -> str:
         return ""
 
 
+def container_conversion_problem(seconds: float, has_audio: bool,
+                                 result: Mp4Tracks | None) -> str:
+    """WebM 등을 바꾼 MP4 가 온전하지 않으면 이유. seconds 는 원본 길이(모르면 0)."""
+    if result is None or result.truncated:
+        return "결과를 읽을 수 없음"
+    if set(result.seconds) != {"vide", "soun"} - (set() if has_audio else {"soun"}):
+        return f"트랙이 다름 {result}"
+    length = max(result.seconds.values())
+    if seconds and abs(length - seconds) > 1.0:
+        return f"길이가 다름 {seconds:.2f}초 -> {length:.2f}초"
+    return ""
+
+
 def mp4_conversion_problem(source: Mp4Tracks | None, result: Mp4Tracks | None) -> str:
     """변환 결과가 원본과 다르면 이유, 같으면 빈 문자열."""
     if source is None:                   # MP4 구조가 아닌 원본은 견줄 값이 없다
@@ -2360,6 +2413,7 @@ class DownloadConfig:
     target_height: int | None = None     # 선택 화질(짧은 변 px). None=최고화질/음성만
     expected_height: int | None = None   # 완료 해상도 경고 기준(최고화질 선택 시 분석 최대치 포함)
     download_playlist: bool = False      # v+list 혼합 주소에서 사용자가 목록 전체를 명시적으로 골랐는지
+    recovery_dir: str | None = None      # 새로 받지 않고, 여기 남은 완성본을 저장 폴더로 옮긴다
 
 
 class Downloader:
@@ -2393,6 +2447,8 @@ class Downloader:
         self._ffmpeg_needed = False
         # 최종 저장 확정에 실패하면 유일한 완성본이 든 작업 폴더를 보존한다.
         self._preserve_tmpdir = False
+        # 저장하지 못한 완성본을 남겨 둔 폴더. 목록에 적어 두고 다시 저장할 때 쓴다.
+        self.recovery_dir: str | None = None
         # 최종 저장 폴더 (후처리 훅이 임시 경로를 최종 경로로 바꿀 때 쓴다).
         self._out_dir: str | None = None
         # 후처리 훅이 보고한 실제 해상도 — 완료 UI에서 '요청 화질보다 낮게
@@ -2411,6 +2467,7 @@ class Downloader:
         self._immediate_pairs: list[tuple[Path, Path]] = []
         self._immediate_source_stats: dict[str, tuple[int, int, int, int]] = {}
         self._unpublished: set[str] = set()      # 완성했지만 아직 저장 확정하지 못한 항목
+        self._converted: dict[str, Path] = {}    # 다른 형식에서 MP4 로 바꾼 (원본 경로 → 새 파일)
         # 마지막 실패의 종류. 화면 문구로 바꾸기 전 원문에서 정한다.
         self.error_kind: str | None = None
         # MP4 호환 변환이 모두 실패해 원본 그대로 저장했는지. 완료 항목에 표시한다.
@@ -2619,6 +2676,9 @@ class Downloader:
         self._unpublished.add(key)
         self._drop_failed_items()
         self._finish_files(cfg)
+        if key in self._converted:               # WebM 등을 MP4 로 바꿔 이름이 달라졌다
+            src = self._converted.pop(key)
+            key = self._path_key(src)
         with self._harvest_lock:
             self._raise_if_cancelled()
             dest = self._publish_completed_file(src, cfg.out_dir)
@@ -2652,14 +2712,54 @@ class Downloader:
             except Exception:
                 log.exception("playlist item completion callback failed: %s", dest)
 
-    def _harvest(self, out_dir: str) -> list[str]:
+    def _note_recovery(self, produced: list[Path]) -> None:
+        """저장하지 못한 완성본의 이름과, 다시 저장할 때 쓸 정보를 작업 폴더에 적는다.
+
+        이름만으로는 합치기 전의 조각과 'clip.final.mp4' 같은 완성본을 가를 수 없다."""
+        if not produced or not self._tmpdir:
+            return
+        self.recovery_dir = self._tmpdir
+        notes = {"files": {p.name: self._dims_by_name.get(p.name) or self._last_dims
+                           for p in produced},
+                 "expected_height": self._expected_height,
+                 **{key: getattr(self, key) is True for key in HISTORY_FLAGS}}
+        try:
+            (Path(self._tmpdir) / RECOVERY_LIST).write_text(
+                json.dumps(notes, ensure_ascii=True), encoding="utf-8")
+        except OSError:                          # 디스크가 가득 찬 경우. 이름으로 가려낸다
+            log.warning("recovery list could not be written", exc_info=True)
+
+    def _save_recovered(self, cfg: DownloadConfig) -> None:
+        """지난번에 저장하지 못한 완성본을 다시 받지 않고 저장 폴더로 옮긴다. 실패하면 그대로 남는다."""
+        self._preserve_tmpdir = True
+        folder = Path(cfg.recovery_dir)
+        notes = read_recovery_list(folder)
+        for key in HISTORY_FLAGS:
+            setattr(self, key, notes.get(key) is True)
+        self._expected_height = _history_int(notes.get("expected_height"), 20000) or None
+        files = notes.get("files")
+        for name, dims in files.items() if isinstance(files, dict) else ():
+            size = [_history_int(n, 20000) for n in dims] if isinstance(dims, list) else []
+            if len(size) == 2 and all(size):
+                self._dims_by_name[name] = (size[0], size[1])
+        try:
+            self._harvest(cfg.out_dir, finished_media(folder))
+            self._preserve_tmpdir = False
+            self._on_done(True, None)
+        except yt_dlp.utils.DownloadCancelled:
+            self._on_done(False, DOWNLOAD_CANCELLED)
+        except (HarvestError, OSError) as e:
+            self.error_kind = "output"
+            self._on_done(False, str(e))
+
+    def _harvest(self, out_dir: str, only: list[Path] | None = None) -> list[str]:
         """완성 파일 전체를 취소와 선형화된 하나의 transaction으로 확정한다."""
         if not self._tmpdir:
             raise HarvestError("안전한 작업 폴더가 없어 결과를 확정할 수 없습니다", "")
 
         recovery_dir = self._tmpdir
+        produced: list[Path] = []
         try:
-            Path(out_dir).mkdir(parents=True, exist_ok=True)
             work_root = Path(recovery_dir).resolve(strict=True)
             produced = sorted(
                 p for p in Path(recovery_dir).iterdir()
@@ -2671,9 +2771,12 @@ class Downloader:
                 and not p.stem.lower().endswith(".temp")
                 and ".part-" not in p.name.lower()
                 and self._path_key(p) not in self._immediate_published
+                and (only is None or p in only)
             )
+            Path(out_dir).mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             self._preserve_tmpdir = True
+            self._note_recovery(produced)
             log.exception("작업 폴더를 읽거나 저장 폴더를 준비하지 못했습니다")
             raise HarvestError(
                 f"완성 파일을 저장하지 못했습니다. 복구 폴더: {recovery_dir}",
@@ -2717,6 +2820,7 @@ class Downloader:
             except Exception as exc:
                 rollback_failed = self._rollback_published(published)
                 self._preserve_tmpdir = True
+                self._note_recovery(produced)
                 extra = (" 일부 파일은 저장 폴더에도 남아 있을 수 있습니다."
                          if rollback_failed else "")
                 log.exception("완성 파일 저장 transaction이 실패했습니다")
@@ -2760,7 +2864,7 @@ class Downloader:
             # start_download() 직후 worker가 돌기 전에 취소된 경우도 존중한다.
             self._on_done(False, DOWNLOAD_CANCELLED)
             return
-        self._tmpdir = self._make_workdir(cfg.out_dir)
+        self._tmpdir = cfg.recovery_dir or self._make_workdir(cfg.out_dir)
         if not self._tmpdir:
             self._on_done(
                 False,
@@ -2769,7 +2873,10 @@ class Downloader:
             )
             return
         try:
-            self._run_inner(cfg)
+            if cfg.recovery_dir:
+                self._save_recovered(cfg)
+            else:
+                self._run_inner(cfg)
         finally:
             if self._tmpdir:
                 tmpdir = self._tmpdir
@@ -2852,17 +2959,45 @@ class Downloader:
         tracks = read_mp4_tracks(media)
         return vcodec, acodec, audio_line, bool(tracks and tracks.bad_timescale)
 
+    @staticmethod
+    def _media_seconds(ffmpeg_exe: Path, media: Path) -> float:
+        """MP4 가 아닌 파일의 길이(초). 모르면 0."""
+        try:
+            res = subprocess.run(
+                [str(ffmpeg_exe), "-hide_banner", "-i", str(media)],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=20, check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.SubprocessError):
+            return 0.0
+        m = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", res.stderr or "")
+        return int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]) if m else 0.0
+
+    def _replace_with_mp4(self, media: Path, converted: Path) -> None:
+        """다른 형식의 원본을 변환한 MP4 로 바꾼다. 원본은 새 파일이 자리 잡은 뒤에 지운다."""
+        target = self._free_path(str(media.parent), media.stem + ".mp4")
+        FfmpegInstaller._replace_with_retry(converted, target)
+        try:
+            media.unlink()
+        except OSError:                          # 둘 다 남으면 같은 영상이 두 개 저장된다
+            target.unlink()
+            raise
+        self._converted[self._path_key(media)] = target
+        if self._path_key(media) in self._unpublished:
+            self._unpublished.discard(self._path_key(media))
+            self._unpublished.add(self._path_key(target))
+        if media.name in self._dims_by_name:
+            self._dims_by_name[target.name] = self._dims_by_name[media.name]
+
     def _ensure_mp4_compatible(self, cfg: DownloadConfig) -> None:
         """MP4(호환성 우선)에서 비-H.264(VP9/AV1/HEVC)나 깨진 트랙을 표준 H.264+AAC로 맞춘다.
+        합칠 것이 없는 WebM·MKV 등 파일 하나짜리 영상도 MP4 로 바꾼다.
 
         인코더를 순서대로 시도하고, 모두 실패하면 원본을 남기고 compat_failed 로 알린다.
         원본이 손상됐거나 결과의 길이·트랙이 원본과 다를 때도 원본을 남기고 damaged 로 알린다."""
         self.compat_failed = self.damaged = False
-        if cfg.is_audio_only or cfg.container != "mp4" or not cfg.ffmpeg_dir or not self._tmpdir:
-            return
-        ffmpeg_name = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
-        ffmpeg_exe = Path(cfg.ffmpeg_dir) / ffmpeg_name
-        if not ffmpeg_exe.is_file():
+        if cfg.is_audio_only or cfg.container != "mp4" or not self._tmpdir:
             return
         work_root = Path(self._tmpdir).resolve(strict=True)
         candidates = sorted(
@@ -2870,18 +3005,26 @@ class Downloader:
             if p.is_file()
             and not p.is_symlink()
             and p.resolve(strict=True).parent == work_root
-            and p.suffix.lower() == ".mp4"
+            and p.suffix.lower() in VIDEO_EXTENSIONS
+            and self._path_key(p) not in self._immediate_published
             and not p.name.lower().endswith((".part", ".ytdl"))
             and not p.stem.lower().endswith(".temp")
             and ".part-" not in p.name.lower()
         )
+        ffmpeg_name = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
+        ffmpeg_exe = Path(cfg.ffmpeg_dir or "") / ffmpeg_name
+        if not cfg.ffmpeg_dir or not ffmpeg_exe.is_file():
+            self.compat_failed = any(p.suffix.lower() != ".mp4" for p in candidates)
+            return
         damaged: set[Path] = set()
         attempts = [(media, 0) for media in candidates]
         for media, encoder in attempts:     # 실패한 파일은 다음 인코더로 목록 끝에 다시 넣는다
             self._raise_if_cancelled()
+            is_mp4 = media.suffix.lower() == ".mp4"
             source = read_mp4_tracks(media)
-            if source is not None and source.truncated:
-                log.warning("downloaded mp4 is truncated; kept as is")
+            if (source is not None and source.truncated
+                    or not is_mp4 and broken_download(media) == "truncated"):
+                log.warning("downloaded file is truncated; kept as is")
                 damaged.add(media)
                 self.compat_failed = self.damaged = True
                 continue
@@ -2889,15 +3032,15 @@ class Downloader:
                 ffmpeg_exe, media)
             if not vcodec:
                 if not acodec and source is None:       # 영상도 소리도 읽히지 않는 파일
-                    log.warning("downloaded mp4 is unreadable; kept as is")
+                    log.warning("downloaded file is unreadable; kept as is")
                     damaged.add(media)
                     self.compat_failed = self.damaged = True
                 continue
             need_video = vcodec != "h264"
             need_audio = bool(acodec and (acodec != "aac" or "he-aac" in audio_line.lower()))
-            if not need_video and not need_audio and not has_ts_warn:
+            if is_mp4 and not need_video and not need_audio and not has_ts_warn:
                 continue
-            if need_video or need_audio:
+            if need_video or need_audio or not is_mp4:
                 self._on_status("호환 MP4(H.264) 변환 중…")
             tmp_conv = media.with_name(f"{media.stem}.h264conv.temp.mp4")
             cmd = [
@@ -2946,10 +3089,16 @@ class Downloader:
                     reader.join(timeout=5)
                 written = (proc.returncode == 0 and tmp_conv.is_file()
                            and tmp_conv.stat().st_size > 0)
-                problem = (mp4_conversion_problem(source, read_mp4_tracks(tmp_conv))
-                           if written else "")
+                result = read_mp4_tracks(tmp_conv) if written else None
+                problem = ("" if not written
+                           else mp4_conversion_problem(source, result) if is_mp4 or source
+                           else container_conversion_problem(
+                               self._media_seconds(ffmpeg_exe, media), bool(acodec), result))
                 if written and not problem:
-                    FfmpegInstaller._replace_with_retry(tmp_conv, media)
+                    if is_mp4:
+                        FfmpegInstaller._replace_with_retry(tmp_conv, media)
+                    else:
+                        self._replace_with_mp4(media, tmp_conv)
                 # 앞 인코더만 잘못 만들었을 수 있어 파일마다 마지막 시도로 판단한다.
                 (damaged.add if problem else damaged.discard)(media)
                 self.damaged = bool(damaged)
@@ -4283,6 +4432,9 @@ _SENSITIVE_QUERY_EXACT = frozenset({
     "sess", "cookie", "cookies", "credential", "credentials", "secret", "password",
     "passwd", "pwd", "jwt", "oauth", "oauth_token", "key", "api_key", "apikey",
     "policy", "hmac", "hash", "fbclid", "gclid", "dclid", "si",
+    # 로그인 절차가 주소에 붙이는 일회용 값
+    "code", "state", "nonce", "ticket", "otp", "assertion", "relaystate",
+    "samlrequest", "samlresponse", "code_verifier", "code_challenge", "login_hint",
 })
 _SENSITIVE_QUERY_PARTS = (
     "token", "auth", "signature", "session", "cookie", "credential",
@@ -4290,11 +4442,19 @@ _SENSITIVE_QUERY_PARTS = (
 )
 
 
-def _sensitive_query_param(key: str, value: str) -> bool:
+_NESTED_URL_DEPTH = 4            # 주소 안의 주소를 몇 겹까지 풀어 보는지. 더 깊으면 값을 버린다
+# 정리한 뒤에도 남은 '이름=값' · '"이름":"값"' 을 찾는다(JSON 등 모르는 모양).
+_NAMED_VALUE_RE = re.compile(r"""([\w.\-\[\]]+)["']?\s*[=:]\s*["']?[^\s"'&]""")
+
+
+def _sensitive_query_key(key: str) -> bool:
     low = key.lower()
-    if low in _SENSITIVE_QUERY_EXACT or low.startswith("utm_"):
-        return True
-    if any(part in low for part in _SENSITIVE_QUERY_PARTS):
+    return (low.startswith("utm_") or any(part in low for part in _SENSITIVE_QUERY_PARTS)
+            or any(word in _SENSITIVE_QUERY_EXACT for word in re.split(r"[^\w-]+", low)))
+
+
+def _sensitive_query_param(key: str, value: str) -> bool:
+    if _sensitive_query_key(key):
         return True
     compact = value.strip()
     # JWT/OAuth 계열 값과 매우 긴 URL-safe 문자열은 키 이름이 애매해도 저장하지 않는다.
@@ -4305,8 +4465,50 @@ def _sensitive_query_param(key: str, value: str) -> bool:
     return False
 
 
+def _clean_nested_value(value: str, depth: int) -> str:
+    """query 값이나 경로 조각 안에 다시 들어 있는 주소에서 비밀 값과 # 뒤를 지운다.
+
+    지울 것이 없으면 받은 글자를 그대로 돌려준다(영상 번호·검색어를 바꾸지 않는다)."""
+    decoded = urllib.parse.unquote(value)
+    if decoded != value and not re.search(r"[:?#&=]", value):      # %3A%2F%2F 처럼 한 번 더 감싼 값
+        if depth <= 0:
+            return ""
+        inner = _clean_nested_value(decoded, depth - 1)
+        return value if inner == decoded else urllib.parse.quote(inner, safe="")
+    if re.match(r"(?i)https?://", value):
+        cleaned = _sanitize_url(value, depth - 1) if depth > 0 else ""
+    else:
+        cleaned = value
+        head, mark, fragment = value.partition("#")
+        if mark and ("/" in head or "=" in fragment):
+            cleaned = head
+        before, mark, query = cleaned.rpartition("?")
+        if "=" in query and (mark or "&" in query):
+            pairs = (pair.partition("=") for pair in query.split("&"))
+            query = "&".join(
+                key + eq + (_clean_nested_value(val, depth - 1) if depth > 0 else "")
+                for key, eq, val in pairs
+                if not _sensitive_query_param(urllib.parse.unquote(key), val))
+            cleaned = before + mark + query if query else before
+    if any(_sensitive_query_key(name) for name in _NAMED_VALUE_RE.findall(cleaned)):
+        return ""
+    return cleaned
+
+
+def _clean_path_segment(segment: str) -> str:
+    """경로 한 칸. ';jsessionid=…' 와 통째로 감싸 넣은 주소만 손댄다."""
+    name, mark, params = segment.partition(";")
+    if mark and any(_sensitive_query_key(p.partition("=")[0]) for p in params.split(";")):
+        segment = name
+    return _clean_nested_value(segment, _NESTED_URL_DEPTH) if "%" in segment else segment
+
+
 def sanitize_url_for_history(url: object) -> str:
     """재시도에 필요한 공개 주소만 남기고 토큰·쿠키성 query와 fragment를 제거한다."""
+    return _sanitize_url(url, _NESTED_URL_DEPTH)
+
+
+def _sanitize_url(url: object, depth: int) -> str:
     if not isinstance(url, str):
         return ""
     url = url.strip().replace("\x00", "")
@@ -4331,11 +4533,13 @@ def sanitize_url_for_history(url: object) -> str:
             if len(key) > 200 or len(value) > 2000:
                 continue
             if not _sensitive_query_param(key, value):
-                query_pairs.append((key, value))
+                cleaned = _clean_nested_value(value, depth)
+                if cleaned or not value:         # 비밀뿐이던 값은 이름째 뺀다
+                    query_pairs.append((key, cleaned))
             if len(query_pairs) >= 40:
                 break
         query = urllib.parse.urlencode(query_pairs, doseq=True)
-        path = parts.path or "/"
+        path = "/".join(map(_clean_path_segment, (parts.path or "/").split("/")))
         if any(ord(ch) < 32 for ch in path):
             return ""
         return urllib.parse.urlunsplit((parts.scheme.lower(), host, path, query, ""))
@@ -4346,23 +4550,30 @@ def sanitize_url_for_history(url: object) -> str:
 def _history_text(value: object, limit: int) -> str:
     if not isinstance(value, str):
         return ""
+    # 짝이 깨진 이모지 조각은 UTF-8 로 쓸 수 없어 목록 전체의 저장을 막는다.
+    value = value.encode("utf-8", "replace").decode("utf-8")
     return value.replace("\x00", "").strip()[:limit]
 
 
-def _history_number(value: object, default: float = 0.0) -> float:
+HISTORY_TIME_MAX = 1e11          # 서기 5138년. 이보다 큰 시각은 깨진 값이다
+
+
+def _history_number(value: object, default: float = 0.0,
+                    maximum: float = HISTORY_TIME_MAX) -> float:
+    """무한대·숫자 아님·음수·너무 큰 값은 default 로 바꾼다."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return default
-    number = float(value)
-    return number if math.isfinite(number) and number >= 0 else default
+    # 비교를 먼저 한다. 아주 큰 정수는 float 로 바꾸는 것만으로 예외가 난다.
+    return float(value) if 0 <= value <= maximum else default
 
 
 def _history_int(value: object, maximum: int) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return 0
-    number = int(value)
-    if number < 0 or number > maximum:
-        return 0
-    return number
+    return int(_history_number(value, 0, maximum))
+
+
+def _json_int(text: str) -> int | float:
+    """아주 긴 정수는 int() 가 거부해 파일 전체를 못 읽게 된다. 그런 값은 실수로 읽어 뒤에서 거른다."""
+    return int(text) if len(text) < 400 else float(text)
 
 
 class DownloadHistory:
@@ -4387,9 +4598,12 @@ class DownloadHistory:
             with self._write_lock:
                 try:
                     with open(self.path, encoding="utf-8") as f:
-                        data = json.load(f)
+                        data = json.load(f, parse_int=_json_int)
                     return data if isinstance(data, dict) else {}
-                except (OSError, ValueError):
+                except FileNotFoundError:
+                    return {}
+                except (OSError, ValueError, RecursionError):
+                    log.warning("download history could not be read", exc_info=True)
                     return {}
 
         def save(self, data: dict) -> bool:
@@ -4424,6 +4638,7 @@ class DownloadHistory:
             lock = self._path_locks.setdefault(key, threading.RLock())
         self.store = self._Store(path, lock)
         self.thumb_dir = thumbs or history_thumb_dir()
+        self.needs_rewrite = False       # 읽은 파일에 걸러 낸 값이 남아 있어 다시 써야 하는지
 
     @staticmethod
     def _bool(value: object) -> bool:
@@ -4486,6 +4701,7 @@ class DownloadHistory:
             "thumb_file": thumb_file,
             "created_at": _history_number(raw.get("created_at"), time.time()),
             "finished_at": _history_number(raw.get("finished_at"), 0.0),
+            "recovery_dir": _history_text(raw.get("recovery_dir"), 4096),
         }
         return item
 
@@ -4494,12 +4710,18 @@ class DownloadHistory:
         raw_items = data.get("items")
         if not isinstance(raw_items, list):
             return {}, []
+        self.needs_rewrite = False
         items: dict[str, dict] = {}
         order: list[str] = []
         for raw in raw_items:
             if len(order) >= MAX_HISTORY_ITEMS:
                 break
-            item = self._clean_item(raw, restore=True)
+            try:
+                item = self._clean_item(raw, restore=True)
+            except Exception:                # 나쁜 항목 하나 때문에 나머지를 잃지 않는다
+                log.warning("a damaged history item was skipped", exc_info=True)
+                item = None
+            self.needs_rewrite |= item != raw
             if item is None or item["id"] in items:
                 continue
             items[item["id"]] = item
@@ -4590,6 +4812,13 @@ def history_sub_badge(quality: str, fmt: str) -> str:
     container = fmt.split()[0] if fmt else "MP4"
     height = quality.split(" ")[0] if quality else ""
     return f"{container} · {height}".strip(" ·")
+
+
+def actual_sub_badge(sub: str, files: list[str]) -> str:
+    """고른 형식과 다른 형식으로 저장됐으면 형식 이름을 실제 파일에 맞춘다. 'MP4 · 1080p' → 'WEBM · 1080p'"""
+    chosen, mark, rest = sub.partition(" ")
+    kinds = sorted({Path(p).suffix.lstrip(".").upper() for p in files} - {""})
+    return sub if not chosen or not kinds or kinds == [chosen] else "/".join(kinds) + mark + rest
 
 
 def format_bytes(size: int | float) -> str:
@@ -4776,6 +5005,7 @@ class Api:
     _ffmpeg_installing = False
     _ffmpeg_tried_at = float("-inf")
     _ffmpeg_status: tuple[str, bool, bool] = ("필요한 파일 준비 중…", False, False)
+    _history_unsaved = False         # 화면의 목록이 파일에 저장되지 않은 상태인지
     _FFMPEG_RETRY_SECONDS = 60.0     # 다운로드를 시작할 때 자동으로 다시 받는 최소 간격
 
     def __init__(self) -> None:
@@ -4823,6 +5053,9 @@ class Api:
         self._window_state: dict | None = None        # 닫을 때의 창 위치 (UI 스레드가 채운다)
         self._cover = None                            # 화면이 준비될 때까지 덮어 두는 그림
         self._restore_history_runtime()
+        if self._history_store.needs_rewrite:         # 예전 판이 남긴 비밀 값·깨진 값을 파일에서도 지운다
+            with self._state_lock:
+                self._save_history_locked()
         temp_cleanup_cutoff = time.time_ns()
         self._start_background(
             "download-temp-cleanup", self._cleanup_orphan_workdirs, temp_cleanup_cutoff)
@@ -4932,11 +5165,21 @@ class Api:
                     self._job_dims[job_id] = [(width, height)]
 
     def _save_history_locked(self) -> bool:
-        """_state_lock 보유 상태에서 목록을 atomic하게 저장한다."""
+        """_state_lock 보유 상태에서 목록을 atomic하게 저장하고, 막혔거나 풀렸으면 화면에 알린다."""
         ok = self._history_store.save(self._history_items, self._history_order)
         if not ok:
             log.warning("download history could not be saved")
+        if self._history_unsaved == ok:
+            self._history_unsaved = not ok
+            with contextlib.suppress(RuntimeError):
+                self._start_background(
+                    "history-notice", self._js_call, "historyUnsaved", not ok)
         return ok
+
+    def save_history(self) -> dict:
+        """'목록을 저장하지 못하고 있습니다' 줄의 다시 시도."""
+        with self._state_lock:
+            return {"ok": self._save_history_locked()}
 
     def _upsert_history_start_locked(self, job_id: str, url: str, title: str,
                                      quality: str, fmt: str, download_playlist: bool,
@@ -4965,6 +5208,7 @@ class Api:
             "thumb_file": thumb_file,
             "created_at": (existing or {}).get("created_at") or time.time(),
             "finished_at": 0,
+            "recovery_dir": "",
         }
         self._history_items[job_id] = item
         if job_id in self._history_order:
@@ -4977,9 +5221,9 @@ class Api:
             evicted = self._history_items.pop(evicted_id, None)
             if evicted is not None:
                 evicted_thumbs.append(evicted.get("thumb_file"))
-        self._save_history_locked()
-        for thumb in evicted_thumbs:
-            self._history_store.delete_thumbnail(thumb)
+        if self._save_history_locked():        # 저장되지 않은 목록은 다시 켜면 그 그림을 또 찾는다
+            for thumb in evicted_thumbs:
+                self._history_store.delete_thumbnail(thumb)
 
     def _record_history_files_locked(self, job_id: str) -> None:
         item = self._history_items.get(job_id)
@@ -5011,14 +5255,20 @@ class Api:
         item["finished_at"] = time.time()
         self._record_history_files_locked(job_id)
 
-    def _remove_history_locked(self, job_id: str) -> None:
-        item = self._history_items.pop(job_id, None)
-        if item is None:
-            return
-        if job_id in self._history_order:
-            self._history_order.remove(job_id)
-        self._save_history_locked()
-        self._history_store.delete_thumbnail(item.get("thumb_file"))
+    def _remove_history_locked(self, job_id: str) -> bool:
+        """항목을 지운 목록이 저장됐을 때만 True. 저장하지 못하면 목록을 그대로 둔다."""
+        if job_id not in self._history_items:
+            return True
+        items = {key: item for key, item in self._history_items.items() if key != job_id}
+        order = [key for key in self._history_order if key != job_id]
+        if not self._history_store.save(items, order):
+            return False
+        removed = self._history_items[job_id]
+        self._history_items, self._history_order = items, order
+        if self._history_unsaved:                # 밀려 있던 변경까지 함께 저장됐다
+            self._save_history_locked()
+        self._history_store.delete_thumbnail(removed.get("thumb_file"))
+        return True
 
     def _public_history_item(self, item: dict) -> dict:
         path = str(item.get("path") or "")
@@ -5029,6 +5279,7 @@ class Api:
         status = str(item.get("status") or "error")
         candidates = files or ([path] if path else [])
         file_exists = any(Path(p).is_file() for p in candidates)
+        kept = recovery_folder(item.get("recovery_dir")) if status != "done" else None
         return {
             "id": item.get("id"),
             "url": item.get("url", ""),
@@ -5052,6 +5303,7 @@ class Api:
             **{key: item.get(key) is True for key in HISTORY_FLAGS},
             "pct": 100 if status == "done" else 0,
             "fileExists": file_exists,
+            "recovery": str(kept) if kept else "",       # 저장하지 못한 완성본이 있는 폴더
         }
 
     # ---------------- 업데이트 알림 설정 ----------------
@@ -5060,10 +5312,10 @@ class Api:
     def _clean_snooze_until(value: object, now: float | None = None) -> float | None:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             return None
-        number = float(value)
         now = time.time() if now is None else now
-        if not math.isfinite(number) or number <= now:
+        if not now < value <= HISTORY_TIME_MAX:
             return None
+        number = float(value)
         if number - now > _UPDATE_MAX_SNOOZE_HORIZON_SECONDS:
             return None
         return number
@@ -5228,7 +5480,7 @@ class Api:
                         item["status_text"] = "앱이 종료되어 중단되었습니다"
                         item["finished_at"] = time.time()
                         changed = True
-                if changed:
+                if changed or self._history_unsaved:
                     self._save_history_locked()
                 for qid, _qdl, _qcfg, _qroot in queued:
                     if qid not in self._files:
@@ -5342,6 +5594,7 @@ class Api:
         return {
             "app_title": APP_TITLE,
             "maximized": self._maxed,
+            "history_unsaved": self._history_unsaved,
             "version": APP_VERSION,
             "ffmpeg_ok": self._ffmpeg_dir is not None,
             "ffmpeg_status": list(self._ffmpeg_status),
@@ -5491,6 +5744,57 @@ class Api:
             result.setdefault("error_kind", classify_error(result["error"]))
         return result
 
+    def _downloader_for(self, job_id: str) -> Downloader:
+        return Downloader(
+            on_progress=lambda d, j=job_id: self._on_progress(j, d),
+            on_done=lambda ok, e, j=job_id: self._on_done(j, ok, e),
+            on_item_done=lambda vid, fp=None, dims=None, j=job_id:
+                self._on_item_done(j, vid, fp, dims),
+            on_status=lambda t, j=job_id: self._on_status(j, t),
+        )
+
+    def save_recovered(self, job_id: str) -> dict:
+        """'다시 저장': 저장하지 못해 남겨 둔 완성본을 지금 저장 폴더로 옮긴다. 결과는 dlDone·dlError 로 온다."""
+        if not self._valid_job_id(job_id):
+            return {"ok": False, "error": "잘못된 작업 식별자입니다"}
+        with self._state_lock:
+            if self._closing or self._updating:
+                return {"ok": False, "error": "앱을 종료하는 중입니다"}
+            item = self._history_items.get(job_id)
+            if item is None or job_id in self._active:
+                return {"ok": False, "error": "이미 저장하고 있습니다"}
+            folder = recovery_folder(item.get("recovery_dir"))
+            if folder is None:
+                return {"ok": False, "missing": True, "error": RECOVERY_MISSING}
+            save_dir = str(self._cfg.get("save_dir", self._default_dir()))
+            cfg = DownloadConfig(
+                url=item["url"], out_dir=save_dir, format_str="", container="",
+                is_audio_only=item.get("is_audio") is True, ffmpeg_dir=None,
+                recovery_dir=str(folder))
+            before = item["status"], item["status_text"]
+            item["status"], item["status_text"] = "merging", "저장하는 중"
+            try:
+                self._launch_worker_locked(job_id, self._downloader_for(job_id), cfg, save_dir)
+            except RuntimeError:
+                item["status"], item["status_text"] = before
+                return {"ok": False, "error": "저장을 시작하지 못했습니다. 다시 시도해 주세요"}
+            self._save_history_locked()
+        return {"ok": True}
+
+    def open_recovery(self, job_id: str) -> dict:
+        """저장하지 못한 완성본을 탐색기에서 보여 준다."""
+        with self._state_lock:
+            item = self._history_items.get(job_id) if self._valid_job_id(job_id) else None
+            folder = recovery_folder((item or {}).get("recovery_dir"))
+        if folder is None:
+            return {"ok": False, "missing": True, "error": RECOVERY_MISSING}
+        try:
+            if not _reveal_in_explorer(finished_media(folder)[0]):
+                os.startfile(str(folder))  # type: ignore[attr-defined]  # noqa: S606
+            return {"ok": True}
+        except (OSError, AttributeError, IndexError):
+            return {"ok": False, "error": f"폴더를 열지 못했습니다: {folder}"}
+
     def _start_download(self, job_id: str, url: str, quality: str, fmt: str,
                         analysis_id: str, download_playlist: bool = False,
                         persist_choice: bool = False, title: str = "",
@@ -5561,13 +5865,7 @@ class Api:
             expected_height=expected_height,
             download_playlist=download_playlist,
         )
-        dl = Downloader(
-            on_progress=lambda d, j=job_id: self._on_progress(j, d),
-            on_done=lambda ok, e, j=job_id: self._on_done(j, ok, e),
-            on_item_done=lambda vid, fp=None, dims=None, j=job_id:
-                self._on_item_done(j, vid, fp, dims),
-            on_status=lambda t, j=job_id: self._on_status(j, t),
-        )
+        dl = self._downloader_for(job_id)
         thumb_file = self._history_store.save_thumbnail(job_id, thumbnail)
         queued = False
         with self._state_lock:
@@ -5643,18 +5941,27 @@ class Api:
             dl = self._active.get(job_id)
             if dl is not None and not dl.cancel():
                 return {"ok": True, "finished": True}
-            for item in [item for item in self._queued if item[0] == job_id]:
+            waiting = [item for item in self._queued if item[0] == job_id]
+            for item in waiting:
                 self._queued.remove(item)
                 item[1].cancel()
-            self._files.pop(job_id, None)
-            self._job_files.pop(job_id, None)
-            self._job_dims.pop(job_id, None)
-            self._job_roots.pop(job_id, None)
-            self._remove_history_locked(job_id)
+            item = self._history_items.get(job_id) or {}
+            kept = recovery_folder(item.get("recovery_dir")) if item.get("status") != "done" else None
+            removed = self._remove_history_locked(job_id)
+            if removed:
+                self._files.pop(job_id, None)
+                self._job_files.pop(job_id, None)
+                self._job_dims.pop(job_id, None)
+                self._job_roots.pop(job_id, None)
             no_active = not self._active and not self._queued
+        if not removed and waiting:              # 멈추기는 했으므로 '취소됨'으로 남긴다
+            self._on_done(job_id, False, DOWNLOAD_CANCELLED)
         if no_active:
             self._js("setBusy(false)")
-        return {"ok": True, "finished": False}
+        if not removed:
+            return {"ok": False, "unsaved": True, "error": HISTORY_REMOVE_FAILED}
+        # 목록에서 빼도 받아 둔 완성본은 지우지 않는다. 화면이 어디 있는지 알려 준다.
+        return {"ok": True, "finished": False, **({"kept": str(kept)} if kept else {})}
 
     def pick_folder(self) -> str | None:
         with self._state_lock:
@@ -5989,6 +6296,9 @@ class Api:
             has_file = bool(files)
             dl = self._active.get(jid)
             item = self._history_items.get(jid)
+            recovery = getattr(dl, "recovery_dir", None) or ""
+            if item is not None and (ok or recovery):
+                item["recovery_dir"] = "" if ok else recovery
             target = (
                 getattr(dl, "_expected_height", None)
                 if dl is not None and getattr(dl, "_expected_height", None) is not None
@@ -6012,8 +6322,10 @@ class Api:
                 status_text = summary or "완료"
                 # 손상·변환 실패·FFmpeg 없이 저장은 다시 켠 뒤에도 같은 문구로 보여야 한다.
                 flags = {key: bool(getattr(dl, key, False)) for key in HISTORY_FLAGS}
+                sub = str((item or {}).get("sub") or "")
                 if item is not None:
                     item.update(flags)
+                    sub = item["sub"] = actual_sub_badge(sub, files)
                 self._finish_history_locked(
                     jid, "done", status_text, "", warn)
                 js_call = ("dlDone", jid, {
@@ -6025,6 +6337,7 @@ class Api:
                     "res": f"{dims[0]}×{dims[1]}" if dims else "",
                     "warn": warn,
                     "summary": summary,
+                    "sub": sub,
                     **flags,
                 })
             elif ok:
@@ -6045,28 +6358,11 @@ class Api:
                 if kind == "ffmpeg" and self._ffmpeg_dir is None:
                     msg += " " + self._ffmpeg_status[0]
                 self._finish_history_locked(jid, "error", msg, kind)
-                js_call = ("dlError", jid, msg, kind)
+                js_call = ("dlError", jid, msg, kind, *([recovery] if recovery else []))
         if js_call is not None:
             self._js_call(*js_call)
 
     # ---------------- 백그라운드 (시작 후) ----------------
-
-    def _start_ffmpeg_install(self) -> bool:
-        """ffmpeg 설치 작업이 하나만 돌도록 시작한다. 이미 있거나 진행 중이면 False."""
-        with self._state_lock:
-            if self._ffmpeg_dir is not None or self._ffmpeg_installing or self._closing:
-                return False
-            self._ffmpeg_installing = True
-        try:
-            started = self._start_background("ffmpeg-installer", self._install_ffmpeg)
-            if not started:
-                with self._state_lock:
-                    self._ffmpeg_installing = False
-            return started
-        except RuntimeError:
-            with self._state_lock:
-                self._ffmpeg_installing = False
-            return False
 
     def _post_init(self) -> None:
         """WebView 시작 콜백. 종료 시 추적할 background 작업만 시작한다."""
@@ -6258,14 +6554,17 @@ class Api:
         return {"ok": self._start_ffmpeg_install()}
 
     def _start_ffmpeg_install(self, cooldown: float = 0.0) -> bool:
-        """새 FFmpeg 가 없고 받는 중도 아니면 설치를 시작한다."""
+        """새 FFmpeg 가 없고 받는 중도 아니면 설치를 시작한다. 시작하지 않았으면 False."""
         with self._state_lock:
             if (self._ffmpeg_installing
                     or self._ffmpeg_dir not in (None, str(legacy_ffmpeg_path().parent))
                     or time.monotonic() - self._ffmpeg_tried_at < cooldown):
                 return False
-            self._ffmpeg_installing = self._start_background(
-                "ffmpeg-installer", self._install_ffmpeg)
+            try:
+                self._ffmpeg_installing = self._start_background(
+                    "ffmpeg-installer", self._install_ffmpeg)
+            except RuntimeError:                 # 스레드를 만들지 못해도 앱과 받기는 계속된다
+                log.warning("ffmpeg install could not start", exc_info=True)
             return self._ffmpeg_installing
 
     def _set_ffmpeg_status(self, text: str, ok: bool = False, retry: bool = False) -> None:
