@@ -3072,6 +3072,33 @@ def test_an_unavailable_save_folder_also_leaves_a_recovery_list(tmp_path):
     assert dl.recovery_dir == str(work) and [p.name for p in main.finished_media(work)] == ["clip.f1.mp4"]
 
 
+@pytest.mark.skipif(main.sys.platform != "win32", reason="Windows 권한")
+def test_a_write_protected_folder_fails_at_once(tmp_path):
+    """예전에는 tempfile 이 이름을 바꿔 가며 끝없이 다시 시도해 '변환 중'에서 멈췄다."""
+    work, out = tmp_path / "dl-a", tmp_path / "out"
+    work.mkdir(), out.mkdir()
+    (work / "a.mp4").write_bytes(b"x")
+    who = "*S-1-1-0"                                            # 모든 사용자
+    main.subprocess.run(["icacls", str(out), "/deny", who + ":(WD,AD)"], check=True, capture_output=True)
+    try:
+        dl, failed = _dl(), []
+        dl._tmpdir = str(work)
+
+        def save():
+            try:
+                dl._harvest(str(out))
+            except main.HarvestError as e:
+                failed.append(e)
+        worker = main.threading.Thread(target=save, daemon=True)
+        worker.start()
+        worker.join(10)
+        assert failed and dl.recovery_dir == str(work) and (work / "a.mp4").exists()
+        store = main.DownloadHistory._Store(out / "history.json", main.threading.RLock())
+        assert store.save({}) is False
+    finally:
+        main.subprocess.run(["icacls", str(out), "/remove:d", who], check=True, capture_output=True)
+
+
 def test_removing_the_row_keeps_the_recovered_file_and_says_where(api):
     folder = main.download_temp_root() / "dl-kept"
     folder.mkdir(parents=True)

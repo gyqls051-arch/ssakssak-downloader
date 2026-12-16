@@ -1100,7 +1100,7 @@ function restoreJob(raw){
     url: raw.url || '',
     title: raw.title || '',
     thumb: raw.thumb || '',
-    sub: raw.sub || '',
+    sub: (raw.sub || '').replace(' · ', ' '),       // 'MP4 · 1080p' 도 받는 중과 같은 모양으로
     quality: raw.quality || '',
     fmt: raw.fmt || '',
     downloadPlaylist: raw.downloadPlaylist === true,
@@ -1499,7 +1499,7 @@ function dlDone(id, info){
   j.res=(info&&info.res)||''; j.warn=!!(info&&info.warn); j.compatFailed=!!(info&&info.compat_failed);
   j.damaged=!!(info&&info.damaged); j.withoutFfmpeg=!!(info&&info.without_ffmpeg);
   j.statusText=(info&&info.summary)||''; j.errorKind='';
-  if(info&&info.sub) j.sub=info.sub;                          // 고른 형식과 다르게 저장됐으면 실제 형식
+  if(info&&info.sub) j.sub=info.sub.replace(' · ', ' ');                          // 고른 형식과 다르게 저장됐으면 실제 형식
   j.fileExists=true; j.fileMissing=false; j.recovery='';
   renderList(); renderFilters(); renderStatus();
   const kind = fileKind(j);
