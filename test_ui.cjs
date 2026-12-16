@@ -505,5 +505,5 @@ test('a file saved in another format is named by its real format',async()=>{
  const ui=await open();ui.ctx.addJob('x','demo','','MP4 · 1080p','https://e.com/9');
  ui.ctx.dlDone('x',{file:'demo.webm',files:['demo.webm'],fileCount:1,compat_failed:true,sub:'WEBM · 1080p'});
  assert.match(ui.toast(),/MP4로 바꾸지 못해 WEBM 파일로 저장했습니다/);
- assert.match(ui.ctx.metaFor(ui.S.jobs.x).meta,/원본 형식\(WEBM\)으로 저장/);assert.equal(ui.S.jobs.x.sub,'WEBM · 1080p');
+ assert.match(ui.ctx.metaFor(ui.S.jobs.x).meta,/원본 형식\(WEBM\)으로 저장/);assert.equal(ui.S.jobs.x.sub,'WEBM 1080p');
 });

@@ -52,6 +52,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+# Windows 의 tempfile 은 쓰기가 막힌 폴더(권한·랜섬웨어 방지)에서 이름을 바꿔 가며 약 21억 번
+# 다시 시도해 사실상 멈춘다. 저장·목록·설정이 모두 쓰므로 여기서 줄여 바로 실패하게 한다.
+tempfile.TMP_MAX = 100
+
 # ============================================================
 #  다운로드 엔진(yt-dlp) 선택  ※ 반드시 `import yt_dlp` 보다 앞
 # ============================================================
