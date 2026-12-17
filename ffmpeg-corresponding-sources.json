@@ -1,0 +1,4 @@
+{"binary_sha256": "2dadbe8959a1f8cef4db6479f626a0845593c41b3904e94a06bc775ca3d38b2d",
+ "assets": [
+  {"asset": "ffmpeg-n9.1-36-g6a99270c64-win64-lgpl-sources-1of2.tar", "size": 991866880, "sha256": "dac23b682d8f98bb35e758785c072abf646b528f4c1a0323854c9af65751e9ab"},
+  {"asset": "ffmpeg-n9.1-36-g6a99270c64-win64-lgpl-sources-2of2.tar", "size": 1186457600, "sha256": "bc89e086c5a811bf4350863e8bb01c6cbbd6934b7abf1a51b9c2067c15c80e6d"}]}
