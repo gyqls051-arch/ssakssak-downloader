@@ -8,6 +8,10 @@ on:
         description: Build a new tested release even without an engine change
         type: boolean
         default: false
+      draft_only:
+        description: Build, sign and test the dispatched commit, then stop at a draft release
+        type: boolean
+        default: false
       resume_run:
         description: Resume only publication of this already validated run
         type: string
@@ -35,7 +39,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: codex/family-freeware-hardening-20261023
+          ref: ${{ inputs.draft_only && github.sha || 'codex/family-freeware-hardening-20261023' }}
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.13'
@@ -44,10 +48,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           FORCE_RELEASE: ${{ inputs.force }}
+          DRAFT_ONLY: ${{ inputs.draft_only }}
         shell: pwsh
         run: |
           $arguments = @('maintenance.py', 'prepare')
           if ($env:FORCE_RELEASE -eq 'true') { $arguments += '--force' }
+          if ($env:DRAFT_ONLY -eq 'true') { $arguments = @('maintenance.py', 'candidate') }
           python @arguments
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   build:
@@ -177,7 +183,13 @@ jobs:
       - name: Publish exact tested bytes and update authenticated channel
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python maintenance.py publish
+          DRAFT_ONLY: ${{ inputs.draft_only }}
+        shell: pwsh
+        run: |
+          $arguments = @('maintenance.py', 'publish')
+          if ($env:DRAFT_ONLY -eq 'true') { $arguments += '--draft' }
+          python @arguments
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   refresh:
     needs: prepare
     if: needs.prepare.outputs.build == 'false'
