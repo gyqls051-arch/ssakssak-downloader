@@ -1,8 +1,8 @@
 {
-  "latest_version": "1.11.9",
+  "latest_version": "1.12.0",
   "min_supported_version": "1.0",
   "killswitch": false,
   "killswitch_message": "사이트 정책 변경 대응 중입니다. 잠시 후 새 버전을 배포하겠습니다.",
   "download_url": "https://github.com/gyqls051-arch/ssakssak-downloader/releases/latest",
-  "release_notes": "전자서명 기반 자동 업데이트 지원. 이 전환 버전은 한 번 직접 설치해 주세요."
+  "release_notes": "'지금 업데이트'를 눌러 주세요. 자동 설치가 안 되면 '브라우저로 받기'를 눌러 설치 파일을 받아 실행해 주세요."
 }
