@@ -15,9 +15,9 @@ ROOT=Path(__file__).resolve().parent
 REPO='gyqls051-arch/ssakssak-downloader'
 SOURCE_BRANCH='codex/family-freeware-hardening-20261023'
 VERSIONED_FILES=('main.py','version_info.txt','README.md','web/index.html','version.json')
-# 새 판은 초안에서 멈추고, 사람이 실행 번호(resume_run)를 넣어 돌릴 때만 공개한다.
-# 자동 공개로 바꾸려면 이 값만 True 로 바꾼다.
-AUTO_PUBLISH=False
+# 2026-12-17 오너 승인: 빌드·시험·설치 전환을 모두 통과한 새 판은 자동으로 공개한다.
+# False 로 바꾸면 초안에서 멈추고, 사람이 실행 번호(resume_run)를 넣어 돌릴 때만 공개한다.
+AUTO_PUBLISH=True
 
 
 def api(url):
