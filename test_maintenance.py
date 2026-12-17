@@ -11,7 +11,7 @@ import release_gate
 
 
 class PublishRecoveryTests(unittest.TestCase):
-    def exercise(self, existing, draft_only=False):
+    def exercise(self, existing, draft_only=False, approved=True, auto=False):
         with TemporaryDirectory() as temporary:
             root=Path(temporary);folder=root/'release-assets';folder.mkdir()
             setup=folder/'SsakSsakKimchiDownloader-Setup-v1.11.0.exe';setup.write_bytes(b'tested bytes')
@@ -25,8 +25,8 @@ class PublishRecoveryTests(unittest.TestCase):
                 calls.append(args)
                 if any('/releases?' in a for a in args):return json.dumps([record] if existing else []).encode()
                 return json.dumps(record).encode()
-            with patch.object(m,'ROOT',root),patch.object(m.subprocess,'check_output',side_effect=api),patch.object(m,'run') as mutate,patch.object(m,'update_channel') as channel,patch.object(trust,'verify_manifest',return_value=release),patch.object(trust,'verify_file'),patch.object(release_gate,'publication_failures',return_value=[]),patch.object(m,'require_mirrored_sources') as sources,patch.object(m,'ffmpeg_pins',return_value={'tag':'ffmpeg-mirror-x'}):
-                m.publish(draft_only)
+            with patch.object(m,'ROOT',root),patch.object(m.subprocess,'check_output',side_effect=api),patch.object(m,'run') as mutate,patch.object(m,'update_channel') as channel,patch.object(trust,'verify_manifest',return_value=release),patch.object(trust,'verify_file'),patch.object(release_gate,'publication_failures',return_value=[]),patch.object(m,'require_mirrored_sources') as sources,patch.object(m,'ffmpeg_pins',return_value={'tag':'ffmpeg-mirror-x'}),patch.object(m,'AUTO_PUBLISH',auto),patch.dict(m.os.environ,{'GITHUB_OUTPUT':str(root/'out')}):
+                m.publish(draft_only,approved)
             sources.assert_called_once_with()               # 공개된 미러만 인정한다
             posts=[c for c in calls if 'POST' in c]
             self.assertEqual(len(posts),0 if existing else 1)
@@ -34,17 +34,31 @@ class PublishRecoveryTests(unittest.TestCase):
             if posts:                                       # 릴리스 본문에 라이선스와 그 버전의 소스 위치가 있다
                 body=json.loads(request.read_text(encoding='utf-8'))['body']
                 for text in ('GPL-3.0-only','/tree/v1.11.0','a'*40,'/releases/tag/ffmpeg-mirror-x','BRAND-ASSETS.md'):self.assertIn(text,body)
-            if draft_only:                                  # 초안만: 공개도 업데이트 채널 갱신도 없다
-                mutate.assert_not_called();channel.assert_not_called();return
+            if draft_only or not (approved or auto):        # 초안만: 공개도 업데이트 채널 갱신도 없다
+                mutate.assert_not_called();channel.assert_not_called();self.assertFalse((root/'out').exists());return
             self.assertEqual(mutate.call_args.args[0:5],('gh','api','-X','PATCH','repos/'+m.REPO+'/releases/423150362'))
             channel.assert_called_once()
             self.assertEqual(len(channel.call_args.args),2)
+            self.assertEqual((root/'out').read_text(),'published=true\n')
 
     def test_existing_draft_reused_without_duplicate_release(self):self.exercise(True)
 
     def test_new_draft_creation_response_id_used_without_list_visibility(self):self.exercise(False)
 
     def test_draft_only_stops_before_publishing(self):self.exercise(False,draft_only=True)
+
+    def test_scheduled_publish_stops_at_a_draft_without_a_person(self):
+        self.assertFalse(m.AUTO_PUBLISH);self.exercise(False,approved=False)
+
+    def test_the_single_switch_turns_automatic_publishing_on(self):self.exercise(False,approved=False,auto=True)
+
+    def test_resume_is_the_step_that_publishes(self):
+        passed=json.dumps({'jobs':[{'name':n,'conclusion':'success'} for n in ('build','sign','transition')]})
+        with TemporaryDirectory() as temporary,patch.object(m,'ROOT',Path(temporary)),patch.object(m.subprocess,'check_output',side_effect=[passed,'maintenance.py\n']),patch.object(m,'publish') as publish:
+            (Path(temporary)/'release-assets').mkdir()
+            (Path(temporary)/'release-assets/publisher-manifest.json').write_text(json.dumps({'payload':{'source':'a'*40}}))
+            m.resume_publish('49957802098')
+        publish.assert_called_once_with(approved=True)
 
     def test_resume_rejects_a_run_without_successful_real_transition(self):
         with patch.object(m.subprocess,'check_output',return_value=json.dumps({'jobs':[{'name':'build','conclusion':'success'},{'name':'sign','conclusion':'success'},{'name':'transition','conclusion':'failure'}]})),patch.object(m,'publish') as publish:
@@ -233,6 +247,17 @@ class RefreshChannelTests(unittest.TestCase):
     def test_stable_renewal_does_not_compare_a_legacy_engine_channel_with_the_lock(self):
         lock='yt-dlp==1999.1.1 --hash=sha256:'+'0'*64+'\nyt-dlp-ejs==0.0.1 --hash=sha256:'+'1'*64+'\n'
         self.exercise(AssertionError('legacy engine channel must not be queried'),lock)
+
+
+class ReleaseNoticeTests(unittest.TestCase):
+    def test_notice_tells_the_user_what_the_update_button_does(self):
+        legacy={'sha':'1','content':m.base64.b64encode(json.dumps({'latest_version':'1.11.9'}).encode()).decode()}
+        with TemporaryDirectory() as temporary,patch.object(m,'ROOT',Path(temporary)),patch.object(m,'put_content'),patch.object(m.subprocess,'run',return_value=SimpleNamespace(stdout=json.dumps(legacy))),patch.object(m,'run'):
+            m.update_channel(b'{}','1.12.0')
+            sent=json.loads((Path(temporary)/'channel-request.json').read_text(encoding='utf-8'))
+        notes=json.loads(m.base64.b64decode(sent['content']))['release_notes']
+        self.assertIn('지금 업데이트',notes);self.assertIn('브라우저로 받기',notes)
+        self.assertNotIn('한 번 직접 설치해',notes)
 
 
 class BundledEnginePinTests(unittest.TestCase):
