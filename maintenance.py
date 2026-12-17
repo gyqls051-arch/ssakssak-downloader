@@ -62,13 +62,18 @@ def update_bundled_engine_constant(version):
     path.write_text(updated,encoding='utf-8')
 
 
-def prepare(force=False):
+def release_blockers():
     blockers=release_gate.publication_failures()
     if not blockers:
         # The pin alone proves nothing: look at the uploaded file before making a candidate.
         # A new mirror tag may still be the draft that mirror() completes and publishes.
         try:require_mirrored_sources(draft_ok=True)
         except ValueError as error:blockers=['B2: '+str(error)]
+    return blockers
+
+
+def prepare(force=False):
+    blockers=release_blockers()
     if blockers:
         # No candidate and no commit. The refresh job still renews the channel of the released version.
         print('[BLOCKED] No new release candidate:\n  - '+'\n  - '.join(blockers))
@@ -289,6 +294,19 @@ def sign():
     print('Signed tested candidate',version,source)
 
 
+def reject_downgrade(releases,version):
+    """이미 공개된 더 높은 앱 판이 있으면 내지 않는다. 같은 판은 실패한 채널 갱신을 다시 돌리려고 허용한다."""
+    import publisher_update as trust
+    newer=[r['tag_name'] for r in releases if not r['draft'] and re.fullmatch(r'v[0-9]+(\.[0-9]+){1,3}',r['tag_name'])
+           and trust.version_tuple(r['tag_name'][1:])>trust.version_tuple(version)]
+    if newer:raise ValueError('A newer version is already published: '+', '.join(newer)+' > v'+version)
+
+
+def reject_unexpected_assets(assets,expected):
+    extra=sorted(a['name'] for a in assets if a['name'] not in expected)
+    if extra:raise ValueError('Release has unexpected files: '+', '.join(extra))
+
+
 def publish(draft_only=False,approved=False):
     import publisher_update as trust
     blockers=release_gate.publication_failures()
@@ -301,7 +319,9 @@ def publish(draft_only=False,approved=False):
     version=release.version
     source=json.loads(manifest)['payload']['source']
     tag='v'+version
-    releases=json.loads(subprocess.check_output(['gh','api',f'repos/{REPO}/releases?per_page=100&_={time.time_ns()}'],text=True))
+    pages=json.loads(subprocess.check_output(['gh','api','--paginate','--slurp',f'repos/{REPO}/releases?per_page=100&_={time.time_ns()}'],text=True))
+    releases=[r for page in pages for r in page]
+    reject_downgrade(releases,version)
     current=next((r for r in releases if r['tag_name']==tag),None)
     if current is None:
         request=ROOT/'release-request.json'
@@ -315,6 +335,8 @@ def publish(draft_only=False,approved=False):
     if current['target_commitish']!=source:raise ValueError('Existing release belongs to a different candidate')
     # Keep the exact creation response ID. A newly created draft may not appear in lists yet.
     release_id=current['id']
+    expected={p.name for p in folder.iterdir()}
+    reject_unexpected_assets(current['assets'],expected)
     for p in folder.iterdir():
         existing=next((a for a in current['assets'] if a['name']==p.name),None)
         if existing:
@@ -328,6 +350,7 @@ def publish(draft_only=False,approved=False):
             with urllib.request.urlopen(request,timeout=180) as response:uploaded=json.load(response)
             if uploaded.get('digest')!='sha256:'+hashlib.sha256(p.read_bytes()).hexdigest():raise ValueError('Uploaded asset digest differs')
     remote=json.loads(subprocess.check_output(['gh','api',f'repos/{REPO}/releases/{release_id}?_={time.time_ns()}'],text=True))
+    reject_unexpected_assets(remote['assets'],expected)
     for p in folder.iterdir():
         asset=next(a for a in remote['assets'] if a['name']==p.name)
         if asset.get('digest')!='sha256:'+hashlib.sha256(p.read_bytes()).hexdigest() or asset['size']!=p.stat().st_size: raise ValueError('Remote asset mismatch')
@@ -393,6 +416,9 @@ def refresh():
     # updates/stable.json and the legacy notice only; it does not read or depend on
     # any historical updates/engine.json object.
     update_channel(trust.sign_manifest(body,key),body['version'])
+    # 서명 갱신을 마친 뒤에 실패로 끝낸다. prepare 가 [BLOCKED] 로 넘어간 실행이 초록색으로 남지 않는다.
+    blockers=release_blockers()
+    if blockers:raise RuntimeError('[BLOCKED] Channel renewed, but new releases are blocked: '+'; '.join(blockers))
 
 
 if __name__=='__main__':
