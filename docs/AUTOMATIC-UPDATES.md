@@ -25,10 +25,10 @@ Ed25519 서명이 있어도 Windows 게시자 경고는 사라지지 않습니�
 
 ## 동작
 
-- GitHub 기본 브랜치의 maintenance.yml이 하루 두 번 안정판 yt-dlp를 확인합니다. 새 판은 **자동으로 공개하지 않습니다**. 빌드·서명·전환 시험까지 마치고 초안 릴리스에서 멈춥니다(아래 "공개" 절). 실제 소스는 기존 codex/family-freeware-hardening-20261023 브랜치를 사용합니다.
-- 새 버전만 정확한 wheel SHA256으로 고정합니다. 필수 의존성이 새로 생기면 자동 승격을 중단합니다. 검사에 실패하면 초안이 만들어지지 않고, 지금 공개된 판의 서명 갱신은 계속합니다.
+- GitHub 기본 브랜치의 maintenance.yml이 하루 두 번 안정판 yt-dlp를 확인합니다. 빌드·서명·전환 시험을 **모두 통과한 새 판은 자동으로 공개**합니다(아래 "공개" 절). 실제 소스는 기존 codex/family-freeware-hardening-20261023 브랜치를 사용합니다.
+- 새 버전만 정확한 wheel SHA256으로 고정합니다. 필수 의존성이 새로 생기면 자동 승격을 중단합니다. 검사에 실패하면 공개하지 않고, 지금 공개된 판의 서명 갱신은 계속합니다.
 - 빌드 작업에는 서명키를 전달하지 않습니다. 분리된 서명 작업에서 검사한 Setup bytes에 대한 버전·크기·SHA256·출처 commit·유효기간을 서명합니다.
-- 별도 Windows runner에서 두 가지를 실제로 돌려 통과해야 초안을 만듭니다(`ci_transition.py`). ① 새 Setup이 도중에 실패 → 이전 파일 복원 → 이전 앱 실행. ② 실제 구버전 설치 → helper 소유권 확인 → 새 Setup 적용 → 새 프로그램 시작 검사 → 재실행.
+- 별도 Windows runner에서 두 가지를 실제로 돌려 통과해야 릴리스를 만듭니다(`ci_transition.py`). ① 새 Setup이 도중에 실패 → 이전 파일 복원 → 이전 앱 실행. ② 실제 구버전 설치 → helper 소유권 확인 → 새 Setup 적용 → 새 프로그램 시작 검사 → 재실행.
 - 건너뛴 시험은 `ci_skips.py`에 이름과 이유가 있는 것만 통과합니다. 그 밖의 건너뜀이나 시험이 0개인 묶음은 빌드를 실패시킵니다.
 - 이미 공개된 더 높은 버전이 있거나 초안에 예상 밖 파일이 있으면 공개하지 않습니다.
 - 새 판이 막힌 실행(`[BLOCKED]`)은 지금 판의 서명을 갱신한 뒤 실패(빨간 표시)로 끝납니다.
@@ -38,13 +38,16 @@ Ed25519 서명이 있어도 Windows 게시자 경고는 사라지지 않습니�
 
 ## 공개
 
-사람이 초안을 확인한 뒤, 초안을 만든 실행 번호를 넣어 돌립니다.
+`maintenance.py`의 `AUTO_PUBLISH = True`가 기본입니다. 예약 실행이 만든 새 판은 build·sign·transition이 모두 성공하면 그 실행에서 검증한 파일 그대로 공개하고 업데이트 채널을 갱신합니다. `draft_only` 실행은 공개하지 않습니다.
 
-    gh workflow run maintenance.yml -f resume_run=<실행 번호>
+- **끄기**: `AUTO_PUBLISH`를 `False`로 바꿔 codex/family-freeware-hardening-20261023 브랜치에 올립니다(`test_maintenance.py`의 `assertTrue(m.AUTO_PUBLISH)`도 함께). 급하면 GitHub Actions에서 이 workflow를 비활성화합니다. 이 경우 서명 갱신도 멈추므로 7일 안에 다시 켭니다.
+- **끈 상태에서 공개**, 또는 공개 중간에 실패한 실행을 마저 끝낼 때는 그 실행 번호를 넣어 돌립니다.
+
+      gh workflow run maintenance.yml -f resume_run=<실행 번호>
 
 - 그 실행의 build·sign·transition이 모두 성공했어야 하고, 서명한 뒤 7일 안이어야 합니다. 검증한 뒤 유지보수 파일(`maintenance.py`, `test_maintenance.py`, `maintenance.yml`) 밖의 것이 바뀌었으면 거절하므로 새로 빌드합니다.
-- 실행 산출물은 14일 보관합니다.
-- 자동 공개로 바꾸려면 `maintenance.py`의 `AUTO_PUBLISH`를 `True`로 바꿉니다.
+- 릴리스는 공개됐는데 채널 갱신이 실패하면 이후 예약 실행이 `Stale channel`로 실패합니다. 위 `resume_run`으로 마저 끝냅니다.
+- 실패는 GitHub Actions 실행 기록에 빨간색으로 남습니다. 실행 산출물은 14일 보관합니다.
 
 ## 받기 엔진
 

@@ -49,12 +49,12 @@ class PublishRecoveryTests(unittest.TestCase):
 
     def test_new_draft_creation_response_id_used_without_list_visibility(self):self.exercise(False)
 
-    def test_draft_only_stops_before_publishing(self):self.exercise(False,draft_only=True)
+    def test_draft_only_stops_before_publishing(self):self.exercise(False,draft_only=True,auto=True)
 
-    def test_scheduled_publish_stops_at_a_draft_without_a_person(self):
-        self.assertFalse(m.AUTO_PUBLISH);self.exercise(False,approved=False)
+    def test_scheduled_publish_stops_at_a_draft_when_the_switch_is_off(self):self.exercise(False,approved=False)
 
-    def test_the_single_switch_turns_automatic_publishing_on(self):self.exercise(False,approved=False,auto=True)
+    def test_the_single_switch_turns_automatic_publishing_on(self):
+        self.assertTrue(m.AUTO_PUBLISH);self.exercise(False,approved=False,auto=True)
 
     def refuse(self,message,**kwargs):
         with patch.object(m,'update_channel') as channel,self.assertRaisesRegex(ValueError,message):
