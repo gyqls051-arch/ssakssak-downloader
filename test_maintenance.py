@@ -5,13 +5,16 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import ci_skips
 import maintenance as m
 import publisher_update as trust
 import release_gate
 
+ci_skips.fail_unlisted_unittest_skips()
+
 
 class PublishRecoveryTests(unittest.TestCase):
-    def exercise(self, existing, draft_only=False, approved=True, auto=False):
+    def exercise(self, existing, draft_only=False, approved=True, auto=False, published=(), extra=None):
         with TemporaryDirectory() as temporary:
             root=Path(temporary);folder=root/'release-assets';folder.mkdir()
             setup=folder/'SsakSsakKimchiDownloader-Setup-v1.11.0.exe';setup.write_bytes(b'tested bytes')
@@ -20,10 +23,11 @@ class PublishRecoveryTests(unittest.TestCase):
             release=SimpleNamespace(name=setup.name,version='1.11.0')
             record={'id':423150362,'tag_name':'v1.11.0','target_commitish':'a'*40,'draft':True,
                     'assets':[{'name':p.name,'size':p.stat().st_size,'digest':'sha256:'+hashlib.sha256(p.read_bytes()).hexdigest()} for p in folder.iterdir()]}
+            if extra:record['assets'].append({'name':extra,'size':1,'digest':'sha256:'+'0'*64})
             calls=[]
             def api(args,**kwargs):
                 calls.append(args)
-                if any('/releases?' in a for a in args):return json.dumps([record] if existing else []).encode()
+                if any('/releases?' in a for a in args):return json.dumps([[*published],[record] if existing else []]).encode()
                 return json.dumps(record).encode()
             with patch.object(m,'ROOT',root),patch.object(m.subprocess,'check_output',side_effect=api),patch.object(m,'run') as mutate,patch.object(m,'update_channel') as channel,patch.object(trust,'verify_manifest',return_value=release),patch.object(trust,'verify_file'),patch.object(release_gate,'publication_failures',return_value=[]),patch.object(m,'require_mirrored_sources') as sources,patch.object(m,'ffmpeg_pins',return_value={'tag':'ffmpeg-mirror-x'}),patch.object(m,'AUTO_PUBLISH',auto),patch.dict(m.os.environ,{'GITHUB_OUTPUT':str(root/'out')}):
                 m.publish(draft_only,approved)
@@ -51,6 +55,22 @@ class PublishRecoveryTests(unittest.TestCase):
         self.assertFalse(m.AUTO_PUBLISH);self.exercise(False,approved=False)
 
     def test_the_single_switch_turns_automatic_publishing_on(self):self.exercise(False,approved=False,auto=True)
+
+    def refuse(self,message,**kwargs):
+        with patch.object(m,'update_channel') as channel,self.assertRaisesRegex(ValueError,message):
+            self.exercise(True,approved=False,auto=True,**kwargs)
+        channel.assert_not_called()
+
+    def test_a_published_higher_version_blocks_publishing(self):
+        newer={'id':1,'tag_name':'v1.13.0','draft':False,'assets':[]}
+        self.refuse('newer version',published=[newer])
+
+    def test_drafts_mirrors_and_lower_versions_do_not_block(self):
+        self.exercise(False,published=[{'tag_name':'v1.13.0','draft':True},{'tag_name':'v1.9','draft':False},
+                                       {'tag_name':'ffmpeg-mirror-n9.1-20261215','draft':False}])
+
+    def test_an_unexpected_file_on_the_draft_blocks_publishing(self):
+        self.refuse('unexpected files',extra='surprise.exe')
 
     def test_resume_is_the_step_that_publishes(self):
         passed=json.dumps({'jobs':[{'name':n,'conclusion':'success'} for n in ('build','sign','transition')]})
@@ -202,7 +222,7 @@ class RefreshChannelTests(unittest.TestCase):
         def public_key(self):return self
         def public_bytes_raw(self):return bytes.fromhex(trust.PUBLIC_KEY)
 
-    def exercise(self,engine_error=None,lock_text=None):
+    def exercise(self,engine_error=None,lock_text=None,blockers=()):
         import base64
         import urllib.error  # noqa: F401 - error objects document the scenarios below
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -224,8 +244,10 @@ class RefreshChannelTests(unittest.TestCase):
             def output(args,**kwargs):
                 if args[:2]==['gh','api'] and args[2].endswith('/releases/latest'):return json.dumps(latest)
                 raise AssertionError('unexpected command: '+repr(args))
-            with patch.object(m,'ROOT',root),patch.object(m,'api',side_effect=api),patch.object(m.subprocess,'check_output',side_effect=output),patch.object(m,'update_channel') as channel,patch.object(trust,'verify_manifest') as verify,patch.dict(m.os.environ,{'PUBLISHER_UPDATE_KEY':base64.b64encode(b'k'*32).decode()}),patch.object(Ed25519PrivateKey,'from_private_bytes',return_value=self.FakeRenewalKey()):
-                m.refresh()
+            with patch.object(m,'ROOT',root),patch.object(m,'api',side_effect=api),patch.object(m.subprocess,'check_output',side_effect=output),patch.object(m,'update_channel') as channel,patch.object(trust,'verify_manifest') as verify,patch.dict(m.os.environ,{'PUBLISHER_UPDATE_KEY':base64.b64encode(b'k'*32).decode()}),patch.object(Ed25519PrivateKey,'from_private_bytes',return_value=self.FakeRenewalKey()),patch.object(m,'release_blockers',return_value=list(blockers)):
+                if blockers:
+                    with self.assertRaisesRegex(RuntimeError,'BLOCKED.*B2'):m.refresh()
+                else:m.refresh()
             verify.assert_called_once()
             self.assertEqual(queries,[trust.CHANNEL_URL])
             channel.assert_called_once()
@@ -235,6 +257,9 @@ class RefreshChannelTests(unittest.TestCase):
             self.assertEqual(channel.call_args.args[1],'1.11.9')
             self.assertEqual(renewed['version'],'1.11.9')
             self.assertEqual(renewed['expires']-renewed['issued'],7*86400)
+
+    def test_a_blocked_run_renews_the_channel_and_then_fails(self):
+        self.exercise(blockers=['B2: open'])
 
     def test_stable_renewal_does_not_need_a_missing_legacy_engine_channel(self):
         import urllib.error
@@ -247,6 +272,38 @@ class RefreshChannelTests(unittest.TestCase):
     def test_stable_renewal_does_not_compare_a_legacy_engine_channel_with_the_lock(self):
         lock='yt-dlp==1999.1.1 --hash=sha256:'+'0'*64+'\nyt-dlp-ejs==0.0.1 --hash=sha256:'+'1'*64+'\n'
         self.exercise(AssertionError('legacy engine channel must not be queried'),lock)
+
+
+class ChannelFailureTests(unittest.TestCase):
+    def test_a_failed_channel_write_fails_the_run(self):
+        missing=SimpleNamespace(returncode=1,stdout='')
+        with TemporaryDirectory() as temporary,patch.object(m,'ROOT',Path(temporary)),patch.object(m.subprocess,'run',return_value=missing),patch.object(m,'run',side_effect=m.subprocess.CalledProcessError(1,'gh')):
+            with self.assertRaises(m.subprocess.CalledProcessError):m.update_channel(b'{}','1.11.0')
+
+
+class SkipGateTests(unittest.TestCase):
+    """목록에 없는 건너뜀은 실패다. 시험이 0개인 묶음도 실패다."""
+    def test_an_unlisted_unittest_skip_fails(self):
+        class Sample(unittest.TestCase):
+            def test_skipped(self):self.skipTest('no reason to skip')
+        result=unittest.TestResult();Sample('test_skipped').run(result)
+        self.assertEqual((len(result.failures),len(result.skipped)),(1,0))
+
+    def test_node_suites_run_every_test(self):
+        for name in ('test_promo.cjs','test_ui.cjs'):
+            self.assertEqual(ci_skips.node_problems(run_node(ci_skips.ROOT/name)),[],name)
+
+    def test_node_gate_rejects_skips_todos_and_empty_suites(self):
+        with TemporaryDirectory() as temporary:
+            for name,body in (('skip',"require('node:test')('a',{skip:true},()=>{})"),('todo',"require('node:test')('a',{todo:true},()=>{})"),('empty','')):
+                path=Path(temporary)/(name+'.cjs');path.write_text(body,encoding='utf-8')
+                self.assertNotEqual(ci_skips.node_problems(run_node(path)),[],name)
+
+
+def run_node(path):
+    # 빈 파일도 node 는 시험 1개로 센다. 그래서 선언한 시험(# Subtest 제외 파일 자체)은 ci_skips 가 걸러낸다.
+    done=m.subprocess.run(['node','--test','--test-reporter=tap',str(path)],capture_output=True,text=True,encoding='utf-8',timeout=120,cwd=ci_skips.ROOT)
+    return done.returncode,done.stdout
 
 
 class ReleaseNoticeTests(unittest.TestCase):

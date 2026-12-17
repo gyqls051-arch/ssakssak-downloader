@@ -1160,7 +1160,8 @@ def test_a_broken_download_is_checked_before_it_is_rewritten(monkeypatch, tmp_pa
     (_mp4(scales=(0, 1)), "mp3", True, True, True),
     (_mp4(scales=(0, 1)), "mp4", False, True, True),       # 변환이 고치지 못하고 남겼다
     (_mp4(cut=50), "mkv", False, True, True),
-    (_mp4()[:200], "mp4", False, False, True)])
+    (_mp4()[:200], "mp4", False, False, True)],
+    ids=["intact-mkv", "no-fixer", "mkv-not-fixed", "audio-only", "fix-failed", "cut-mkv", "cut-no-fixer"])
 def test_damage_that_is_left_is_always_reported(
         monkeypatch, tmp_path, stage2, data, container, audio, ffmpeg, damaged):
     def download(self, urls):
