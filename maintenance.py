@@ -152,6 +152,18 @@ def prepare(force=False):
     print(json.dumps({'build':candidate,'sha':sha,'version':old,'engine':latest}))
 
 
+def candidate():
+    """Draft run: build exactly the checked-out commit. No engine update, commit or push."""
+    blockers=release_gate.publication_failures()
+    if blockers:raise RuntimeError('Release is blocked: '+'; '.join(blockers))
+    require_mirrored_sources()
+    version=re.search(r'^APP_VERSION = "([^"]+)"',(ROOT/'main.py').read_text(encoding='utf-8'),re.M).group(1)
+    sha=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
+    if os.environ.get('GITHUB_OUTPUT'):
+        with open(os.environ['GITHUB_OUTPUT'],'a') as out:out.write(f'build=true\nsha={sha}\nversion={version}\n')
+    print(json.dumps({'build':True,'sha':sha,'version':version}))
+
+
 def smoke(source):
     import main
     fixture=ROOT/'tests/fixtures/update-smoke.mp4'
@@ -274,7 +286,7 @@ def sign():
     print('Signed tested candidate',version,source)
 
 
-def publish():
+def publish(draft_only=False):
     import publisher_update as trust
     blockers=release_gate.publication_failures()
     if blockers:raise RuntimeError('Release is blocked: '+'; '.join(blockers))
@@ -316,6 +328,7 @@ def publish():
     for p in folder.iterdir():
         asset=next(a for a in remote['assets'] if a['name']==p.name)
         if asset.get('digest')!='sha256:'+hashlib.sha256(p.read_bytes()).hexdigest() or asset['size']!=p.stat().st_size: raise ValueError('Remote asset mismatch')
+    if draft_only:print('Draft ready, nothing published:',tag);return
     run('gh','api','-X','PATCH',f'repos/{REPO}/releases/{release_id}','-F','draft=false','-f','make_latest=true')
     update_channel(manifest,version)
 
@@ -377,12 +390,13 @@ def refresh():
 
 
 if __name__=='__main__':
-    p=argparse.ArgumentParser();p.add_argument('action',choices=['prepare','smoke','mirror','sign','publish','refresh','resume']);p.add_argument('--force',action='store_true');p.add_argument('--source');p.add_argument('--run')
+    p=argparse.ArgumentParser();p.add_argument('action',choices=['prepare','candidate','smoke','mirror','sign','publish','refresh','resume']);p.add_argument('--force',action='store_true');p.add_argument('--source');p.add_argument('--run');p.add_argument('--draft',action='store_true')
     args=p.parse_args()
     if args.action=='prepare':prepare(args.force)
+    elif args.action=='candidate':candidate()
     elif args.action=='smoke':smoke(args.source)
     elif args.action=='mirror':mirror()
     elif args.action=='sign':sign()
-    elif args.action=='publish':publish()
+    elif args.action=='publish':publish(args.draft)
     elif args.action=='refresh':refresh()
     elif args.action=='resume':resume_publish(args.run)

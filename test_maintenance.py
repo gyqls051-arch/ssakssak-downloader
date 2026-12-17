@@ -11,7 +11,7 @@ import release_gate
 
 
 class PublishRecoveryTests(unittest.TestCase):
-    def exercise(self, existing):
+    def exercise(self, existing, draft_only=False):
         with TemporaryDirectory() as temporary:
             root=Path(temporary);folder=root/'release-assets';folder.mkdir()
             setup=folder/'SsakSsakKimchiDownloader-Setup-v1.11.0.exe';setup.write_bytes(b'tested bytes')
@@ -26,7 +26,7 @@ class PublishRecoveryTests(unittest.TestCase):
                 if any('/releases?' in a for a in args):return json.dumps([record] if existing else []).encode()
                 return json.dumps(record).encode()
             with patch.object(m,'ROOT',root),patch.object(m.subprocess,'check_output',side_effect=api),patch.object(m,'run') as mutate,patch.object(m,'update_channel') as channel,patch.object(trust,'verify_manifest',return_value=release),patch.object(trust,'verify_file'),patch.object(release_gate,'publication_failures',return_value=[]),patch.object(m,'require_mirrored_sources') as sources,patch.object(m,'ffmpeg_pins',return_value={'tag':'ffmpeg-mirror-x'}):
-                m.publish()
+                m.publish(draft_only)
             sources.assert_called_once_with()               # 공개된 미러만 인정한다
             posts=[c for c in calls if 'POST' in c]
             self.assertEqual(len(posts),0 if existing else 1)
@@ -34,6 +34,8 @@ class PublishRecoveryTests(unittest.TestCase):
             if posts:                                       # 릴리스 본문에 라이선스와 그 버전의 소스 위치가 있다
                 body=json.loads(request.read_text(encoding='utf-8'))['body']
                 for text in ('GPL-3.0-only','/tree/v1.11.0','a'*40,'/releases/tag/ffmpeg-mirror-x','BRAND-ASSETS.md'):self.assertIn(text,body)
+            if draft_only:                                  # 초안만: 공개도 업데이트 채널 갱신도 없다
+                mutate.assert_not_called();channel.assert_not_called();return
             self.assertEqual(mutate.call_args.args[0:5],('gh','api','-X','PATCH','repos/'+m.REPO+'/releases/423150362'))
             channel.assert_called_once()
             self.assertEqual(len(channel.call_args.args),2)
@@ -41,6 +43,8 @@ class PublishRecoveryTests(unittest.TestCase):
     def test_existing_draft_reused_without_duplicate_release(self):self.exercise(True)
 
     def test_new_draft_creation_response_id_used_without_list_visibility(self):self.exercise(False)
+
+    def test_draft_only_stops_before_publishing(self):self.exercise(False,draft_only=True)
 
     def test_resume_rejects_a_run_without_successful_real_transition(self):
         with patch.object(m.subprocess,'check_output',return_value=json.dumps({'jobs':[{'name':'build','conclusion':'success'},{'name':'sign','conclusion':'success'},{'name':'transition','conclusion':'failure'}]})),patch.object(m,'publish') as publish:
