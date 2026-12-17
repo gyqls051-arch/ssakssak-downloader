@@ -8,9 +8,9 @@ yt-dlp를 코어 엔진으로 사용하는 Windows 10/11용 영상 다운로더�
 
 공식 배포 파일은 버전별 설치 프로그램입니다. 현재 설치 파일에는 Windows 게시자 서명(Authenticode)이 없어 릴리스에 **미서명**으로 표시하며 SHA256SUMS.txt를 제공합니다. 앱 안에서 받는 업데이트는 이와 별개인 배포 서명(Ed25519)을 통과한 파일만 설치합니다.
 
-- 현재 canonical 파일명: `SsakSsakKimchiDownloader-Setup-v1.11.9.exe`
+- 현재 canonical 파일명: `SsakSsakKimchiDownloader-Setup-v1.12.0.exe`
 - 다운로드: [GitHub Releases](https://github.com/gyqls051-arch/ssakssak-downloader/releases/latest)
-- 환경: Windows 10/11, 설치형, 약 53MB(릴리스에 따라 달라질 수 있음)
+- 환경: Windows 10/11, 설치형
 
 공식 GitHub 릴리스의 파일명·SHA256SUMS.txt·미서명 여부를 대조하세요. 서명판이라고 안내된 파일의 서명이 없거나 유효하지 않은 경우 사용하지 말고 GitHub Issues에 신고하세요. 미서명 수동 설치판을 신뢰된 자동 업데이트로 처리하지 않습니다.
 
@@ -82,7 +82,7 @@ build_installer.bat
 4. 고정 Node/npm으로 새로 준비한 PO-token side bundle과 PyInstaller 앱 생성
 5. 앱 EXE Authenticode 서명·timestamp·ProductVersion 검증
 6. Inno Setup의 Setup 및 uninstaller 서명
-7. `dist/SsakSsakKimchiDownloader-Setup-v1.11.9.exe`만 최종 실행 자산으로 존재하는지 재검증
+7. `dist/SsakSsakKimchiDownloader-Setup-v1.12.0.exe`만 최종 실행 자산으로 존재하는지 재검증
 
 현재 저장소는 실제 인증서 지문·법적 운영자/문의처·검토된 Windows lock과 immutable ffmpeg ZIP/EXE pin이 확정되기 전까지 의도적으로 release build가 실패합니다. 자세한 절차와 승인 조건은 [상업 릴리스 체크리스트](docs/COMMERCIAL-RELEASE-CHECKLIST.md)를 따르세요.
 
