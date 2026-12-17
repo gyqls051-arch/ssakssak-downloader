@@ -3418,6 +3418,10 @@ class UpdateDecision:
     release_notes: str = ""
 
 
+# 화면에 보이는 문구. 오류 원문은 로그에만 남긴다.
+UPDATE_CHECK_FAILED = "인터넷 연결을 확인하고 다시 시도해 주세요"
+
+
 class UpdateChecker:
     """원격 version.json을 읽어 UpdateDecision 으로 환원."""
 
@@ -3446,17 +3450,17 @@ class UpdateChecker:
                 return UpdateDecision(kind="error", message="업데이트 정보가 너무 큽니다")
             data = json.loads(raw.decode("utf-8"))
         except (urllib.error.URLError, OSError, ValueError) as exc:
-            log.info("update check skipped (offline or bad json)")
-            return UpdateDecision(kind="error", message=f"업데이트 정보를 받지 못했습니다: {exc}")
+            log.info("update check skipped (offline or bad json): %s", exc)
+            return UpdateDecision(kind="error", message=UPDATE_CHECK_FAILED)
         except Exception as exc:
             log.exception("update check unexpected error")
-            return UpdateDecision(kind="error", message=f"업데이트 확인 중 오류가 발생했습니다: {exc}")
+            return UpdateDecision(kind="error", message=UPDATE_CHECK_FAILED)
 
         try:
             return self._interpret(data)
         except (TypeError, ValueError, RuntimeError) as exc:
             log.warning("update metadata rejected", exc_info=True)
-            return UpdateDecision(kind="error", message=f"업데이트 정보 형식이 올바르지 않습니다: {exc}")
+            return UpdateDecision(kind="error", message=UPDATE_CHECK_FAILED)
 
     def _interpret(self, data: dict) -> UpdateDecision:
         """unsigned manifest는 새 버전 알림만 제어하며 실행 정책은 제어하지 않는다."""
@@ -6205,7 +6209,7 @@ class Api:
             return {"ok": False, "kind": "busy", "shown": False,
                     "error": "다른 업데이트 또는 종료 작업이 진행 중입니다"}
 
-        publisher_failed = ""
+        publisher_failed = False
         try:
             release = self._publisher.check()
             if release is not None:
@@ -6231,7 +6235,7 @@ class Api:
                         "version": release.version, "url": release_url,
                         "release_notes": notes, "suppressed": suppressed}
         except Exception as exc:
-            publisher_failed = str(exc)
+            publisher_failed = True
             log.exception("publisher update check failed; checking fallback notice")
 
         decision = self._updater.fetch_decision()
@@ -6253,7 +6257,7 @@ class Api:
                     "error": decision.message or "업데이트 정보를 확인하지 못했습니다"}
         if publisher_failed:
             return {"ok": False, "kind": "error", "shown": False,
-                    "error": f"업데이트 서버에 연결하지 못했습니다: {publisher_failed}"}
+                    "error": UPDATE_CHECK_FAILED}
         return {"ok": True, "kind": "uptodate", "shown": False,
                 "version": APP_VERSION}
 

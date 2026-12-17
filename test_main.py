@@ -2436,6 +2436,21 @@ def test_manual_update_check_reports_network_error_instead_of_uptodate(api, monk
     assert "받지 못했습니다" in result["error"]
 
 
+@pytest.mark.parametrize("fallback_fails", [True, False])
+def test_offline_update_check_shows_plain_words_and_logs_the_cause(api, monkeypatch, caplog, fallback_fails):
+    def offline(*args, **kwargs):
+        raise main.urllib.error.URLError("[Errno 11001] getaddrinfo failed")
+    monkeypatch.setattr(api._publisher, "check", offline)
+    monkeypatch.setattr(main.urllib.request, "urlopen", offline)
+    if not fallback_fails:
+        monkeypatch.setattr(api._updater, "fetch_decision", lambda: None)
+    with caplog.at_level("INFO"):
+        result = api._check_for_updates(manual=True)
+    assert result["ok"] is False
+    assert result["error"] == "인터넷 연결을 확인하고 다시 시도해 주세요"
+    assert "getaddrinfo failed" in caplog.text
+
+
 def test_automatic_update_loop_makes_no_network_check_when_disabled(api, monkeypatch):
     calls = []
     monkeypatch.setattr(api, "_check_for_updates", lambda manual=False: calls.append(manual) or {"ok": True})
