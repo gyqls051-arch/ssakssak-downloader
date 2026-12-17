@@ -15,6 +15,9 @@ ROOT=Path(__file__).resolve().parent
 REPO='gyqls051-arch/ssakssak-downloader'
 SOURCE_BRANCH='codex/family-freeware-hardening-20261023'
 VERSIONED_FILES=('main.py','version_info.txt','README.md','web/index.html','version.json')
+# 새 판은 초안에서 멈추고, 사람이 실행 번호(resume_run)를 넣어 돌릴 때만 공개한다.
+# 자동 공개로 바꾸려면 이 값만 True 로 바꾼다.
+AUTO_PUBLISH=False
 
 
 def api(url):
@@ -286,7 +289,7 @@ def sign():
     print('Signed tested candidate',version,source)
 
 
-def publish(draft_only=False):
+def publish(draft_only=False,approved=False):
     import publisher_update as trust
     blockers=release_gate.publication_failures()
     if blockers:raise RuntimeError('Release is blocked: '+'; '.join(blockers))
@@ -328,9 +331,12 @@ def publish(draft_only=False):
     for p in folder.iterdir():
         asset=next(a for a in remote['assets'] if a['name']==p.name)
         if asset.get('digest')!='sha256:'+hashlib.sha256(p.read_bytes()).hexdigest() or asset['size']!=p.stat().st_size: raise ValueError('Remote asset mismatch')
-    if draft_only:print('Draft ready, nothing published:',tag);return
+    if draft_only or not (approved or AUTO_PUBLISH):print('Draft ready, nothing published:',tag);return
     run('gh','api','-X','PATCH',f'repos/{REPO}/releases/{release_id}','-F','draft=false','-f','make_latest=true')
     update_channel(manifest,version)
+    # 워크플로의 refresh 작업은 이 값이 없으면 지금 채널의 서명을 갱신한다.
+    if os.environ.get('GITHUB_OUTPUT'):
+        with open(os.environ['GITHUB_OUTPUT'],'a') as out:out.write('published=true\n')
 
 
 def resume_publish(run_id):
@@ -342,7 +348,7 @@ def resume_publish(run_id):
     changed=subprocess.check_output(['git','diff','--name-only',manifest['payload']['source'],'HEAD'],text=True,cwd=ROOT).splitlines()
     allowed={'maintenance.py','test_maintenance.py','.github/workflows/maintenance.yml'}
     if set(changed)-allowed:raise ValueError('Application changed after validation; rebuild required')
-    publish()
+    publish(approved=True)
 
 
 def put_content(name,content,message):
@@ -362,7 +368,7 @@ def update_channel(manifest,version):
     data=json.loads(base64.b64decode(legacy['content']))
     data['latest_version']=version
     data['download_url']=f'https://github.com/{REPO}/releases/latest'
-    data['release_notes']='전자서명 기반 자동 업데이트 지원. 이 전환 버전은 한 번 직접 설치해 주세요.'
+    data['release_notes']="'지금 업데이트'를 눌러 주세요. 자동 설치가 안 되면 '브라우저로 받기'를 눌러 설치 파일을 받아 실행해 주세요."
     content=json.dumps(data,ensure_ascii=False,indent=2).encode('utf-8')
     request={'message':'chore: transition update notice '+version,'branch':'main','sha':legacy['sha'],
              'content':base64.b64encode(content).decode()}
