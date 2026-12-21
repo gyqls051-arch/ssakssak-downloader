@@ -128,6 +128,13 @@ def test_release_workflow_verifies_production_publisher_key_and_v2_channel():
     assert "SsakSsakKimchiDownloader-Setup\\.exe" in workflow
 
 
+def test_owner_release_workflow_prepares_pinned_runtime_before_build():
+    workflow = (g.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    before_build, build, _ = workflow.partition("\n        run: python build_unsigned.py\n")
+    assert build
+    assert "\n        run: python prepare_bundle.py --release-lock bundle-release-lock.json\n" in before_build
+
+
 def test_owner_release_workflow_has_build_attestation():
  workflow=(g.ROOT/".github/workflows/release.yml").read_text(encoding="utf-8")
  for fragment in ("id-token: write","attestations: write","actions/attest-build-provenance",
