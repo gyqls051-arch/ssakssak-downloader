@@ -1,0 +1,28 @@
+# 개발·소스 실행용 범위 제약
+# -----------------------------------------------------------------------------
+# 이 파일은 빠른 로컬 개발을 위한 것이며 상업 릴리스 입력으로 사용하지 않는다.
+# build.bat은 Windows/Python 3.13에서 검토한 전체 전이 의존성을 exact version과
+# SHA-256으로 고정한 requirements-release-win.lock만 --require-hashes로 설치한다.
+# lock을 갱신할 때는 라이선스·취약점·출처를 검토하고 THIRD-PARTY-NOTICES도 갱신한다.
+
+# yt-dlp: 개발 환경은 유튜브 변경을 따라갈 수 있도록 하한을 둔다. 릴리스에서는
+# 검토한 안정판을 requirements-release-win.lock에 정확히 고정한다.
+yt-dlp>=2026.8.18
+
+# bgutil PO Token 공급자. Python plugin과 prepare_bundle.py의 BGUTIL_VERSION을
+# 함께 검토·갱신해야 한다.
+bgutil-ytdlp-pot-provider>=1.3.1,<2
+
+# Windows WebView2 UI. pythonnet/clr_loader는 전이 의존성으로 포함된다.
+pywebview>=6.0
+
+# 미디어 메타데이터 처리. yt-dlp 네트워크는 urllib 단일 transport와
+# public-IP pinning을 사용하므로 curl_cffi는 제품 의존성에 포함하지 않는다.
+mutagen>=1.47
+
+# Playwright 브라우저 폴백은 안전한 request pinning 전까지 소스·배포본 모두
+# 비활성화되어 있다(ENABLE_PLAYWRIGHT = False). 배포 EXE에서도 명시적으로 제외한다.
+# playwright는 현재 제품 의존성에 포함하지 않는다.
+
+# 앱 내 공개키 기반 배포 전자서명 검증
+cryptography>=50.0.2,<51
