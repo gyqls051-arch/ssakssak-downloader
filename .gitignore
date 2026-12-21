@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# PyInstaller
+build/
+dist/
+*.spec
+!SsakSsakKimchiDownloader.spec
+
+# 자동 다운로드되는 외부 바이너리 (깃에 올리지 않음)
+ffmpeg.exe
+ffmpeg-tmp.zip
+
+# 로그
+*.log
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# build.bat(prepare_bundle.py) 이 생성하는 곁폴더 — 빌드 산출물이라 깃에 안 올린다.
+#   potprovider/ : 유튜브 PO Token 생성기 (고정 Node.js + bgutil 서버 + 플러그인)
+potprovider/
+
+# Release signing secrets and local release environments
+*.pfx
+*.p12
+*.pvk
+*.key
+.env
+.env.*
+!.env.example
+signing.env
+release-signing.env
+.venv-release/
+engine/
