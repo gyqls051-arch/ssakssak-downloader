@@ -3186,7 +3186,8 @@ class Downloader:
         if not self._tmpdir:
             raise RuntimeError("안전한 다운로드 작업 폴더가 준비되지 않았습니다")
         opts: dict = {
-            "outtmpl": "%(title)s.%(ext)s",
+            # 제목이 아주 길면 윈도우 경로 제한에 걸려 저장하지 못하므로 이름만 줄인다.
+            "outtmpl": "%(title).100s.%(ext)s",
             # 받기·합치기·후처리를 전부 이번 실행 전용 작업 폴더 안에서 끝낸다.
             # 저장 폴더에는 완성된 파일만 _harvest()가 transaction으로 publish한다.
             "paths": {"home": self._tmpdir, "temp": self._tmpdir},
