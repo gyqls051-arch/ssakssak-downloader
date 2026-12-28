@@ -4407,6 +4407,7 @@ def _reveal_in_explorer(path: Path) -> bool:
     if sys.platform != "win32":
         return False
     try:
+        import ctypes
         ole32 = ctypes.windll.ole32
         shell32 = ctypes.windll.shell32
         ole32.CoInitialize.argtypes = [ctypes.c_void_p]
