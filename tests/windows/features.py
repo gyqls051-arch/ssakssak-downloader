@@ -401,9 +401,11 @@ def lower_quality_is_reported(api):
 def missing_parts(api):
     (MEDIA / "gone.m3u8").write_text("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nno0.ts\n#EXTINF:1,\nno1.ts\n#EXT-X-ENDLIST\n",
                                      encoding="utf-8")
-    out = get(api, url("조각이 없는 영상@gone.m3u8"), Q[None])
-    text = out["item"].get("status_text", "")
-    check("missing parts end with a cause", out["status"] == "error" and text.strip() not in ("", "ERROR:"), brief(out))
+    (MEDIA / "gone.mpd").write_text((MEDIA / "wide.mpd").read_text("utf-8").replace("wide-", "none-"), encoding="utf-8")
+    for name in ("gone.m3u8", "gone.mpd"):
+        out = get(api, url(f"조각이 없는 영상@{name}"), Q[None])
+        text = out["item"].get("status_text", "")
+        check(f"missing parts end with a cause ({name})", out["status"] == "error" and text.strip() not in ("", "ERROR:"), brief(out))
 
 
 @test
@@ -527,15 +529,15 @@ def other_quality_after_failure(api):
 
 @test
 def cancel(api):
-    kept = set(os.listdir(SAVE))
+    kept, before = set(os.listdir(SAVE)), leftovers()
     jid, _, _ = begin(api, url("slow/취소할 영상@big.mp4"), Q[None])
     time.sleep(1.5)
     sent = [code for _, code in api._window.calls if "dlProgress" in code and jid in code]
     began = time.monotonic()
     api.cancel_download()
     state = finish(api, jid, timeout=30)[0]
-    check("cancel while receiving", state == "cancelled" and set(os.listdir(SAVE)) == kept and not leftovers(),
-          f"{state} {time.monotonic() - began:.1f}s progress={sent[-1:]} left={leftovers()}")
+    check("cancel while receiving", state == "cancelled" and set(os.listdir(SAVE)) == kept and leftovers() == before,
+          f"{state} {time.monotonic() - began:.1f}s progress={sent[-1:]} left={set(leftovers()) - set(before)}")
     out = get(api, url("취소할 영상@big.mp4"), Q[None])
     check("the same link works after a cancel", bool(out["files"]) and look(out["files"][0])["seconds"] == 12.0
           or bool(out["files"]) and abs(look(out["files"][0])["seconds"] - 12) < 0.2, brief(out))
@@ -548,6 +550,7 @@ def ffmpeg_running() -> int:
 
 @test
 def cancel_long_conversion(api):
+    before = leftovers()
     jid, _, started = begin(api, url("긴 음원@long.flac"), Q[-1])
     end = time.monotonic() + 60
     while not ffmpeg_running() and time.monotonic() < end and status(api, jid) in main.HISTORY_ACTIVE_STATUSES:
@@ -558,7 +561,7 @@ def cancel_long_conversion(api):
     state = finish(api, jid, timeout=240)[0]
     took = time.monotonic() - began
     check("cancel during a long MP3 conversion is quick", seen > 0 and state == "cancelled" and took < 5
-          and not ffmpeg_running() and not leftovers(), f"{state} {took:.1f}s ffmpeg before={seen} after={ffmpeg_running()} left={leftovers()}")
+          and not ffmpeg_running() and leftovers() == before, f"{state} {took:.1f}s ffmpeg before={seen} after={ffmpeg_running()} left={set(leftovers()) - set(before)}")
 
 
 @test
@@ -649,27 +652,41 @@ def file_on_unreachable_drive(api):
         check("window data loads with files on unreachable drives", False, repr(e))
 
 
+def diskpart(*lines: str) -> None:
+    script = ROOT / "disk.txt"
+    script.write_text("\n".join(lines) + "\n", encoding="ascii")
+    done = subprocess.run(["diskpart", "/s", str(script)], capture_output=True, timeout=120)
+    if done.returncode:
+        raise RuntimeError(done.stdout.decode("ascii", "replace")[-400:])
+
+
 @test
 def drive_disappears(api):
-    real = ROOT / "usb"
-    real.mkdir()
-    subprocess.run(["subst", "U:", str(real)], check=True)
-    feed("usb.xml", "이동식 드라이브", [("하나", "a1@v360.mp4"), ("둘", "slow/a2@small.mp4")])
+    """A virtual disk is attached as U: and detached while the second item of a playlist is arriving."""
+    disk = f'select vdisk file="{ROOT / "usb.vhd"}"'
+    diskpart(f'create vdisk file="{ROOT / "usb.vhd"}" maximum=300 type=expandable', disk, "attach vdisk",
+             "create partition primary", "format fs=ntfs quick", "assign letter=U")
+    feed("usb.xml", "이동식 드라이브", [("하나", "a1@v360.mp4"), ("둘", "slow/a2@small.mp4"), ("셋", "a3@v360.mp4")])
     api._cfg["save_dir"] = "U:\\받기"
     try:
         jid, _, started = begin(api, url("usb.xml"), Q[None], playlist=True)
         end = time.monotonic() + 30
         while not api._job_files.get(jid) and time.monotonic() < end:
             time.sleep(0.05)
-        time.sleep(1)
-        subprocess.run(["subst", "U:", "/d"], check=True)
-        print("   first item was saved before the drive went:", bool(api._job_files.get(jid)))
-        state = finish(api, jid, timeout=60)[0]
-        check("drive removed during a playlist ends with a message", state in ("done", "error")
-              and jid not in api._active, f"{state} {brief({'item': api._history_items[jid], 'status': state, 'found': {}, 'files': []})} {started}")
+        first = os.path.isfile("U:\\받기\\하나.mp4")
+        time.sleep(2)
+        diskpart(disk, "detach vdisk")
+        began, gone = time.monotonic(), not os.path.exists("U:\\")
+        state = finish(api, jid, timeout=90)[0]
+        item = api._history_items[jid]
+        check("drive removed during a playlist ends with a message", first and gone and jid not in api._active
+              and state in ("done", "error") and bool(item["status_text"]),
+              f"first saved={first} drive gone={gone} {time.monotonic() - began:.0f}s {state} "
+              f"{item['status_text']} ({item['error_kind']}) {started}")
     finally:
         api._cfg["save_dir"] = str(SAVE)
-        subprocess.run(["subst", "U:", "/d"], capture_output=True)
+        with contextlib.suppress(Exception):
+            diskpart(disk, "detach vdisk")
 
 
 @test
