@@ -4308,6 +4308,7 @@ class DownloadHistory:
         data = self.store.load()
         raw_items = data.get("items")
         if not isinstance(raw_items, list):
+            self.store.unread = True         # 덮어쓰기 전에 보관한다
             return {}, []
         self.needs_rewrite = False
         items: dict[str, dict] = {}

@@ -3952,3 +3952,12 @@ def test_unknown_saved_choices_fall_back_to_the_defaults(api, quality, fmt):
     api._cfg.update(quality=init["qualities"][-1], format=init["formats"][-1])
     kept = api.get_init()
     assert (kept["quality"], kept["format"]) == (init["qualities"][-1], init["formats"][-1])
+
+
+def test_a_history_without_a_usable_list_is_kept_before_it_is_replaced(tmp_path):
+    path = tmp_path / "history.json"
+    path.write_text('{"items": {"0": "영상"}}', encoding="utf-8")
+    history = main.DownloadHistory(path, tmp_path / "thumbs")
+    assert history.load() == ({}, [])
+    assert history.save({}, []) is True
+    assert (tmp_path / "history.json.bak").read_text(encoding="utf-8") == '{"items": {"0": "영상"}}'
