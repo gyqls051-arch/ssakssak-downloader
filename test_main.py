@@ -4032,6 +4032,19 @@ def test_no_partial_file_is_mistaken_for_a_title(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["a.f137.mp4.part", "clip.mp4", "clip.part one.mp4"]
 
 
+def test_a_partial_file_whose_title_looks_like_a_fragment_is_dropped(tmp_path):
+    """'Lap.f1 race' 는 제목이고, 합치지 않는 18번 포맷의 'Quali.f1' 도 제목이다. 이어받으면 두 화질이 섞인다."""
+    names = ["Lap.f1 race.mp4.part", "Quali.f1.mp4.part", "Quali.f1.f18.mp4.part", "a.fhls-1080_drc.mp4.part"]
+    dl = _dl()
+    dl._tmpdir = str(tmp_path)
+    for name in names:
+        (tmp_path / name).write_bytes(b"x")
+    dl._progress_hook({"status": "downloading", "filename": str(tmp_path / "Quali.f1.mp4"),
+                       "info_dict": {"format_id": "18", "_filename": str(tmp_path / "Quali.f1.mp4")}})
+    dl._drop_partials()
+    assert sorted(p.name for p in tmp_path.iterdir()) == names[2:]
+
+
 def test_cancelling_reaches_a_download_that_is_still_reading_the_page(monkeypatch, tmp_path):
     """받기 전 주소·재생목록을 읽는 동안에는 진행 알림이 없어, 네트워크 요청이 취소 신호를 봐야 한다."""
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))

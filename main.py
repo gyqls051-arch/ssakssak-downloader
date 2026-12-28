@@ -1101,7 +1101,8 @@ def _is_reparse_point(path: Path) -> bool:
 # 저장 폴더로 옮기지 못한 완성본의 이름을 작업 폴더 안에 적어 두는 파일.
 RECOVERY_LIST = "recovered.json"
 # yt-dlp 가 합치기 전의 조각에 붙이는 이름(.f137 · .fhls-1080). '.final' 같은 제목은 조각이 아니다.
-_FRAGMENT_RE = re.compile(r"(?i)\.f(\d|hls|dash|https?|mpd|m3u8|rtmp)[^.]*$")
+# 포맷 이름에는 빈칸이 없으므로 'Lap.f1 race' 도 제목이다.
+_FRAGMENT_RE = re.compile(r"(?i)\.f(\d|hls|dash|https?|mpd|m3u8|rtmp)[^.\s]*$")
 
 # yt-dlp 가 받는 중에 쓰는 이름(clip.mp4.part · clip.mp4.part-Frag3 · clip.mp4.ytdl).
 _PARTIAL_RE = re.compile(r"(?i)\.(part(-Frag\d+(\.part)?)?|ytdl)$")
@@ -2322,6 +2323,7 @@ class Downloader:
         self._immediate_published: dict[str, tuple[Path, Path]] = {}
         self._immediate_pairs: list[tuple[Path, Path]] = []
         self._fragments: set[str] = set()        # 합치기 전의 영상·소리 조각. 재시도 뒤에 남아도 내보내지 않는다
+        self._whole: set[str] = set()            # 합치지 않는 파일. 제목이 조각처럼 끝날 수 있다
         self._immediate_source_stats: dict[str, tuple[int, int, int, int]] = {}
         self._unpublished: set[str] = set()      # 완성했지만 아직 저장 확정하지 못한 항목
         self._converted: dict[str, Path] = {}    # 다른 형식에서 MP4 로 바꾼 (원본 경로 → 새 파일)
@@ -2368,8 +2370,9 @@ class Downloader:
         info = d.get("info_dict") or {}
         name, format_id = d.get("filename"), info.get("format_id")
         # _filename 은 완성본의 이름이다. 제목이 'Quali.f1' 이면 완성본도 조각처럼 끝난다.
-        if (name and format_id and Path(name).stem.endswith(f".f{format_id}")
-                and Path(name).stem != Path(info.get("_filename") or "").stem):
+        if name and Path(name).stem == Path(info.get("_filename") or "").stem:
+            self._whole.add(self._path_key(Path(name)))
+        elif name and format_id and Path(name).stem.endswith(f".f{format_id}"):
             self._fragments.add(self._path_key(Path(name)))
         self._on_progress(d)
 
@@ -3028,7 +3031,8 @@ class Downloader:
         두 화질이 섞인 파일이 된다. 이름에 포맷이 적힌 조각(.f137)은 섞이지 않으므로 이어받게 둔다."""
         for path in Path(self._tmpdir).iterdir():
             partial = _PARTIAL_RE.search(path.name)
-            if partial and not _FRAGMENT_RE.search(Path(path.name[:partial.start()]).stem):
+            target = path.with_name(path.name[:partial.start()]) if partial else path
+            if partial and (self._path_key(target) in self._whole or not _FRAGMENT_RE.search(target.stem)):
                 with contextlib.suppress(OSError):
                     path.unlink()
 
