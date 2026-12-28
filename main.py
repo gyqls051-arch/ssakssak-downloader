@@ -2555,8 +2555,9 @@ class Downloader:
         if self._on_item_done is not None:
             try:
                 w, h = info.get("width"), info.get("height")
+                known = self._dims_by_name.pop(src.name, None)      # 다음 항목이 같은 이름을 다시 쓸 수 있다
                 dims = ((w, h) if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0
-                        else (self._dims_by_name.get(src.name) or self._last_dims))
+                        else (known or self._last_dims))
                 self._on_item_done("", str(dest), dims)
             except Exception:
                 log.exception("playlist item completion callback failed: %s", dest)
@@ -2837,6 +2838,24 @@ class Downloader:
         m = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", res.stderr or "")
         return int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]) if m else 0.0
 
+    @staticmethod
+    def _picture_size(ffmpeg_exe: Path, media: Path) -> tuple[int, int] | None:
+        """본 영상(표지 제외)의 가로·세로. 모르면 None."""
+        try:
+            res = subprocess.run(
+                [str(ffmpeg_exe), "-hide_banner", "-i", str(media)],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=20, check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        for line in (res.stderr or "").splitlines():
+            if "Stream #" in line and ": Video:" in line and "(attached pic)" not in line:
+                m = re.search(r", ([1-9]\d{1,4})x([1-9]\d{1,4})\b", line)
+                return (int(m[1]), int(m[2])) if m else None
+        return None
+
     def _replace_with_mp4(self, media: Path, converted: Path) -> None:
         """다른 형식의 원본을 변환한 MP4 로 바꾼다. 원본은 새 파일이 자리 잡은 뒤에 지운다."""
         target = self._free_path(str(media.parent), media.stem + ".mp4")
@@ -3010,9 +3029,22 @@ class Downloader:
             self._drop_failed_items()
         before = self.compat_failed, self.damaged
         self._ensure_mp4_compatible(cfg)
+        self._measure_unknown_sizes(cfg)
         self._note_damage(cfg, self._ydl)
         self.compat_failed |= before[0]
         self.damaged |= before[1]
+
+    def _measure_unknown_sizes(self, cfg: DownloadConfig) -> None:
+        """사이트가 해상도를 알려 주지 않은 영상은 받은 파일에서 읽는다. 고른 화질보다 낮으면 알려야 한다."""
+        ffmpeg_exe = Path(cfg.ffmpeg_dir or "") / ("ffmpeg.exe" if sys.platform == "win32" else "ffmpeg")
+        if cfg.is_audio_only or not cfg.ffmpeg_dir or not self._tmpdir or not ffmpeg_exe.is_file():
+            return
+        for path in Path(self._tmpdir).iterdir():
+            if (path.suffix.lower() in VIDEO_EXTENSIONS and path.name not in self._dims_by_name
+                    and self._path_key(path) not in self._fragments and path.is_file()):
+                size = self._picture_size(ffmpeg_exe, path)
+                if size:
+                    self._dims_by_name[path.name] = size
 
     def _note_damage(self, cfg: DownloadConfig, ydl) -> None:
         """받은 직후에 본 손상과, 고쳐지지 않고 남은 시간 단위 0 을 damaged 로 알린다."""
