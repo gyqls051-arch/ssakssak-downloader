@@ -4003,3 +4003,28 @@ def test_no_partial_file_is_mistaken_for_a_title(tmp_path):
     dl._tmpdir = str(tmp_path)
     dl._drop_partials()
     assert sorted(p.name for p in tmp_path.iterdir()) == ["a.f137.mp4.part", "clip.mp4", "clip.part one.mp4"]
+
+
+def test_cancelling_reaches_a_download_that_is_still_reading_the_page(monkeypatch, tmp_path):
+    """받기 전 주소·재생목록을 읽는 동안에는 진행 알림이 없어, 네트워크 요청이 취소 신호를 봐야 한다."""
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    reading, done = [], []
+
+    class Reading(_OneFileYDL):
+        def download(self, urls):
+            reading.append(self)
+            for _ in range(250):                                # 재생목록의 다음 쪽들
+                if main._is_set(getattr(self, "_ssak_cancel", None)):
+                    raise main.yt_dlp.utils.DownloadCancelled()
+                main.time.sleep(0.02)
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", Reading)
+    monkeypatch.setattr(Downloader, "_try_stage2", lambda self, c, b: False)
+    dl = Downloader(on_progress=lambda d: None, on_done=lambda ok, e: done.append((ok, e)))
+    thread = threading.Thread(target=dl.run, args=(_cfg(url="https://s.com/v", out_dir=str(tmp_path / "out")),))
+    thread.start()
+    _wait(lambda: reading)
+    dl.cancel()
+    thread.join(2)
+    ended = not thread.is_alive()
+    thread.join(10)
+    assert ended and done == [(False, DOWNLOAD_CANCELLED)]

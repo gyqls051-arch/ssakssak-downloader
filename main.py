@@ -3152,7 +3152,7 @@ class Downloader:
                     "ignoreerrors": "only_download",      # True 면 변환 실패까지 삼켜 완료로 본다
                     "logger": log_capture,
                 }
-                with _guarded_youtube_dl(attempt_opts) as ydl:
+                with _guarded_youtube_dl(attempt_opts, self._cancel_event) as ydl:
                     total, success, failed = self._extract_with_item_errors(
                         ydl, cfg, log_capture)
                 self._finish_files(cfg)
@@ -3417,7 +3417,7 @@ class Downloader:
         opts = {**base, "format": "best", "http_headers": self._headers_for(cfg.url)}
         try:
             manifest_url = validate_public_http_url(manifest_url)
-            with _guarded_youtube_dl(opts) as ydl:
+            with _guarded_youtube_dl(opts, self._cancel_event) as ydl:
                 self._ydl = ydl
                 ydl.download([manifest_url])
             return True
