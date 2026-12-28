@@ -3837,3 +3837,16 @@ def test_a_drive_removed_during_a_playlist_ends_the_job_with_an_error(api, monke
     _wait(lambda: not api._active)
     assert api._history_items[job]["status"] == "error"
     assert [args[0] for name, args in api._window.calls if name == "dlError"] == [job]
+
+
+@pytest.mark.parametrize("ext", ["m4v", "flv", "3gp", "wmv"])
+def test_less_common_video_files_are_saved_too(monkeypatch, tmp_path, ext):
+    """직접 링크나 오래된 사이트가 주는 형식. 다 받아 놓고 '받을 항목이 없다'고 버리지 않는다."""
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", type("OldSite", (_OneFileYDL,), {"name": f"영상.{ext}"}))
+    monkeypatch.setattr(Downloader, "_try_stage2", lambda self, c, b: False)
+    done = []
+    dl = Downloader(on_progress=lambda d: None, on_done=lambda ok, e: done.append(ok))
+    dl.run(_cfg(url="https://s.com/v", out_dir=str(tmp_path / "out")))
+    assert done == [True]
+    assert [p.name for p in (tmp_path / "out").iterdir() if p.is_file()] == [f"영상.{ext}"]

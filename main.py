@@ -232,9 +232,14 @@ COOKIE_BROWSERS = frozenset({
 MEDIA_EXTENSIONS = frozenset({
     ".mp4", ".mkv", ".webm", ".mp3", ".m4a", ".opus", ".ogg",
     ".flac", ".wav", ".aac", ".mov", ".avi", ".ts", ".m2ts",
+    ".m4v", ".flv", ".f4v", ".3gp", ".3g2", ".wmv", ".mpg", ".mpeg", ".ogv",
+    ".mka", ".m4b", ".oga", ".wma",
 })
 
-VIDEO_EXTENSIONS = frozenset({".mp4", ".mkv", ".webm", ".mov", ".avi", ".ts", ".m2ts"})
+VIDEO_EXTENSIONS = frozenset({
+    ".mp4", ".mkv", ".webm", ".mov", ".avi", ".ts", ".m2ts",
+    ".m4v", ".flv", ".f4v", ".3gp", ".3g2", ".wmv", ".mpg", ".mpeg", ".ogv",
+})
 
 # 다운로드 목록 영속화. config.json 과 분리해 두어 목록이 커져도 앱 설정 읽기가
 # 느려지지 않게 한다. URL 은 재시도에 필요한 값만 남기고 토큰·쿠키성 매개변수는
