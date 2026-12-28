@@ -3762,6 +3762,19 @@ def test_a_soundless_fragment_left_before_a_retry_is_not_saved(tmp_path):
     assert sorted(main.Path(p).name for p in dl._harvest(str(out))) == ["랩.f1.mp4", "영상.mp4"]
 
 
+def test_a_title_that_ends_like_the_chosen_format_is_saved(tmp_path):
+    """합치지 않는 1번 포맷의 'Quali.f1.mp4' 는 완성본이고, 합치기 전의 'Quali.f1.f1.mp4' 는 조각이다."""
+    work, out = tmp_path / "work", tmp_path / "out"
+    work.mkdir(), out.mkdir()
+    dl = _dl()
+    dl._tmpdir = str(work)
+    for name in ("Quali.f1.mp4", "Quali.f1.f1.mp4"):
+        (work / name).write_bytes(b"x")
+        dl._progress_hook({"status": "finished", "filename": str(work / name),
+                           "info_dict": {"format_id": "1", "_filename": str(work / "Quali.f1.mp4")}})
+    assert [main.Path(p).name for p in dl._harvest(str(out))] == ["Quali.f1.mp4"]
+
+
 @pytest.mark.parametrize("err, kind", [
     ("This video is no longer available because the YouTube account associated with this video has been terminated.",
      "unavailable"),
@@ -4097,3 +4110,22 @@ def test_a_wide_or_tall_film_of_the_chosen_quality_is_not_marked_lower(api, monk
     _start(api, 1)
     _wait(lambda: not api._active)
     assert [args[1]["warn"] for name, args in api._window.calls if name == "dlDone"] == [lower]
+
+
+def _engine_reads(monkeypatch, result):
+    """진짜 yt-dlp 가 페이지 대신 이 결과를 읽은 것으로 하고 받게 한다."""
+    if not hasattr(main.yt_dlp.YoutubeDL, "process_ie_result"):
+        pytest.skip("실제 yt-dlp 가 필요합니다")
+    page = {"extractor": "t", "extractor_key": "T", "webpage_url": "https://example.com/v"}
+    monkeypatch.setattr(main.yt_dlp.YoutubeDL, "extract_info", lambda self, url, download=True, **kw:
+                        self.process_ie_result({**page, **result(page)}, download=download))
+
+
+def test_real_ytdlp_saves_a_title_that_ends_like_the_chosen_format(monkeypatch, local_site, tmp_path):
+    files, base = local_site
+    files["/v.mp4"] = _mp4(), "video/mp4"
+    _engine_reads(monkeypatch, lambda page: {"id": "v", "title": "Quali.f1", "formats": [
+        {"format_id": "1", "url": base + "/v.mp4", "ext": "mp4", "vcodec": "h264", "acodec": "aac"}]})
+    _, done = _run("https://example.com/v", tmp_path / "out")
+    assert done == [(True, None)]
+    assert [p.name for p in (tmp_path / "out").iterdir()] == ["Quali.f1.mp4"]

@@ -2365,8 +2365,11 @@ class Downloader:
         던져 다운로드를 즉시 멈추고, 아니면 앱 콜백으로 위임한다."""
         if self._cancel_event.is_set():
             raise yt_dlp.utils.DownloadCancelled()
-        name, format_id = d.get("filename"), (d.get("info_dict") or {}).get("format_id")
-        if name and format_id and Path(name).stem.endswith(f".f{format_id}"):
+        info = d.get("info_dict") or {}
+        name, format_id = d.get("filename"), info.get("format_id")
+        # _filename 은 완성본의 이름이다. 제목이 'Quali.f1' 이면 완성본도 조각처럼 끝난다.
+        if (name and format_id and Path(name).stem.endswith(f".f{format_id}")
+                and Path(name).stem != Path(info.get("_filename") or "").stem):
             self._fragments.add(self._path_key(Path(name)))
         self._on_progress(d)
 
