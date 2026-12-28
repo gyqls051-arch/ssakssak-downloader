@@ -4142,3 +4142,65 @@ def test_real_ytdlp_saves_a_title_that_ends_like_the_chosen_format(monkeypatch, 
     _, done = _run("https://example.com/v", tmp_path / "out")
     assert done == [(True, None)]
     assert [p.name for p in (tmp_path / "out").iterdir()] == ["Quali.f1.mp4"]
+
+
+def test_playlist_items_whose_long_titles_start_alike_do_not_share_a_work_file(tmp_path):
+    if not hasattr(main.yt_dlp, "__path__"):
+        pytest.skip("실제 yt-dlp 가 필요합니다")
+    work, out, long = tmp_path / "work", tmp_path / "out", "k" * 100
+    work.mkdir()
+    dl = _dl()
+    dl._tmpdir, dl._out_dir = str(work), str(out)
+    base = dl._base_opts(_cfg(url="https://s.com/l", out_dir=str(out)))
+    items = [{"id": vid, "title": f"{long} lesson {n}", "ext": "mp4", "playlist_index": n}
+             for n, vid in ((1, "a"), (2, "b"), (3, "b"))]                  # 같은 id 를 쓰는 목록도 있다
+    with main._guarded_youtube_dl({key: base[key] for key in ("outtmpl", "paths", "quiet", "no_warnings")}) as ydl:
+        paths = [main.Path(ydl.prepare_filename(item)) for item in items]
+        assert paths[0] == main.Path(ydl.prepare_filename(items[0], "temp"))       # 다시 시도하면 이어받는다
+        assert main.Path(ydl.prepare_filename({**items[0], "playlist_index": None})).name == long + ".mp4"
+    assert len(set(paths)) == 3
+    for path, item in zip(paths, items):
+        path.write_bytes(item["title"].encode())
+        assert dl._final_path(str(path)) == str(out / f"{long}.mp4")
+        dl._playlist_item_complete({**item, "filepath": str(path)}, _cfg(out_dir=str(out)))
+    assert {p.name: p.read_bytes()[-1:] for p in out.iterdir()} == {
+        f"{long}.mp4": b"1", f"{long} (2).mp4": b"2", f"{long} (3).mp4": b"3"}
+
+
+def test_real_ytdlp_does_not_continue_the_previous_item_of_a_playlist(monkeypatch, local_site, tmp_path):
+    """앞 항목이 받다가 끊겨 '.part' 가 남아도, 이름이 같은 다음 항목은 처음부터 받는다."""
+    first, second = b"1" * 200_000, _mp4()
+    asked = []
+
+    class Cutting(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+
+        def do_GET(self):
+            asked.append((self.path, self.headers.get("Range")))
+            start = int(re.search(r"\d+", self.headers.get("Range") or "0")[0])
+            if self.path == "/1.mp4" and len([p for p, _ in asked if p == "/1.mp4"]) > 1:
+                return self.send_error(404)
+            body = first if self.path == "/1.mp4" else second
+            self.send_response(206 if self.headers.get("Range") else 200)
+            self.send_header("Content-Type", "video/mp4")
+            if self.headers.get("Range"):
+                self.send_header("Content-Range", f"bytes {start}-{len(body) - 1}/{len(body)}")
+            self.send_header("Content-Length", str(len(body) - start))
+            self.end_headers()
+            self.wfile.write(body[start:start + (100 if self.path == "/1.mp4" else len(body))])
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Cutting)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    _engine_reads(monkeypatch, lambda page: {"_type": "playlist", "id": "l", "title": "l", "entries": [
+        {**page, "id": f"v{n}", "title": "k" * 100 + f" lesson {n}", "formats": [
+            {"format_id": "1", "url": f"{base}/{n}.mp4", "ext": "mp4", "vcodec": "h264", "acodec": "aac"}]}
+        for n in (1, 2)]})
+    try:
+        _, done = _run("https://example.com/l", tmp_path / "out", download_playlist=True)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert done == [(True, "2개 중 1개 저장, 1개 실패")]
+    assert asked[0][0] == "/1.mp4" and asked[-1] in (("/2.mp4", None), ("/2.mp4", "bytes=0-"))
+    assert {p.name: p.read_bytes() for p in (tmp_path / "out").iterdir()} == {"k" * 100 + ".mp4": second}
