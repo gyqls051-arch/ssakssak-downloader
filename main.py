@@ -1847,8 +1847,9 @@ def friendly_error(err: str) -> str:
         return "브라우저 쿠키를 읽지 못했습니다 — 브라우저를 닫고 다시 시도해 주세요."
     if "sign in" in e or "login" in e:
         return "로그인이 필요한 영상입니다."
-    lines = [ln.strip() for ln in err.splitlines() if ln.strip()]
-    return (lines[0] if lines else err)[:200]
+    # 조각을 받지 못한 오류는 'ERROR: \r[download] Got error: …' 라 첫 줄에 내용이 없다.
+    lines = [ln.strip() for ln in err.splitlines() if ln.strip() not in ("", "ERROR:")]
+    return (lines[0] if lines else "다운로드에 실패했습니다.")[:200]
 
 
 # ============================================================
