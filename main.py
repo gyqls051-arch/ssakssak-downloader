@@ -5662,6 +5662,9 @@ class Api:
             decision = self._pending_update
         if decision is None or not decision.latest_version:
             return {"ok": False, "error": "업데이트 정보를 찾지 못했습니다"}
+        if self._update.state == "ready":       # 이미 받아 두었으면 다시 받지 않고 설치 단계로 돌아간다
+            self._js_call("appUpdate", "ready", 100, "", False)
+            return {"ok": True}
         reason = self._update.start(decision.latest_version)
         if reason:
             return {"ok": False, "error": reason}
