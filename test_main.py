@@ -751,6 +751,13 @@ def test_friendly_error_explains_real_cause():
     assert main.friendly_error("진짜 원인\n  -> 경로 조각") == "진짜 원인"
 
 
+def test_friendly_error_never_shows_a_bare_error_label():
+    """영상 조각을 받지 못한 오류는 'ERROR: ' 바로 뒤에서 줄이 바뀐다."""
+    raw = "ERROR: \r[download] Got error: HTTP Error 404: Not Found. Giving up after 10 retries"
+    assert main.friendly_error(raw).startswith("[download] Got error: HTTP Error 404")
+    assert main.friendly_error("ERROR: ") == "다운로드에 실패했습니다."
+
+
 # --------------- 작업 폴더 → 저장 폴더 옮기기 (_harvest) ---------------
 
 def test_free_path_uniquifies(tmp_path):
