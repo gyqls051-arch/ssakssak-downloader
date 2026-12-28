@@ -211,6 +211,14 @@ QUALITY_TABLE: list[tuple[str, int | None]] = [
     ("음성만 (MP3)",    -1),
 ]
 
+
+def below_quality(size: tuple[int, int], target: int) -> bool:
+    """저장된 크기가 고른 화질보다 낮은지. 1080p 급 영화는 1920×800 처럼 짧은 변만 작으므로 긴 변도 본다.
+    화질 목록에 없는 기준은 사이트가 알려 준 실제 짧은 변이라 그대로 견준다."""
+    return min(size) < target and (target not in dict(QUALITY_TABLE).values()
+                                   or max(size) < target * 16 // 9)
+
+
 # 출력 포맷 라벨 → 컨테이너
 FORMAT_TABLE: list[tuple[str, str]] = [
     ("MP4 (호환성 우선)",    "mp4"),
@@ -6082,7 +6090,7 @@ class Api:
                 dims_list = list(self._job_dims.get(jid) or [])
                 dims = dims_list[0] if dims_list else None
                 warn = any(
-                    isinstance(target, int) and target > 0 and min(pair) < target
+                    isinstance(target, int) and target > 0 and below_quality(pair, target)
                     for pair in dims_list
                 )
                 size_bytes = 0

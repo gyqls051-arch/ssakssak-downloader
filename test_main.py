@@ -4078,3 +4078,22 @@ def test_a_size_the_site_did_not_tell_is_read_from_the_saved_file(monkeypatch, t
 def test_picture_size_ignores_the_cover(monkeypatch, tmp_path, text, size):
     monkeypatch.setattr(main.subprocess, "run", lambda *a, **k: main.subprocess.CompletedProcess(a, 1, "", text))
     assert Downloader._picture_size(tmp_path / "ffmpeg.exe", tmp_path / "a.mp4") == size
+
+
+@pytest.mark.parametrize("size, target, lower", [
+    ((1920, 800), 1080, False), ((800, 1920), 1080, False), ((1440, 1080), 1080, False), ((854, 356), 480, False),
+    ((1280, 720), 1080, True), ((1280, 534), 1080, True), ((640, 360), 1080, True),
+    ((1920, 800), 800, False), ((1440, 600), 800, True),        # 사이트가 알려 준 최고 화질이 1920×800
+])
+def test_a_wide_or_tall_film_of_the_chosen_quality_is_not_marked_lower(api, monkeypatch, size, target, lower):
+    def run(self, cfg):
+        path = main.Path(cfg.out_dir) / "v1.mp4"
+        path.write_bytes(b"video")
+        self._expected_height = target
+        self._on_item_done("", str(path), size)
+        self._on_done(True, None)
+
+    monkeypatch.setattr(Downloader, "run", run)
+    _start(api, 1)
+    _wait(lambda: not api._active)
+    assert [args[1]["warn"] for name, args in api._window.calls if name == "dlDone"] == [lower]
