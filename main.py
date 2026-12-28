@@ -2262,6 +2262,7 @@ class Downloader:
         # 중복 콜백 판별용 최신 경로 맵과 실제 publish 순서 목록을 분리한다.
         self._immediate_published: dict[str, tuple[Path, Path]] = {}
         self._immediate_pairs: list[tuple[Path, Path]] = []
+        self._fragments: set[str] = set()        # 합치기 전의 영상·소리 조각. 재시도 뒤에 남아도 내보내지 않는다
         self._immediate_source_stats: dict[str, tuple[int, int, int, int]] = {}
         self._unpublished: set[str] = set()      # 완성했지만 아직 저장 확정하지 못한 항목
         self._converted: dict[str, Path] = {}    # 다른 형식에서 MP4 로 바꾼 (원본 경로 → 새 파일)
@@ -2301,6 +2302,9 @@ class Downloader:
         던져 다운로드를 즉시 멈추고, 아니면 앱 콜백으로 위임한다."""
         if self._cancel_event.is_set():
             raise yt_dlp.utils.DownloadCancelled()
+        name, format_id = d.get("filename"), (d.get("info_dict") or {}).get("format_id")
+        if name and format_id and Path(name).stem.endswith(f".f{format_id}"):
+            self._fragments.add(self._path_key(Path(name)))
         self._on_progress(d)
 
     def _postprocessor_hook(self, d: dict) -> None:
@@ -2568,6 +2572,7 @@ class Downloader:
                 and not p.stem.lower().endswith(".temp")
                 and ".part-" not in p.name.lower()
                 and self._path_key(p) not in self._immediate_published
+                and self._path_key(p) not in self._fragments
                 and (only is None or p in only)
             )
             Path(out_dir).mkdir(parents=True, exist_ok=True)
@@ -2816,6 +2821,7 @@ class Downloader:
             and p.resolve(strict=True).parent == work_root
             and p.suffix.lower() in VIDEO_EXTENSIONS
             and self._path_key(p) not in self._immediate_published
+            and self._path_key(p) not in self._fragments
             and not p.name.lower().endswith((".part", ".ytdl"))
             and not p.stem.lower().endswith(".temp")
             and ".part-" not in p.name.lower()
