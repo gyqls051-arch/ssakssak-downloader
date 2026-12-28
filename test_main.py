@@ -3941,3 +3941,14 @@ def test_ytdlp_uses_the_usable_file_name(tmp_path):
             info = {"id": "1", "title": title, "ext": "mp4"}
             assert os.path.basename(ydl.prepare_filename(info)) == name
             assert os.path.basename(ydl.prepare_filename(info, "temp")) == name
+
+
+@pytest.mark.parametrize("quality, fmt", [(5, ["MP4"]), ("999p", "WEBM"), (None, None)])
+def test_unknown_saved_choices_fall_back_to_the_defaults(api, quality, fmt):
+    """화면은 이 값을 글자로 다루고 그대로 다운로드에 쓴다. 모르는 값이면 화면이 멈추거나 매번 거절된다."""
+    api._cfg.update(quality=quality, format=fmt)
+    init = api.get_init()
+    assert (init["quality"], init["format"]) == ("1080p (FHD)", FORMAT_TABLE[0][0])
+    api._cfg.update(quality=init["qualities"][-1], format=init["formats"][-1])
+    kept = api.get_init()
+    assert (kept["quality"], kept["format"]) == (init["qualities"][-1], init["formats"][-1])

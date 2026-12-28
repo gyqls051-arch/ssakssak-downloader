@@ -5234,6 +5234,7 @@ class Api:
                        for job_id in self._history_order
                        if job_id in self._history_items]
             update_prefs = self._update_alert_prefs()
+        quality, fmt = cfg.get("quality"), cfg.get("format")      # 깨졌거나 예전 판의 값이면 기본값으로 돌아간다
         return {
             "app_title": APP_TITLE,
             "maximized": self._maxed,
@@ -5243,8 +5244,8 @@ class Api:
             "ffmpeg_status": list(self._ffmpeg_status),
             "tos_accepted": cfg.get("tos_accepted") == TOS_VERSION,
             "save_dir": self._save_dir_from(cfg),
-            "quality": cfg.get("quality", "1080p (FHD)"),
-            "format": cfg.get("format", FORMAT_TABLE[0][0]),
+            "quality": quality if self._valid_choice(quality, QUALITY_TABLE) else "1080p (FHD)",
+            "format": fmt if self._valid_choice(fmt, FORMAT_TABLE) else FORMAT_TABLE[0][0],
             "cookie_opt_in": cfg.get("cookie_opt_in") is True,
             "smart_mode": cfg.get("smart_mode") is True,
             "update_auto_check": update_prefs["auto_check_enabled"],
