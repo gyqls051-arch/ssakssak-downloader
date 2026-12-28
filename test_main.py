@@ -3850,3 +3850,40 @@ def test_less_common_video_files_are_saved_too(monkeypatch, tmp_path, ext):
     dl.run(_cfg(url="https://s.com/v", out_dir=str(tmp_path / "out")))
     assert done == [True]
     assert [p.name for p in (tmp_path / "out").iterdir() if p.is_file()] == [f"영상.{ext}"]
+
+
+def _lock_for(monkeypatch, path, times):
+    """path 를 처음 times 번 열 때 다른 프로그램이 잡고 있는 것처럼 실패시킨다."""
+    import builtins
+    real, left = open, [times]
+
+    def locked(file, *args, **kwargs):
+        if str(file) == str(path) and left[0]:
+            left[0] -= 1
+            raise PermissionError(13, "Permission denied")
+        return real(file, *args, **kwargs)
+    monkeypatch.setattr(builtins, "open", locked)
+    monkeypatch.setattr(main.time, "sleep", lambda seconds: None)
+
+
+def test_a_briefly_locked_settings_or_history_file_is_read_again(monkeypatch, tmp_path):
+    config = tmp_path / "config.json"
+    config.write_text('{"save_dir": "D:/video"}', encoding="utf-8")
+    _lock_for(monkeypatch, config, 3)
+    assert Settings(config).load() == {"save_dir": "D:/video"}
+    history = tmp_path / "history.json"
+    history.write_text(json.dumps({"items": [_entry(1)]}), encoding="utf-8")
+    _lock_for(monkeypatch, history, 3)
+    assert main.DownloadHistory(history, tmp_path / "thumbs").load()[1] == [_job(1)]
+
+
+@pytest.mark.parametrize("raw", ['{"save_dir": "D:/vid', "[]", "[" * 200_000],
+                         ids=["truncated", "list", "nested"])
+def test_unreadable_settings_are_kept_before_they_are_replaced(tmp_path, raw):
+    config = tmp_path / "config.json"
+    config.write_text(raw, encoding="utf-8")
+    settings = Settings(config)
+    assert settings.load() == {}
+    assert settings.save({"quality": "1080p (FHD)"}) is True
+    assert (tmp_path / "config.json.bak").read_text(encoding="utf-8") == raw
+    assert Settings(config).load() == {"quality": "1080p (FHD)"}

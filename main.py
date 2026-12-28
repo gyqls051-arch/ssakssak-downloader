@@ -3916,6 +3916,18 @@ class FfmpegInstaller:
 #  서비스: 사용자 설정 영속화
 # ============================================================
 
+def _read_locked_json(path: Path, **options) -> object:
+    """JSON 파일을 읽는다. 백신·백업 프로그램이 잠깐 잡고 있으면 1초까지 다시 해 본다."""
+    for left in range(10, -1, -1):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f, **options)
+        except PermissionError:
+            if not left:
+                raise
+            time.sleep(0.1)
+
+
 class Settings:
     """작은 JSON 설정 저장소. process-local writer 직렬화 + unique temp + replace."""
 
@@ -3927,14 +3939,19 @@ class Settings:
         key = os.path.normcase(os.path.abspath(str(self.path)))
         with self._locks_guard:
             self._write_lock = self._path_locks.setdefault(key, threading.RLock())
+        self._unread = False             # 읽지 못한 설정 파일이 남아 있어, 덮어쓰기 전에 따로 보관해야 하는지
 
     def load(self) -> dict:
         with self._write_lock:
             try:
-                with open(self.path, encoding="utf-8") as f:
-                    data = json.load(f)
-                return data if isinstance(data, dict) else {}
-            except (OSError, ValueError):
+                data = _read_locked_json(self.path)
+                self._unread = not isinstance(data, dict)
+                return {} if self._unread else data
+            except FileNotFoundError:
+                return {}
+            except (OSError, ValueError, RecursionError):
+                self._unread = True
+                log.warning("settings could not be read", exc_info=True)
                 return {}
 
     def save(self, data: dict) -> bool:
@@ -3942,6 +3959,10 @@ class Settings:
         with self._write_lock:
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
+                if self._unread:         # 보관하지 못하면(아직 잠겨 있으면) 저장도 하지 않는다
+                    with contextlib.suppress(FileNotFoundError):
+                        shutil.copyfile(self.path, self.path.with_name(self.path.name + ".bak"))
+                    self._unread = False
                 fd, raw_tmp = tempfile.mkstemp(
                     prefix=self.path.name + ".", suffix=".tmp",
                     dir=str(self.path.parent), text=True,
@@ -4148,8 +4169,7 @@ class DownloadHistory:
         def load(self) -> dict:
             with self._write_lock:
                 try:
-                    with open(self.path, encoding="utf-8") as f:
-                        data = json.load(f, parse_int=_json_int)
+                    data = _read_locked_json(self.path, parse_int=_json_int)
                     self.unread = not isinstance(data, dict)
                     return {} if self.unread else data
                 except FileNotFoundError:
