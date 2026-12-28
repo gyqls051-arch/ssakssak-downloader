@@ -646,6 +646,20 @@ def _avoid_device_name(path: str) -> str:
     return os.path.join(folder, "_" + name) if _DEVICE_NAME_RE.match(name) else path
 
 
+# 재생목록 항목의 작업 파일에만 붙이는 표시. 저장할 때 뗀다.
+_WORK_TAG_RE = re.compile(r" \[ssak-[0-9a-f]{8}\]")
+
+
+def _tag_playlist_item(path: str, info: dict) -> str:
+    """제목은 100자에서 잘리므로 앞부분이 같은 항목끼리 작업 파일이 겹친다. 겹치면 앞 항목이 받다 만 파일에
+    다음 항목을 이어 붙인다. 한 목록에 같은 id 가 여러 번 나오기도 해서 순번도 넣는다."""
+    if info.get("playlist_index") is None:
+        return path
+    stem, ext = os.path.splitext(path)
+    key = f"{info['playlist_index']} {info.get('id')}"
+    return f"{stem} [ssak-{hashlib.sha256(key.encode('utf-8', 'replace')).hexdigest()[:8]}]{ext}"
+
+
 _SECURE_YTDL_CLASS: type | None = None
 _SECURE_YTDL_BASE: object | None = None
 
@@ -748,8 +762,9 @@ def _secure_ytdl_class():
             _validate_ytdlp_request_url(url, allow_owned_pot=True)
             return super().urlopen(req)
 
-        def prepare_filename(self, *args, **kwargs):
-            return _avoid_device_name(super().prepare_filename(*args, **kwargs))
+        def prepare_filename(self, info_dict, *args, **kwargs):
+            return _tag_playlist_item(
+                _avoid_device_name(super().prepare_filename(info_dict, *args, **kwargs)), info_dict)
 
         def process_info(self, info_dict):
             candidates = info_dict.get("requested_formats") or [info_dict]
@@ -2410,7 +2425,7 @@ class Downloader:
         try:
             if (os.path.normcase(os.path.dirname(os.path.abspath(filepath)))
                     == os.path.normcase(os.path.abspath(self._tmpdir))):
-                return os.path.join(self._out_dir, os.path.basename(filepath))
+                return os.path.join(self._out_dir, _WORK_TAG_RE.sub("", os.path.basename(filepath)))
         except (OSError, ValueError):
             pass
         return filepath
@@ -2436,11 +2451,12 @@ class Downloader:
         # 플레이리스트는 첫 항목이 끝난 시점에 바로 publish하므로 _harvest보다
         # 먼저 저장 폴더가 필요하다. 이미 있으면 아무 일도 하지 않는다.
         Path(out_dir).mkdir(parents=True, exist_ok=True)
+        name = _WORK_TAG_RE.sub("", src.name)
         # 같은 volume의 일반 파일 시스템에서는 hard link가 즉시·원자적이며 기존
         # 이름을 덮어쓰지 않는다. 원본은 terminal success 전까지 그대로 남는다.
         for _ in range(1000):
             self._raise_if_cancelled()
-            dest = self._free_path(out_dir, src.name)
+            dest = self._free_path(out_dir, name)
             try:
                 os.link(src, dest)
                 return dest
@@ -2467,7 +2483,7 @@ class Downloader:
                 os.fsync(target.fileno())
             self._raise_if_cancelled()
             for _ in range(1000):
-                dest = self._free_path(out_dir, src.name)
+                dest = self._free_path(out_dir, name)
                 try:
                     if os.name == "nt":
                         # Windows rename은 목적지가 있으면 실패하므로 no-replace다.
