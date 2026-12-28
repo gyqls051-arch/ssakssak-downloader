@@ -3740,3 +3740,67 @@ def test_report_problem_opens_or_returns_copy_text(monkeypatch, opened):
     assert len(seen) == 1 and result["ok"] is opened
     if not opened:
         assert seen[0] in result["copy"]
+
+
+def test_a_soundless_fragment_left_before_a_retry_is_not_saved(tmp_path):
+    work, out = tmp_path / "work", tmp_path / "out"
+    work.mkdir(), out.mkdir()
+    dl = _dl()
+    dl._tmpdir = str(work)
+    for name, format_id in (("영상.f137.mp4", "137"), ("랩.f1.mp4", "18")):   # 뒤쪽은 제목이 조각처럼 생긴 완성본
+        (work / name).write_bytes(b"x")
+        dl._progress_hook({"status": "finished", "filename": str(work / name), "info_dict": {"format_id": format_id}})
+    (work / "영상.mp4").write_bytes(b"video")
+    assert sorted(main.Path(p).name for p in dl._harvest(str(out))) == ["랩.f1.mp4", "영상.mp4"]
+
+
+@pytest.mark.parametrize("err, kind", [
+    ("This video is no longer available because the YouTube account associated with this video has been terminated.",
+     "unavailable"),
+    ("The uploader has closed their YouTube account", "unavailable"),
+    ("This account is private", "login"),
+    ("Log in to your account to watch this video", "login"),
+])
+def test_a_closed_account_does_not_ask_for_a_login(err, kind):
+    assert main.classify_error(err) == kind
+
+
+def test_an_unreadable_history_is_kept_before_it_is_replaced(monkeypatch, tmp_path):
+    path = tmp_path / "history.json"
+    path.write_text('{"items": [', encoding="utf-8")
+    history = main.DownloadHistory(path, tmp_path / "thumbs")
+    assert history.load() == ({}, [])
+    with monkeypatch.context() as patch:
+        patch.setattr(main.shutil, "copyfile", lambda *a: (_ for _ in ()).throw(PermissionError()))
+        assert history.save({}, []) is False                     # 아직 잠겨 있으면 원본을 건드리지 않는다
+    assert path.read_text(encoding="utf-8") == '{"items": ['
+    assert history.save({}, []) is True
+    assert (tmp_path / "history.json.bak").read_text(encoding="utf-8") == '{"items": ['
+
+
+def test_retry_after_a_refused_install_returns_to_the_install_step(api, monkeypatch):
+    calls = []
+    monkeypatch.setattr(api, "_js_call", lambda *a: calls.append(a))
+    api._pending_update = type("Decision", (), {"latest_version": "99.0.0"})()
+    api._update = type("Update", (), {"state": "ready", "start": lambda self, v: pytest.fail("다시 받으면 안 된다")})()
+    assert api.start_app_update() == {"ok": True}
+    assert calls == [("appUpdate", "ready", 100, "", False)]
+
+
+def test_warnings_are_logged_without_private_urls(caplog):
+    capture = main._YtdlpLogCapture()
+    capture.warning("n challenge failed https://e.com/v?token=secret")
+    with caplog.at_level("INFO"):
+        capture.log_warnings()
+    assert "n challenge failed" in caplog.text and "secret" not in caplog.text
+
+
+def test_reveal_selects_the_file(monkeypatch, tmp_path):
+    import ctypes
+    from unittest import mock
+    windll = mock.MagicMock()
+    windll.ole32.CoInitialize.return_value = 0
+    windll.shell32.SHOpenFolderAndSelectItems.return_value = 0
+    monkeypatch.setattr(ctypes, "windll", windll, raising=False)
+    monkeypatch.setattr(main.sys, "platform", "win32")
+    assert main._reveal_in_explorer(tmp_path / "a.mp4") is True
