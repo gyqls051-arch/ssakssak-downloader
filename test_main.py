@@ -3768,9 +3768,14 @@ def test_a_soundless_fragment_left_before_a_retry_is_not_saved(tmp_path):
     ("The uploader has closed their YouTube account", "unavailable"),
     ("This account is private", "login"),
     ("Log in to your account to watch this video", "login"),
+    ("Login required: your session was closed, sign in to your account", "login"),
+    ("This account is private; log in. Cookies were deleted for this account", "login"),
+    ("This content is only visible to logged-in users, the account owner closed comments", "login"),
+    ("The blog in this account was deleted", "unavailable"),
 ])
 def test_a_closed_account_does_not_ask_for_a_login(err, kind):
     assert main.classify_error(err) == kind
+    assert main.looks_like_login_error(err) is (kind == "login")      # 쿠키로 다시 시도할지
 
 
 def test_an_unreadable_history_is_kept_before_it_is_replaced(monkeypatch, tmp_path):

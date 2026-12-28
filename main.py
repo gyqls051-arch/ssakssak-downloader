@@ -1712,12 +1712,19 @@ def looks_like_bot_check(err: str) -> bool:
 _CLOSED_ACCOUNT_RE = re.compile(
     r"account\b[^.]*\b(terminated|deleted|suspended|closed|no longer exists?)"
     r"|\b(terminated|deleted|suspended|closed)\b[^.]*\baccount", re.IGNORECASE)
+# 로그인하라는 말이 함께 있으면 해지된 계정이 아니다('session was closed, sign in to your account').
+_LOGIN_WORDS_RE = re.compile(
+    r"\blog(ged)?[ -]?in\b|\bsign(ed)?[ -]?in\b|authenticat|--cookies|로그인", re.IGNORECASE)
+
+
+def looks_like_closed_account(err: str) -> bool:
+    return bool(_CLOSED_ACCOUNT_RE.search(err or "")) and not _LOGIN_WORDS_RE.search(err or "")
 
 
 def looks_like_login_error(err: str) -> bool:
     """yt-dlp 오류 메시지가 '로그인/인증 필요'로 보이면 True.
     이때만 쿠키를 자동으로 한 번 더 시도한다(평소엔 쿠키를 건드리지 않음)."""
-    if looks_like_bot_check(err) or _CLOSED_ACCOUNT_RE.search(err or ""):
+    if looks_like_bot_check(err) or looks_like_closed_account(err):
         return False
     e = (err or "").lower()
     keys = (
@@ -1820,7 +1827,7 @@ def classify_error(err: str | None) -> str:
     for kind, pattern in _ERROR_KIND_PATTERNS:
         if pattern.search(err):
             return kind
-    if _CLOSED_ACCOUNT_RE.search(err):
+    if looks_like_closed_account(err):
         return "unavailable"
     if looks_like_login_error(err):
         return "login"
