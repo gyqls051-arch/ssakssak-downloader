@@ -3535,6 +3535,7 @@ def _webm_job(monkeypatch, tmp_path, made, name="demo.webm", audio="opus", secon
     monkeypatch.setattr(main.sys, "platform", "win32")
     monkeypatch.setattr(Downloader, "_inspect_mp4_streams", staticmethod(lambda *a: ("vp9", audio, "", False)))
     monkeypatch.setattr(Downloader, "_media_seconds", staticmethod(lambda *a: seconds))
+    monkeypatch.setattr(Downloader, "_picture_size", staticmethod(lambda *a: None))
 
     class Proc:
         returncode, stderr = 0, None
@@ -4036,3 +4037,39 @@ def test_cancelling_reaches_a_download_that_is_still_reading_the_page(monkeypatc
     ended = not thread.is_alive()
     thread.join(10)
     assert ended and done == [(False, DOWNLOAD_CANCELLED)]
+
+
+def test_a_size_the_site_did_not_tell_is_read_from_the_saved_file(monkeypatch, tmp_path):
+    """해상도를 모르는 사이트에서 1080p 를 고르고 360p 를 받으면 '낮은 화질' 로 알려야 한다."""
+    asked, told = [], []
+    monkeypatch.setattr(main.sys, "platform", "win32")
+    monkeypatch.setattr(Downloader, "_ensure_mp4_compatible", lambda self, cfg: None)
+    monkeypatch.setattr(Downloader, "_picture_size",
+                        staticmethod(lambda exe, media: asked.append(media.name) or (640, 360)))
+    work = tmp_path / "work"
+    work.mkdir()
+    for name in ("unknown.mp4", "known.mp4", "sound.mp3"):
+        (work / name).write_bytes(b"x")
+    (tmp_path / "ffmpeg.exe").write_bytes(b"MZ")
+    dl = Downloader(on_progress=lambda d: None, on_done=lambda ok, e: None,
+                    on_item_done=lambda vid, path, dims=None: told.append((main.Path(path).name, dims)))
+    dl._tmpdir, dl._dims_by_name = str(work), {"known.mp4": (1920, 1080), "sound.mp3": None}
+    cfg = _cfg(out_dir=str(tmp_path / "out"))
+    dl._finish_files(cfg)
+    assert asked == []                                          # FFmpeg 가 없으면 읽지 않는다
+    cfg.ffmpeg_dir = str(tmp_path)
+    dl._finish_files(cfg)
+    dl._harvest(cfg.out_dir)
+    assert asked == ["unknown.mp4"]
+    assert dict(told)["unknown.mp4"] == (640, 360) and dict(told)["known.mp4"] == (1920, 1080)
+
+
+@pytest.mark.parametrize("text, size", [
+    ("  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(tv), 1080x1920 [SAR 1:1 DAR 9:16], 30 fps", (1080, 1920)),
+    ("  Stream #0:0: Video: vp9 (Profile 0), yuv420p(tv), 640x360, 30 fps", (640, 360)),
+    ("  Stream #0:1: Video: mjpeg, yuvj420p, 640x640 (attached pic)", None),
+    ("  Stream #0:0: Audio: aac, 44100 Hz", None),
+])
+def test_picture_size_ignores_the_cover(monkeypatch, tmp_path, text, size):
+    monkeypatch.setattr(main.subprocess, "run", lambda *a, **k: main.subprocess.CompletedProcess(a, 1, "", text))
+    assert Downloader._picture_size(tmp_path / "ffmpeg.exe", tmp_path / "a.mp4") == size
