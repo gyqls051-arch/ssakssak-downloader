@@ -3936,7 +3936,8 @@ def test_ytdlp_uses_the_usable_file_name(tmp_path):
         pytest.skip("실제 yt-dlp 가 필요합니다")
     dl = _dl()
     dl._tmpdir = str(tmp_path)
-    with main._guarded_youtube_dl(dl._base_opts(_cfg(url="https://s.com/v", out_dir=str(tmp_path)))) as ydl:
+    base = dl._base_opts(_cfg(url="https://s.com/v", out_dir=str(tmp_path)))
+    with main._guarded_youtube_dl({key: base[key] for key in ("outtmpl", "paths", "quiet", "no_warnings")}) as ydl:
         for title, name in (("AUX", "_AUX.mp4"), ("영상", "영상.mp4")):
             info = {"id": "1", "title": title, "ext": "mp4"}
             assert os.path.basename(ydl.prepare_filename(info)) == name
