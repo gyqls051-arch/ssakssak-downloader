@@ -467,6 +467,16 @@
   </div>
 </div>
 
+<!-- 재생목록 전체 받기 확인 (스마트 모드) -->
+<div class="overlay" id="ovPlaylist" onclick="if(event.target===this)answerPlaylist(false)">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="plHead" aria-describedby="plTitle plText">
+    <div class="mscroll"><h2 id="plHead">재생목록 전체를 받을까요?</h2>
+      <p id="plTitle" style="margin-top:14px;font-weight:760"></p>
+      <p id="plText" style="margin-top:6px"></p></div>
+    <div class="mfoot"><button class="mid" id="plKeep" onclick="answerPlaylist(false)">취소</button><button class="mid main" onclick="answerPlaylist(true)">전체 받기</button></div>
+  </div>
+</div>
+
 <!-- 진행 중 작업 종료 확인 (광고 없음) -->
 <div class="overlay" id="ovExit" style="z-index:75" onclick="if(event.target===this)closeOverlay('ovExit')">
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="exitHead" aria-describedby="exitSub exitDetail">
@@ -770,6 +780,7 @@ function setStarting(on){
   renderPasteLabel();
 }
 function typedLink(){ return ($('linkInput').value || '').trim(); }
+function linkBox(){ return (!S.order.length && $('emptyInput')) || $('linkInput'); }   // 지금 화면에 보이는 링크 칸
 function renderPasteLabel(){        // 칸에 적은 주소가 있으면 그것을 받는다
   $('pasteLbl').textContent = starting ? '준비 중…' : typedLink() ? '영상 받기' : '링크 붙여넣기';
 }
@@ -844,11 +855,35 @@ async function analyzeUrl(url, requestId){
 }
 
 async function smartDownload(url){
+  const before = linkBox().value.trim();
   const r = await analyzeUrl(url);
   if(!r.ok){ openPaste(); showModalError('영상 정보를 가져오지 못했습니다', r, () => analyzeInModal(url), url); return; }
+  const now = linkBox().value.trim();
+  if(now && now !== before && now !== url){ toast('링크가 바뀌어 앞서 넣은 링크는 받지 않았습니다'); return; }
+  if(r.is_playlist === true && !await askPlaylist(r)){
+    if(!now){ linkBox().value = url; renderPasteLabel(); }    // 취소하면 링크를 칸에 남긴다
+    return;
+  }
   const q = smartQuality(r), f = S.init.format || (S.init.formats && S.init.formats[0]);
   if(await startJob(r, q, f, {playlist: r.is_playlist === true, persistChoice: false}))
     toast('다운로드 시작 · ' + r.title);
+}
+/* ── 재생목록 전체 받기 확인 ── */
+// 화질 고르기 창은 전체를 받는다고 이미 보여 주므로, 창 없이 바로 받는 스마트 모드에서만 묻는다.
+let playlistAnswer = null;
+function askPlaylist(r){
+  const n = Number(r.playlist_count);
+  $('plTitle').textContent = r.title || '';
+  $('plText').textContent = (Number.isInteger(n) && n > 0
+    ? `영상 ${n}개를 모두 받습니다.`
+    : '영상이 몇 개인지 확인하지 못했습니다.') + ' 개수가 많으면 시간이 오래 걸리고 저장 공간도 많이 필요합니다.';
+  openOverlay('ovPlaylist', 'plKeep');
+  return new Promise(resolve => { playlistAnswer = resolve; });
+}
+function answerPlaylist(yes){
+  const resolve = playlistAnswer; playlistAnswer = null;      // 두 번 눌러도 한 번만 답한다
+  closeOverlay('ovPlaylist');
+  if(resolve) resolve(yes);
 }
 // 목록에 먼저 올려 초기 이벤트를 놓치지 않는다. 시작하지 못하면 되돌리고 이유를 보여 준다.
 async function startJob(r, quality, fmt, options){
@@ -1952,7 +1987,7 @@ document.addEventListener('keydown', e => {
 /* ── 키보드: ESC 로 분석/설정/업데이트 모달 닫기 ── */
 document.addEventListener('keydown', e => {
   if(e.key !== 'Escape') return;
-  const close = { ovStop: closeStop, ovPaste: closePaste, ovSettings: closeSettings,
+  const close = { ovStop: closeStop, ovPlaylist: () => answerPlaylist(false), ovPaste: closePaste, ovSettings: closeSettings,
                   ovUpdate: closeUpdateModal, ovExit: () => closeOverlay('ovExit'),
                   ovSaveFail: () => closeOverlay('ovSaveFail'),
                   ovClear: () => closeOverlay('ovClear') }[topOverlay()?.id];

@@ -32,7 +32,7 @@ async function open(backend={},init={}){
   querySelector:sel=>sel==='.overlay.on'?Object.values(ids).find(e=>/^ov/.test(e.id||'')&&e.classList.has('on'))||null:sel==='.app'?app:null,
   querySelectorAll:sel=>sel==='.js-start'?[ids.pasteBtn,ids.mConfirm]:sel==='[data-act]'?ids.list.querySelectorAll(sel):[]};
  const app=new El(document);app.contains=()=>true;document.body=new El(document);document.activeElement=document.body;
- for(const id of ['pasteBtn','mConfirm','list','ovPaste','ovStop','ovExit','ovTos','ovSettings','ovUpdate','ovClear','ovSaveFail'])document.getElementById(id).id=id;
+ for(const id of ['pasteBtn','mConfirm','list','ovPaste','ovStop','ovExit','ovTos','ovSettings','ovUpdate','ovClear','ovPlaylist','ovSaveFail'])document.getElementById(id).id=id;
  const answers={get_init:async()=>({tos_accepted:true,ffmpeg_ok:true,save_dir:'C:\\v',quality:'1080p (FHD)',format:'MP4',formats:['MP4','MKV'],qualities:['1080p (FHD)'],smart_mode:!!init.smart,...init}),
   analyze:async url=>({ok:true,url,analysis_id:'a',title:'영상 '+url.at(-1),meta:'',thumbnail:'',qualities:['1080p (FHD)'],quality:'1080p (FHD)'}),
   start_download:async()=>({ok:true}),forget_item:async()=>({ok:true,finished:false}),read_clipboard:async()=>'https://e.com/1',accept_tos:async()=>({ok:true}),...backend};
@@ -277,7 +277,7 @@ test('error kinds are the same in main.py and the guidance table',async()=>{
 // ---------------- M8 접근성 ----------------
 test('every dialog has a name that exists',()=>{
  const dialogs=[...html.matchAll(/<div class="modal"[^>]*>/g)].map(m=>m[0]);
- assert.equal(dialogs.length,8);
+ assert.equal(dialogs.length,9);
  for(const tag of dialogs){
   assert.match(tag,/role="dialog" aria-modal="true"/);
   const id=/aria-labelledby="(\w+)"/.exec(tag)?.[1];
@@ -470,6 +470,75 @@ test('a pure playlist remains a playlist download',async()=>{
  assert.match(ui.ids.mPlaylistText.textContent,/영상 3개/);
  await ui.ctx.confirmDownload();await flush();
  assert.equal(ui.calls.find(c=>c[0]==='start_download')[6],true);
+});
+// ---------------- 스마트 모드 재생목록 확인 ----------------
+const LIST='https://e.com/playlist?list=PL';
+const listResult=(more={})=>({ok:true,url:LIST,analysis_id:'a',title:'목록',qualities:['1080p (FHD)'],quality:'1080p (FHD)',is_playlist:true,playlist_count:37,...more});
+const type=(ui,id,text)=>{ui.ctx.document.getElementById(id).value=text;};
+for(const [how,box,start] of [
+ ['the main button',null,ui=>ui.ctx.pasteAnalyze()],
+ ['a typed address','linkInput',ui=>ui.ctx.pasteAnalyze()],
+ ['the first-screen box','emptyInput',ui=>ui.ctx.emptyLinkAnalyze()],
+ ['Ctrl+V',null,ui=>ui.paste(LIST)]])
+ test(`smart mode asks once before a whole playlist (${how})`,async()=>{
+  const ui=await open({analyze:async()=>listResult(),read_clipboard:async()=>LIST},{smart:true});
+  if(box)type(ui,box,LIST);
+  start(ui);await flush();
+  assert.ok(ui.open('ovPlaylist'));assert.equal(ui.ctx.document.activeElement,ui.ids.plKeep);
+  assert.equal(ui.ids.plTitle.textContent,'목록');assert.match(ui.ids.plText.textContent,/영상 37개를 모두/);
+  assert.equal(ui.count('start_download'),0);assert.equal(ui.S.order.length,0);
+  start(ui);await flush();assert.equal(ui.count('analyze'),1);             // 묻는 동안 다시 눌러도 시작하지 않는다
+  ui.ctx.answerPlaylist(true);ui.ctx.answerPlaylist(true);await flush();
+  assert.equal(ui.count('start_download'),1);assert.equal(ui.calls.find(c=>c[0]==='start_download')[6],true);
+  assert.equal(ui.open('ovPlaylist'),false);assert.equal(ui.open('ovPaste'),false);assert.equal(ui.ctx.isStarting(),false);
+ });
+test('cancelling the playlist question starts nothing and leaves the address',async()=>{
+ for(const cancel of [ui=>ui.ctx.answerPlaylist(false),ui=>ui.key({key:'Escape'})]){
+  const ui=await open({analyze:async()=>listResult()},{smart:true,history:[{id:'h1',url:'https://e.com/h',title:'이전 영상',status:'done',file:'h.mp4'}]});
+  type(ui,'linkInput',LIST);ui.ids.linkInput.focus();
+  ui.ctx.pasteAnalyze();await flush();assert.ok(ui.open('ovPlaylist'));
+  cancel(ui);await flush();
+  assert.equal(ui.open('ovPlaylist'),false);assert.equal(ui.count('start_download'),0);assert.equal(ui.S.order.length,1);
+  assert.equal(ui.ids.linkInput.value,LIST);assert.equal(ui.ids.pasteLbl.textContent,'영상 받기');
+  assert.equal(ui.ctx.isStarting(),false);assert.equal(ui.ids.pasteBtn.disabled,false);
+  assert.equal(ui.ctx.document.activeElement,ui.ids.linkInput);
+  ui.ctx.pasteAnalyze();await flush();assert.ok(ui.open('ovPlaylist'));     // 다시 누르면 다시 묻는다
+  ui.ctx.answerPlaylist(true);await flush();assert.equal(ui.count('start_download'),1);assert.equal(ui.ids.linkInput.value,'');
+ }
+ const first=await open({analyze:async()=>listResult()},{smart:true});type(first,'emptyInput',LIST);
+ first.ctx.emptyLinkAnalyze();await flush();first.ctx.answerPlaylist(false);await flush();
+ assert.equal(first.ids.emptyInput.value,LIST);assert.equal(first.count('start_download'),0);
+});
+test('an unknown or zero playlist count is said plainly',async()=>{
+ for(const playlist_count of [0,null,undefined,-1,'많음']){
+  const ui=await open({analyze:async()=>listResult({playlist_count})},{smart:true});
+  ui.paste(LIST);await flush();
+  assert.ok(ui.open('ovPlaylist'));assert.match(ui.ids.plText.textContent,/^영상이 몇 개인지 확인하지 못했습니다/);
+  assert.doesNotMatch(ui.ids.plText.textContent,/\d|null|undefined|NaN/);
+ }
+});
+test('one video of a mixed address starts without the playlist question',async()=>{
+ const url='https://e.com/watch?v=1&list=PL';
+ const ui=await open({analyze:async()=>listResult({url,is_playlist:false,playlist_count:0,playlist_mixed:true})},{smart:true});
+ ui.paste(url);await flush();
+ assert.equal(ui.open('ovPlaylist'),false);assert.equal(ui.calls.find(c=>c[0]==='start_download')[6],false);
+});
+test('a late smart analysis never starts or asks after the address changed',async()=>{
+ for(const result of [listResult(),listResult({is_playlist:false})]){
+  const slow=deferred();const ui=await open({analyze:()=>slow.promise},{smart:true});
+  type(ui,'emptyInput',LIST);ui.ctx.emptyLinkAnalyze();await flush();
+  type(ui,'emptyInput','https://e.com/next');
+  slow.resolve(result);await flush();
+  assert.equal(ui.open('ovPlaylist'),false);assert.equal(ui.count('start_download'),0);assert.match(ui.toast(),/링크가 바뀌어/);
+  assert.equal(ui.ids.emptyInput.value,'https://e.com/next');assert.equal(ui.ctx.isStarting(),false);
+ }
+});
+test('the quality dialog is the only question for a playlist outside smart mode',async()=>{
+ const ui=await open({analyze:async()=>listResult()});
+ ui.paste(LIST);await flush();assert.ok(ui.open('ovPaste'));assert.equal(ui.open('ovPlaylist'),false);
+ assert.match(ui.ids.mPlaylistText.textContent,/재생목록 전체.*37개/);assert.equal(ui.count('start_download'),0);
+ await ui.ctx.confirmDownload();await flush();
+ assert.equal(ui.open('ovPlaylist'),false);assert.equal(ui.count('start_download'),1);
 });
 test('update auto-check setting uses backend value and persists user choice',async()=>{
  const seen=[];const ui=await open({set_update_auto_check:async enabled=>{seen.push(enabled);return {ok:true,enabled};}},{update_auto_check:false});
