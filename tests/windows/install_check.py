@@ -1,7 +1,7 @@
 """Install, start, close, reinstall and remove the built app on a real Windows desktop.
 
 Usage: python tests/windows/install_check.py <setup.exe>
-The started app is driven through its own window with the WebView2 debugging port (ui_drive.cjs).
+The started app is read and pressed through Windows UI Automation (ui_drive.ps1).
 """
 import ctypes
 import hashlib
@@ -22,7 +22,6 @@ EXE = "SsakSsakKimchiDownloader.exe"
 TITLE = "싹싹다운로더"
 DATA = Path(os.environ["LOCALAPPDATA"]) / "SsakSsakKimchiDownloader"
 FFMPEG_SIZE = 138044928
-PORT = 9333
 FIXTURE = ("https://raw.githubusercontent.com/gyqls051-arch/ssakssak-downloader/v1.12.1/"
            "tests/fixtures/update-smoke.mp4")
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -104,19 +103,29 @@ def install(setup: Path, label: str) -> Path:
     return exe
 
 
-def drive(*args: str, timeout: int = 60) -> dict:
-    done = subprocess.run(["node", str(HERE / "ui_drive.cjs"), str(PORT), *args], capture_output=True,
-                          text=True, encoding="utf-8", errors="replace", timeout=timeout)
+def drive(process, *args: str, timeout: int = 120) -> dict:
+    done = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(HERE / "ui_drive.ps1"),
+                           str(process.pid), *args], capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", timeout=timeout)
     try:
         return json.loads(done.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError):
         return {"error": (done.stdout + done.stderr)[-600:]}
 
 
+def read_window(process, wanted: str, seconds: float = 30) -> dict:
+    """The page's text appears a moment after the first question, when Edge switches its accessibility on."""
+    end = time.monotonic() + seconds
+    state = drive(process, "state")
+    while wanted not in state.get("texts", "") and time.monotonic() < end:
+        time.sleep(1)
+        state = drive(process, "state")
+    return state
+
+
 def start(exe: Path, label: str, stay: float = 20.0):
-    env = {**os.environ, "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS": f"--remote-debugging-port={PORT}"}
     began = time.monotonic()
-    process = subprocess.Popen([str(exe)], env=env)
+    process = subprocess.Popen([str(exe)])
     window = None
     while time.monotonic() - began < 60 and window is None and process.poll() is None:
         window = next((w for w in windows() if w["pid"] == process.pid and w["title"] == TITLE), None)
@@ -135,8 +144,8 @@ def start(exe: Path, label: str, stay: float = 20.0):
     alive = user32.SendMessageTimeoutW(window["hwnd"], 0, 0, 0, 2, 5000, ctypes.byref(result))
     check(f"{label}: stays up {stay:.0f}s without a dialog",
           process.poll() is None and bool(alive) and not dialogs, f"exit={process.poll()} dialogs={dialogs}")
-    state = drive("state")
-    check(f"{label}: interface is loaded", bool(state.get("version")) and state.get("title") == TITLE, state)
+    state = read_window(process, "링크 붙여넣기")
+    check(f"{label}: interface is loaded", "링크 붙여넣기" in state.get("texts", ""), state)
     return process, window
 
 
@@ -146,21 +155,27 @@ def close(process, window, label: str) -> None:
         code = process.wait(timeout=30)
     except subprocess.TimeoutExpired:
         code = None
-        print("  windows:", [(w["title"], dialog_text(w["hwnd"])) for w in windows()], drive("state"))
+        print("  windows:", [(w["title"], dialog_text(w["hwnd"])) for w in windows()], drive(process, "state"))
         process.kill()
     check(f"{label}: closes normally", code == 0, f"exit {code}")
 
 
-def ui_download(kind: str, ffmpeg: Path) -> None:
-    """Paste the repository's own 1 s test clip into the window, choose in the popup, open the saved file."""
-    result = drive("download", FIXTURE, kind, timeout=320)
-    folder = Path(result.get("saveDir") or ".")
-    saved = sorted(folder.glob("*.mp3" if kind == "audio" else "*.mp4"), key=lambda p: p.stat().st_mtime)
-    text = subprocess.run([str(ffmpeg), "-hide_banner", "-i", str(saved[-1])], capture_output=True, text=True,
+def ui_download(process, kind: str, ffmpeg: Path) -> None:
+    """Paste the repository's own 1 s test clip with the button, choose in the popup, open the saved file."""
+    result = drive(process, "download", FIXTURE, kind)
+    suffix = ".mp3" if kind == "audio" else ".mp4"
+    end, saved = time.monotonic() + 90, []
+    while time.monotonic() < end and not saved:
+        saved = [p for p in (Path(os.environ["USERPROFILE"]) / "Downloads").rglob("*" + suffix)]
+        time.sleep(0.5)
+    time.sleep(2)
+    text = subprocess.run([str(ffmpeg), "-hide_banner", "-i", str(saved[0])], capture_output=True, text=True,
                           encoding="utf-8", errors="replace").stderr if saved else ""
     lines = [line.strip()[:110] for line in text.splitlines() if "Duration" in line or "Stream #" in line]
-    wanted = "Audio: mp3" in text and "Video: h264" not in text if kind == "audio" else "Video: h264" in text
-    check(f"window: paste, popup, save {kind}", bool(saved) and wanted, f"{saved[-1:]} {lines} {result}")
+    wanted = "Audio: mp3" in text and "Video: h264" not in text if kind == "audio" else "Video: h264" in text and "64x64" in text
+    shown = drive(process, "state").get("texts", "")
+    check(f"window: paste, popup, save {kind}", bool(saved) and wanted and "완료" in shown,
+          f"{[str(p) for p in saved]} {lines} {result} after: {shown[:500]}")
 
 
 def log_errors() -> list[str]:
@@ -191,15 +206,15 @@ def main() -> None:
 
     process, window = start(exe, "first start")
     if window:
-        ffmpeg = next(iter(DATA.glob("**/ffmpeg.exe")), None)
         deadline = time.monotonic() + 180
-        while time.monotonic() < deadline and drive("state").get("ffmpegReady") is not True:
-            time.sleep(3)
+        while time.monotonic() < deadline and not next(iter(DATA.glob("**/bin/ffmpeg.exe")), None):
+            time.sleep(1)
+        time.sleep(3)
         ffmpeg = next(iter(DATA.glob("**/ffmpeg.exe")), None)
         check("first start fetches FFmpeg", ffmpeg is not None and ffmpeg.stat().st_size == FFMPEG_SIZE,
-              f"{ffmpeg} {ffmpeg.stat().st_size if ffmpeg else 0} {drive('state')}")
+              f"{ffmpeg} {ffmpeg.stat().st_size if ffmpeg else 0}")
         for kind in ("video", "audio"):
-            ui_download(kind, ffmpeg)
+            ui_download(process, kind, ffmpeg)
         close(process, window, "first start")
     process, window = start(exe, "second start")
     if window:
