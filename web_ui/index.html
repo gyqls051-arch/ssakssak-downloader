@@ -819,7 +819,7 @@ function emptyLinkAnalyze(){
 /* ── 실패 안내: 무엇이 실패했는지 · 예상 원인 · 다음 행동 ── */
 // 종류는 백엔드 classify_error 가 원문을 보고 정한다. 정규식은 종류 없이 온 오류에만 쓴다.
 const ERROR_GUIDE = [
-  ['quality', /이 화질로는|requested format/i, '고른 화질을 사이트가 제공하지 않습니다.', '다시 시도를 눌러 다른 화질을 골라 주세요.'],
+  ['quality', /이 화질로는|requested format/i, '고른 화질을 사이트가 제공하지 않습니다.', '다시 시도를 눌러 다른 화질을 골라 주세요. 계속되면 앱 업데이트를 확인해 주세요.'],
   ['cookie_locked', /쿠키를 읽지 못|could not copy/i, '브라우저가 쿠키 파일을 사용 중입니다.', '브라우저를 완전히 닫은 뒤 다시 시도해 주세요.'],
   ['drm', /drm/i, '복사 방지(DRM)가 적용된 영상입니다.', '이 영상은 저장할 수 없습니다. 다른 영상을 선택해 주세요.'],
   ['url', /unsupported url|지원하지 않는|공개 링크|내부·로컬|non-global/i, '지원하지 않는 주소이거나 영상 주소가 아닙니다.', '영상 재생 페이지의 주소를 다시 복사해 주세요.'],
@@ -835,7 +835,7 @@ const ERROR_GUIDE = [
   ['network', /timed? ?out|getaddrinfo|서버 주소를 확인|connection|network|unreachable|resolve/i, '인터넷 연결이 끊겼거나 사이트가 응답하지 않습니다.', '인터넷 연결을 확인한 뒤 다시 시도해 주세요.'],
   ['unknown', /$^/, '사이트가 바뀌었거나 일시적인 문제일 수 있습니다.', '다시 시도해 보고, 계속되면 앱 업데이트를 확인해 주세요.'],
 ];
-const APP_UPDATE_ERROR_KINDS = new Set(['bot_check', 'forbidden', 'unknown']);
+const APP_UPDATE_ERROR_KINDS = new Set(['quality', 'bot_check', 'forbidden', 'unknown']);
 function explainError(raw, kind){
   const hit = ERROR_GUIDE.find(([name]) => name === kind)
     || ERROR_GUIDE.find(([, pattern]) => pattern.test(raw || ' '))
