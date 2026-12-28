@@ -299,6 +299,7 @@
         <input id="linkInput" type="text" aria-label="영상 링크" placeholder="영상 링크를 입력하세요" autocomplete="off" spellcheck="false"
                oninput="renderPasteLabel()" onkeydown="if(event.key==='Enter' && !event.isComposing) pasteAnalyze()">
         <button class="main big js-start" id="pasteBtn" onclick="pasteAnalyze()"><svg class="ico"><use href="#i-paste"/></svg><span id="pasteLbl">링크 붙여넣기</span></button>
+        <button class="mid" id="smartStop" onclick="stopSmart()" style="display:none">취소</button>
       </div>
       <div class="tools">
         <button class="bare js-smart" id="smartBtn" role="switch" aria-checked="false" onclick="toggleSmart()" title="켜면 붙여넣기 즉시 기본 화질로 다운로드합니다"><svg class="ico"><use href="#i-bolt"/></svg>스마트 모드<span class="switch"></span></button>
@@ -819,7 +820,7 @@ function emptyLinkAnalyze(){
 /* ── 실패 안내: 무엇이 실패했는지 · 예상 원인 · 다음 행동 ── */
 // 종류는 백엔드 classify_error 가 원문을 보고 정한다. 정규식은 종류 없이 온 오류에만 쓴다.
 const ERROR_GUIDE = [
-  ['quality', /이 화질로는|requested format/i, '고른 화질을 사이트가 제공하지 않습니다.', '다시 시도를 눌러 다른 화질을 골라 주세요.'],
+  ['quality', /이 화질로는|requested format/i, '고른 화질을 사이트가 제공하지 않습니다.', '다시 시도를 눌러 다른 화질을 골라 주세요. 계속되면 앱 업데이트를 확인해 주세요.'],
   ['cookie_locked', /쿠키를 읽지 못|could not copy/i, '브라우저가 쿠키 파일을 사용 중입니다.', '브라우저를 완전히 닫은 뒤 다시 시도해 주세요.'],
   ['drm', /drm/i, '복사 방지(DRM)가 적용된 영상입니다.', '이 영상은 저장할 수 없습니다. 다른 영상을 선택해 주세요.'],
   ['url', /unsupported url|지원하지 않는|공개 링크|내부·로컬|non-global/i, '지원하지 않는 주소이거나 영상 주소가 아닙니다.', '영상 재생 페이지의 주소를 다시 복사해 주세요.'],
@@ -835,7 +836,7 @@ const ERROR_GUIDE = [
   ['network', /timed? ?out|getaddrinfo|서버 주소를 확인|connection|network|unreachable|resolve/i, '인터넷 연결이 끊겼거나 사이트가 응답하지 않습니다.', '인터넷 연결을 확인한 뒤 다시 시도해 주세요.'],
   ['unknown', /$^/, '사이트가 바뀌었거나 일시적인 문제일 수 있습니다.', '다시 시도해 보고, 계속되면 앱 업데이트를 확인해 주세요.'],
 ];
-const APP_UPDATE_ERROR_KINDS = new Set(['bot_check', 'forbidden', 'unknown']);
+const APP_UPDATE_ERROR_KINDS = new Set(['quality', 'bot_check', 'forbidden', 'unknown']);
 function explainError(raw, kind){
   const hit = ERROR_GUIDE.find(([name]) => name === kind)
     || ERROR_GUIDE.find(([, pattern]) => pattern.test(raw || ' '))
@@ -854,9 +855,18 @@ async function analyzeUrl(url, requestId){
   catch(e) { return { ok:false, error:String((e && e.message) || e) }; }
 }
 
+let stopSmart = () => {};      // 스마트 모드 분석을 취소하는 버튼이 부른다
 async function smartDownload(url){
   const before = linkBox().value.trim();
-  const r = await analyzeUrl(url);
+  const id = newJobId();
+  $('smartStop').style.display = '';
+  const r = await Promise.race([analyzeUrl(url, id), new Promise(resolve => {
+    stopSmart = () => { resolve(null); Promise.resolve(api().cancel_analysis(id)).catch(() => {}); }; })]);
+  $('smartStop').style.display = 'none';
+  if(!r){                                       // 취소하면 링크를 칸에 남긴다
+    if(!linkBox().value.trim()){ linkBox().value = url; renderPasteLabel(); }
+    return;
+  }
   if(!r.ok){ openPaste(); showModalError('영상 정보를 가져오지 못했습니다', r, () => analyzeInModal(url), url); return; }
   const now = linkBox().value.trim();
   if(now && now !== before && now !== url){ toast('링크가 바뀌어 앞서 넣은 링크는 받지 않았습니다'); return; }
@@ -928,7 +938,6 @@ function smartQuality(r){
   let q = S.init.quality;
   const qs = r.qualities || [];
   if(!qs.includes(q)) q = r.quality;
-  if((q||'').includes('음성만')) q = qs.find(x => !x.includes('음성만')) || r.quality;
   return q;
 }
 
@@ -1464,8 +1473,8 @@ function renderStatus(){
   $('ffFill').style.width = ffPct === null ? '40%' : ffPct + '%';
   [$('folderName'), ...document.querySelectorAll('.js-folder')].forEach(el => {
     el.textContent = folderOf(S.saveDir); el.title = S.saveDir; });
-  const fmt = S.init.format, audio = (S.init.quality||'').includes('음성만');
-  $('fmtNow').textContent = !fmt ? '' : audio && S.smart ? subBadge('', fmt).trim() : subBadge(S.init.quality, fmt).replace(' ', ' · ');
+  const fmt = S.init.format;
+  $('fmtNow').textContent = !fmt ? '' : subBadge(S.init.quality, fmt).replace(' ', ' · ');
   $('stRetry').style.display = S.ffmpegRetry ? '' : 'none';
   const t = tally();
   const results = [['완료', t.done], ['실패', t.failed], ['취소', t.cancelled], ['중단', t.interrupted]]

@@ -211,6 +211,14 @@ QUALITY_TABLE: list[tuple[str, int | None]] = [
     ("음성만 (MP3)",    -1),
 ]
 
+
+def below_quality(size: tuple[int, int], target: int) -> bool:
+    """저장된 크기가 고른 화질보다 낮은지. 1080p 급 영화는 1920×800 처럼 짧은 변만 작으므로 긴 변도 본다.
+    화질 목록에 없는 기준은 사이트가 알려 준 실제 짧은 변이라 그대로 견준다."""
+    return min(size) < target and (target not in dict(QUALITY_TABLE).values()
+                                   or max(size) < target * 16 // 9)
+
+
 # 출력 포맷 라벨 → 컨테이너
 FORMAT_TABLE: list[tuple[str, str]] = [
     ("MP4 (호환성 우선)",    "mp4"),
@@ -232,9 +240,14 @@ COOKIE_BROWSERS = frozenset({
 MEDIA_EXTENSIONS = frozenset({
     ".mp4", ".mkv", ".webm", ".mp3", ".m4a", ".opus", ".ogg",
     ".flac", ".wav", ".aac", ".mov", ".avi", ".ts", ".m2ts",
+    ".m4v", ".flv", ".f4v", ".3gp", ".3g2", ".wmv", ".mpg", ".mpeg", ".ogv",
+    ".mka", ".m4b", ".oga", ".wma",
 })
 
-VIDEO_EXTENSIONS = frozenset({".mp4", ".mkv", ".webm", ".mov", ".avi", ".ts", ".m2ts"})
+VIDEO_EXTENSIONS = frozenset({
+    ".mp4", ".mkv", ".webm", ".mov", ".avi", ".ts", ".m2ts",
+    ".m4v", ".flv", ".f4v", ".3gp", ".3g2", ".wmv", ".mpg", ".mpeg", ".ogv",
+})
 
 # 다운로드 목록 영속화. config.json 과 분리해 두어 목록이 커져도 앱 설정 읽기가
 # 느려지지 않게 한다. URL 은 재시도에 필요한 값만 남기고 토큰·쿠키성 매개변수는
@@ -624,6 +637,29 @@ def _open_public_url(request: urllib.request.Request, timeout: float):
     return response
 
 
+# 'CON.mp4' 처럼 첫 점 앞이 장치 이름이면 윈도우 10 은 파일이 아니라 장치를 연다.
+_DEVICE_NAME_RE = re.compile(r"(?i)(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[1-9¹²³]) *(\.|$)")
+
+
+def _avoid_device_name(path: str) -> str:
+    folder, name = os.path.split(path)
+    return os.path.join(folder, "_" + name) if _DEVICE_NAME_RE.match(name) else path
+
+
+# 재생목록 항목의 작업 파일에만 붙이는 표시. 저장할 때 뗀다.
+_WORK_TAG_RE = re.compile(r" \[ssak-[0-9a-f]{8}\]")
+
+
+def _tag_playlist_item(path: str, info: dict) -> str:
+    """제목은 100자에서 잘리므로 앞부분이 같은 항목끼리 작업 파일이 겹친다. 겹치면 앞 항목이 받다 만 파일에
+    다음 항목을 이어 붙인다. 한 목록에 같은 id 가 여러 번 나오기도 해서 순번도 넣는다."""
+    if info.get("playlist_index") is None:
+        return path
+    stem, ext = os.path.splitext(path)
+    key = f"{info['playlist_index']} {info.get('id')}"
+    return f"{stem} [ssak-{hashlib.sha256(key.encode('utf-8', 'replace')).hexdigest()[:8]}]{ext}"
+
+
 _SECURE_YTDL_CLASS: type | None = None
 _SECURE_YTDL_BASE: object | None = None
 
@@ -725,6 +761,10 @@ def _secure_ytdl_class():
                 getattr(req, "url", None) or getattr(req, "full_url", None))
             _validate_ytdlp_request_url(url, allow_owned_pot=True)
             return super().urlopen(req)
+
+        def prepare_filename(self, info_dict, *args, **kwargs):
+            return _tag_playlist_item(
+                _avoid_device_name(super().prepare_filename(info_dict, *args, **kwargs)), info_dict)
 
         def process_info(self, info_dict):
             candidates = info_dict.get("requested_formats") or [info_dict]
@@ -1076,7 +1116,11 @@ def _is_reparse_point(path: Path) -> bool:
 # 저장 폴더로 옮기지 못한 완성본의 이름을 작업 폴더 안에 적어 두는 파일.
 RECOVERY_LIST = "recovered.json"
 # yt-dlp 가 합치기 전의 조각에 붙이는 이름(.f137 · .fhls-1080). '.final' 같은 제목은 조각이 아니다.
-_FRAGMENT_RE = re.compile(r"(?i)\.f(\d|hls|dash|https?|mpd|m3u8|rtmp)[^.]*$")
+# 포맷 이름에는 빈칸이 없으므로 'Lap.f1 race' 도 제목이다.
+_FRAGMENT_RE = re.compile(r"(?i)\.f(\d|hls|dash|https?|mpd|m3u8|rtmp)[^.\s]*$")
+
+# yt-dlp 가 받는 중에 쓰는 이름(clip.mp4.part · clip.mp4.part-Frag3 · clip.mp4.ytdl).
+_PARTIAL_RE = re.compile(r"(?i)\.(part(-Frag\d+(\.part)?)?|ytdl)$")
 
 
 def read_recovery_list(folder: Path) -> dict:
@@ -1325,14 +1369,18 @@ def _track_ytdlp_children() -> None:
             # 그대로 물려준다. 서명된 solver 는 환경변수가 필요 없으므로 최소 환경만 준다.
             kwargs["env"] = PotProvider._environment()
         original(self, *args, **kwargs)
+        self._ssak_thread = threading.get_ident()
         _YTDLP_CHILDREN.add(self)
 
     popen.__init__ = tracked
     popen._ssak_tracked = True
 
 
-def _kill_ytdlp_children() -> None:
+def _kill_ytdlp_children(thread_id: int | None = None) -> None:
+    """thread_id 를 주면 그 다운로드 스레드가 띄운 것만 끝낸다."""
     for proc in list(_YTDLP_CHILDREN):
+        if thread_id is not None and getattr(proc, "_ssak_thread", None) != thread_id:
+            continue
         if proc.poll() is None:
             log.info("stopping leftover yt-dlp child (pid %s)", proc.pid)
             _kill_process_tree(proc)
@@ -1684,10 +1732,23 @@ def looks_like_bot_check(err: str) -> bool:
     return "not a bot" in e or "unusual traffic" in e or "captcha" in e
 
 
+# '계정이 해지되어 볼 수 없는 영상'. 'account' 가 들어 있지만 로그인해도 볼 수 없다.
+_CLOSED_ACCOUNT_RE = re.compile(
+    r"account\b[^.]*\b(terminated|deleted|suspended|closed|no longer exists?)"
+    r"|\b(terminated|deleted|suspended|closed)\b[^.]*\baccount", re.IGNORECASE)
+# 로그인하라는 말이 함께 있으면 해지된 계정이 아니다('session was closed, sign in to your account').
+_LOGIN_WORDS_RE = re.compile(
+    r"\blog(ged)?[ -]?in\b|\bsign(ed)?[ -]?in\b|authenticat|--cookies|로그인", re.IGNORECASE)
+
+
+def looks_like_closed_account(err: str) -> bool:
+    return bool(_CLOSED_ACCOUNT_RE.search(err or "")) and not _LOGIN_WORDS_RE.search(err or "")
+
+
 def looks_like_login_error(err: str) -> bool:
     """yt-dlp 오류 메시지가 '로그인/인증 필요'로 보이면 True.
     이때만 쿠키를 자동으로 한 번 더 시도한다(평소엔 쿠키를 건드리지 않음)."""
-    if looks_like_bot_check(err):
+    if looks_like_bot_check(err) or looks_like_closed_account(err):
         return False
     e = (err or "").lower()
     keys = (
@@ -1790,6 +1851,8 @@ def classify_error(err: str | None) -> str:
     for kind, pattern in _ERROR_KIND_PATTERNS:
         if pattern.search(err):
             return kind
+    if looks_like_closed_account(err):
+        return "unavailable"
     if looks_like_login_error(err):
         return "login"
     return next((kind for kind, pattern in _ERROR_KIND_FALLBACK if pattern.search(err)), "unknown")
@@ -1815,8 +1878,9 @@ def friendly_error(err: str) -> str:
         return "브라우저 쿠키를 읽지 못했습니다 — 브라우저를 닫고 다시 시도해 주세요."
     if "sign in" in e or "login" in e:
         return "로그인이 필요한 영상입니다."
-    lines = [ln.strip() for ln in err.splitlines() if ln.strip()]
-    return (lines[0] if lines else err)[:200]
+    # 조각을 받지 못한 오류는 'ERROR: \r[download] Got error: …' 라 첫 줄에 내용이 없다.
+    lines = [ln.strip() for ln in err.splitlines() if ln.strip() not in ("", "ERROR:")]
+    return (lines[0] if lines else "다운로드에 실패했습니다.")[:200]
 
 
 # ============================================================
@@ -1838,6 +1902,11 @@ class _YtdlpLogCapture:
 
     def error(self, message: str) -> None:
         self.errors.append(str(message))
+
+    def log_warnings(self) -> None:
+        """실패했을 때만 부른다. 원인이 경고에만 적혀 있는 경우가 많다."""
+        for message in self.warnings[-10:]:
+            log.info("yt-dlp warning: %s", redact_urls_in_text(message)[:300])
 
 
 @dataclass
@@ -1892,13 +1961,18 @@ class VideoAnalyzer:
         try:
             info = extract_or_raise(opts, log_capture)
         except Exception as first_exc:
+            log_capture.log_warnings()
             if (_is_set(cancel) or is_youtube(url) or "http_headers" in opts
                     or looks_like_login_error(str(first_exc))):
                 raise
             retry_capture = _YtdlpLogCapture()
             retry_opts = {**opts, "http_headers": Downloader._headers_for(url),
                           "logger": retry_capture}
-            info = extract_or_raise(retry_opts, retry_capture)
+            try:
+                info = extract_or_raise(retry_opts, retry_capture)
+            except Exception:
+                retry_capture.log_warnings()
+                raise
 
         if _is_set(cancel):
             raise yt_dlp.utils.DownloadCancelled("분석을 취소했습니다")
@@ -2238,6 +2312,7 @@ class Downloader:
         self._terminal_lock = threading.Lock()
         self._terminal_state = "running"
         self._cancel_event = threading.Event()
+        self._thread_id: int | None = None      # run() 이 도는 스레드
         # 이번 다운로드 전용 임시 폴더 (run() 이 만들고, 성공/일반 실패 때 지운다).
         self._tmpdir: str | None = None
         self._ydl = None                # 지금 받는 yt-dlp. 손상 표시를 여기서 읽는다
@@ -2262,6 +2337,8 @@ class Downloader:
         # 중복 콜백 판별용 최신 경로 맵과 실제 publish 순서 목록을 분리한다.
         self._immediate_published: dict[str, tuple[Path, Path]] = {}
         self._immediate_pairs: list[tuple[Path, Path]] = []
+        self._fragments: set[str] = set()        # 합치기 전의 영상·소리 조각. 재시도 뒤에 남아도 내보내지 않는다
+        self._whole: set[str] = set()            # 합치지 않는 파일. 제목이 조각처럼 끝날 수 있다
         self._immediate_source_stats: dict[str, tuple[int, int, int, int]] = {}
         self._unpublished: set[str] = set()      # 완성했지만 아직 저장 확정하지 못한 항목
         self._converted: dict[str, Path] = {}    # 다른 형식에서 MP4 로 바꾼 (원본 경로 → 새 파일)
@@ -2282,6 +2359,10 @@ class Downloader:
             if self._terminal_state == "running":
                 self._terminal_state = "cancelled"
                 self._cancel_event.set()
+                if self._thread_id is not None:
+                    # yt-dlp 는 ffmpeg 가 끝날 때까지 취소를 보지 않는다. 긴 MP3 변환이면 몇 분이 걸린다.
+                    threading.Thread(target=_kill_ytdlp_children, args=(self._thread_id,),
+                                     name="cancel-ffmpeg", daemon=True).start()
             return True
 
     def _raise_if_cancelled(self) -> None:
@@ -2301,6 +2382,13 @@ class Downloader:
         던져 다운로드를 즉시 멈추고, 아니면 앱 콜백으로 위임한다."""
         if self._cancel_event.is_set():
             raise yt_dlp.utils.DownloadCancelled()
+        info = d.get("info_dict") or {}
+        name, format_id = d.get("filename"), info.get("format_id")
+        # _filename 은 완성본의 이름이다. 제목이 'Quali.f1' 이면 완성본도 조각처럼 끝난다.
+        if name and Path(name).stem == Path(info.get("_filename") or "").stem:
+            self._whole.add(self._path_key(Path(name)))
+        elif name and format_id and Path(name).stem.endswith(f".f{format_id}"):
+            self._fragments.add(self._path_key(Path(name)))
         self._on_progress(d)
 
     def _postprocessor_hook(self, d: dict) -> None:
@@ -2337,7 +2425,7 @@ class Downloader:
         try:
             if (os.path.normcase(os.path.dirname(os.path.abspath(filepath)))
                     == os.path.normcase(os.path.abspath(self._tmpdir))):
-                return os.path.join(self._out_dir, os.path.basename(filepath))
+                return os.path.join(self._out_dir, _WORK_TAG_RE.sub("", os.path.basename(filepath)))
         except (OSError, ValueError):
             pass
         return filepath
@@ -2363,11 +2451,12 @@ class Downloader:
         # 플레이리스트는 첫 항목이 끝난 시점에 바로 publish하므로 _harvest보다
         # 먼저 저장 폴더가 필요하다. 이미 있으면 아무 일도 하지 않는다.
         Path(out_dir).mkdir(parents=True, exist_ok=True)
+        name = _WORK_TAG_RE.sub("", src.name)
         # 같은 volume의 일반 파일 시스템에서는 hard link가 즉시·원자적이며 기존
         # 이름을 덮어쓰지 않는다. 원본은 terminal success 전까지 그대로 남는다.
         for _ in range(1000):
             self._raise_if_cancelled()
-            dest = self._free_path(out_dir, src.name)
+            dest = self._free_path(out_dir, name)
             try:
                 os.link(src, dest)
                 return dest
@@ -2394,7 +2483,7 @@ class Downloader:
                 os.fsync(target.fileno())
             self._raise_if_cancelled()
             for _ in range(1000):
-                dest = self._free_path(out_dir, src.name)
+                dest = self._free_path(out_dir, name)
                 try:
                     if os.name == "nt":
                         # Windows rename은 목적지가 있으면 실패하므로 no-replace다.
@@ -2503,8 +2592,9 @@ class Downloader:
         if self._on_item_done is not None:
             try:
                 w, h = info.get("width"), info.get("height")
+                known = self._dims_by_name.pop(src.name, None)      # 다음 항목이 같은 이름을 다시 쓸 수 있다
                 dims = ((w, h) if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0
-                        else (self._dims_by_name.get(src.name) or self._last_dims))
+                        else (known or self._last_dims))
                 self._on_item_done("", str(dest), dims)
             except Exception:
                 log.exception("playlist item completion callback failed: %s", dest)
@@ -2568,6 +2658,7 @@ class Downloader:
                 and not p.stem.lower().endswith(".temp")
                 and ".part-" not in p.name.lower()
                 and self._path_key(p) not in self._immediate_published
+                and self._path_key(p) not in self._fragments
                 and (only is None or p in only)
             )
             Path(out_dir).mkdir(parents=True, exist_ok=True)
@@ -2652,6 +2743,7 @@ class Downloader:
                        yt-dlp 에 재투입. (옵트인 시) Playwright 로 네트워크 가로채기.
         DRM 감지 시: 우회하지 않고 즉시 안내 후 중단."""
         self._preserve_tmpdir = False
+        self._thread_id = threading.get_ident()
         self._out_dir = cfg.out_dir
         self._target_height = cfg.target_height
         self._expected_height = (
@@ -2783,6 +2875,24 @@ class Downloader:
         m = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", res.stderr or "")
         return int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]) if m else 0.0
 
+    @staticmethod
+    def _picture_size(ffmpeg_exe: Path, media: Path) -> tuple[int, int] | None:
+        """본 영상(표지 제외)의 가로·세로. 모르면 None."""
+        try:
+            res = subprocess.run(
+                [str(ffmpeg_exe), "-hide_banner", "-i", str(media)],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=20, check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        for line in (res.stderr or "").splitlines():
+            if "Stream #" in line and ": Video:" in line and "(attached pic)" not in line:
+                m = re.search(r", ([1-9]\d{1,4})x([1-9]\d{1,4})\b", line)
+                return (int(m[1]), int(m[2])) if m else None
+        return None
+
     def _replace_with_mp4(self, media: Path, converted: Path) -> None:
         """다른 형식의 원본을 변환한 MP4 로 바꾼다. 원본은 새 파일이 자리 잡은 뒤에 지운다."""
         target = self._free_path(str(media.parent), media.stem + ".mp4")
@@ -2816,6 +2926,7 @@ class Downloader:
             and p.resolve(strict=True).parent == work_root
             and p.suffix.lower() in VIDEO_EXTENSIONS
             and self._path_key(p) not in self._immediate_published
+            and self._path_key(p) not in self._fragments
             and not p.name.lower().endswith((".part", ".ytdl"))
             and not p.stem.lower().endswith(".temp")
             and ".part-" not in p.name.lower()
@@ -2931,6 +3042,16 @@ class Downloader:
                 with contextlib.suppress(OSError):
                     tmp_conv.unlink(missing_ok=True)
 
+    def _drop_partials(self) -> None:
+        """다른 포맷으로 다시 받기 전에 받다 만 파일을 지운다. 이름이 같으면 yt-dlp 가 그 뒤에 이어 붙여
+        두 화질이 섞인 파일이 된다. 이름에 포맷이 적힌 조각(.f137)은 섞이지 않으므로 이어받게 둔다."""
+        for path in Path(self._tmpdir).iterdir():
+            partial = _PARTIAL_RE.search(path.name)
+            target = path.with_name(path.name[:partial.start()]) if partial else path
+            if partial and (self._path_key(target) in self._whole or not _FRAGMENT_RE.search(target.stem)):
+                with contextlib.suppress(OSError):
+                    path.unlink()
+
     def _drop_failed_items(self) -> None:
         """재생목록에서 받기만 하고 후처리에 실패한 항목의 원본을 지운다. 끝난 항목은 이미 저장했다."""
         for path in Path(self._tmpdir).iterdir():
@@ -2946,9 +3067,22 @@ class Downloader:
             self._drop_failed_items()
         before = self.compat_failed, self.damaged
         self._ensure_mp4_compatible(cfg)
+        self._measure_unknown_sizes(cfg)
         self._note_damage(cfg, self._ydl)
         self.compat_failed |= before[0]
         self.damaged |= before[1]
+
+    def _measure_unknown_sizes(self, cfg: DownloadConfig) -> None:
+        """사이트가 해상도를 알려 주지 않은 영상은 받은 파일에서 읽는다. 고른 화질보다 낮으면 알려야 한다."""
+        ffmpeg_exe = Path(cfg.ffmpeg_dir or "") / ("ffmpeg.exe" if sys.platform == "win32" else "ffmpeg")
+        if cfg.is_audio_only or not cfg.ffmpeg_dir or not self._tmpdir or not ffmpeg_exe.is_file():
+            return
+        for path in Path(self._tmpdir).iterdir():
+            if (path.suffix.lower() in VIDEO_EXTENSIONS and path.name not in self._dims_by_name
+                    and self._path_key(path) not in self._fragments and path.is_file()):
+                size = self._picture_size(ffmpeg_exe, path)
+                if size:
+                    self._dims_by_name[path.name] = size
 
     def _note_damage(self, cfg: DownloadConfig, ydl) -> None:
         """받은 직후에 본 손상과, 고쳐지지 않고 남은 시간 단위 0 을 damaged 로 알린다."""
@@ -3076,6 +3210,9 @@ class Downloader:
             if i > 0:                       # 첫 시도는 조용히, 재시도부터 안내
                 self._on_status(f"{label}…")
             try:
+                if i > 0 and any(extra.get(key) != plan[i - 1][1].get(key)
+                                 for key in ("format", "format_sort", "extractor_args")):
+                    self._drop_partials()
                 log.info("download attempt %d: %s", i + 1, label)
                 log_capture = _YtdlpLogCapture()
                 # 재생목록에서는 한 항목의 로그인/삭제/네트워크 실패가 전체를
@@ -3086,7 +3223,7 @@ class Downloader:
                     "ignoreerrors": "only_download",      # True 면 변환 실패까지 삼켜 완료로 본다
                     "logger": log_capture,
                 }
-                with _guarded_youtube_dl(attempt_opts) as ydl:
+                with _guarded_youtube_dl(attempt_opts, self._cancel_event) as ydl:
                     total, success, failed = self._extract_with_item_errors(
                         ydl, cfg, log_capture)
                 self._finish_files(cfg)
@@ -3140,6 +3277,7 @@ class Downloader:
                 safe_msg = redact_urls_in_text(msg)
                 log.info("attempt failed (%s): %s", label,
                          (safe_msg.splitlines()[-1] if safe_msg else "")[:160])
+                log_capture.log_warnings()
                 # 디스크에 못 쓴 거라면 방식을 바꿔 받아봐야 똑같이 실패한다.
                 if looks_like_output_error(msg):
                     log.error("output write failed; stopping retries")
@@ -3150,6 +3288,7 @@ class Downloader:
         # ── 2단계: yt-dlp 가 전부 실패 → 직접 스트림 탐색 ──────
         if not self._cancel_event.is_set():
             try:
+                self._drop_partials()
                 if self._try_stage2(cfg, base):
                     self._finish_files(cfg)
                     self._harvest(cfg.out_dir)
@@ -3180,7 +3319,8 @@ class Downloader:
         if not self._tmpdir:
             raise RuntimeError("안전한 다운로드 작업 폴더가 준비되지 않았습니다")
         opts: dict = {
-            "outtmpl": "%(title)s.%(ext)s",
+            # 제목이 아주 길면 윈도우 경로 제한에 걸려 저장하지 못하므로 이름만 줄인다.
+            "outtmpl": "%(title).100s.%(ext)s",
             # 받기·합치기·후처리를 전부 이번 실행 전용 작업 폴더 안에서 끝낸다.
             # 저장 폴더에는 완성된 파일만 _harvest()가 transaction으로 publish한다.
             "paths": {"home": self._tmpdir, "temp": self._tmpdir},
@@ -3348,7 +3488,7 @@ class Downloader:
         opts = {**base, "format": "best", "http_headers": self._headers_for(cfg.url)}
         try:
             manifest_url = validate_public_http_url(manifest_url)
-            with _guarded_youtube_dl(opts) as ydl:
+            with _guarded_youtube_dl(opts, self._cancel_event) as ydl:
                 self._ydl = ydl
                 ydl.download([manifest_url])
             return True
@@ -3885,6 +4025,18 @@ class FfmpegInstaller:
 #  서비스: 사용자 설정 영속화
 # ============================================================
 
+def _read_locked_json(path: Path, **options) -> object:
+    """JSON 파일을 읽는다. 백신·백업 프로그램이 잠깐 잡고 있으면 1초까지 다시 해 본다."""
+    for left in range(10, -1, -1):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f, **options)
+        except PermissionError:
+            if not left:
+                raise
+            time.sleep(0.1)
+
+
 class Settings:
     """작은 JSON 설정 저장소. process-local writer 직렬화 + unique temp + replace."""
 
@@ -3896,14 +4048,19 @@ class Settings:
         key = os.path.normcase(os.path.abspath(str(self.path)))
         with self._locks_guard:
             self._write_lock = self._path_locks.setdefault(key, threading.RLock())
+        self._unread = False             # 읽지 못한 설정 파일이 남아 있어, 덮어쓰기 전에 따로 보관해야 하는지
 
     def load(self) -> dict:
         with self._write_lock:
             try:
-                with open(self.path, encoding="utf-8") as f:
-                    data = json.load(f)
-                return data if isinstance(data, dict) else {}
-            except (OSError, ValueError):
+                data = _read_locked_json(self.path)
+                self._unread = not isinstance(data, dict)
+                return {} if self._unread else data
+            except FileNotFoundError:
+                return {}
+            except (OSError, ValueError, RecursionError):
+                self._unread = True
+                log.warning("settings could not be read", exc_info=True)
                 return {}
 
     def save(self, data: dict) -> bool:
@@ -3911,6 +4068,10 @@ class Settings:
         with self._write_lock:
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
+                if self._unread:         # 보관하지 못하면(아직 잠겨 있으면) 저장도 하지 않는다
+                    with contextlib.suppress(FileNotFoundError):
+                        shutil.copyfile(self.path, self.path.with_name(self.path.name + ".bak"))
+                    self._unread = False
                 fd, raw_tmp = tempfile.mkstemp(
                     prefix=self.path.name + ".", suffix=".tmp",
                     dir=str(self.path.parent), text=True,
@@ -4112,16 +4273,18 @@ class DownloadHistory:
         def __init__(self, path: Path, lock: threading.RLock):
             self.path = path
             self._write_lock = lock
+            self.unread = False          # 읽지 못한 목록 파일이 남아 있어, 덮어쓰기 전에 따로 보관해야 하는지
 
         def load(self) -> dict:
             with self._write_lock:
                 try:
-                    with open(self.path, encoding="utf-8") as f:
-                        data = json.load(f, parse_int=_json_int)
-                    return data if isinstance(data, dict) else {}
+                    data = _read_locked_json(self.path, parse_int=_json_int)
+                    self.unread = not isinstance(data, dict)
+                    return {} if self.unread else data
                 except FileNotFoundError:
                     return {}
                 except (OSError, ValueError, RecursionError):
+                    self.unread = True
                     log.warning("download history could not be read", exc_info=True)
                     return {}
 
@@ -4130,6 +4293,10 @@ class DownloadHistory:
             with self._write_lock:
                 try:
                     self.path.parent.mkdir(parents=True, exist_ok=True)
+                    if self.unread:      # 보관하지 못하면(아직 잠겨 있으면) 저장도 하지 않는다
+                        with contextlib.suppress(FileNotFoundError):
+                            shutil.copyfile(self.path, self.path.with_name(self.path.name + ".bak"))
+                        self.unread = False
                     fd, raw_tmp = tempfile.mkstemp(
                         prefix=self.path.name + ".", suffix=".tmp",
                         dir=str(self.path.parent), text=True,
@@ -4228,6 +4395,7 @@ class DownloadHistory:
         data = self.store.load()
         raw_items = data.get("items")
         if not isinstance(raw_items, list):
+            self.store.unread = True         # 덮어쓰기 전에 보관한다
             return {}, []
         self.needs_rewrite = False
         items: dict[str, dict] = {}
@@ -4401,6 +4569,7 @@ def _reveal_in_explorer(path: Path) -> bool:
     if sys.platform != "win32":
         return False
     try:
+        import ctypes
         ole32 = ctypes.windll.ole32
         shell32 = ctypes.windll.shell32
         ole32.CoInitialize.argtypes = [ctypes.c_void_p]
@@ -4844,7 +5013,8 @@ class Api:
         size_bytes = int(item.get("size_bytes") or 0)
         status = str(item.get("status") or "error")
         candidates = files or ([path] if path else [])
-        file_exists = any(Path(p).is_file() for p in candidates)
+        # Path.is_file 은 끊긴 네트워크 드라이브·접근 거부에서 예외를 내 화면 전체를 못 띄운다.
+        file_exists = any(os.path.isfile(p) for p in candidates)
         kept = recovery_folder(item.get("recovery_dir")) if status != "done" else None
         return {
             "id": item.get("id"),
@@ -4981,6 +5151,10 @@ class Api:
                              cfg: DownloadConfig) -> None:
         try:
             dl.run(cfg)
+        except Exception as e:      # 받는 중에 드라이브가 빠진 경우 등. 알리지 않으면 '받는 중'에 멈춰 있다
+            log.exception("download worker failed")
+            self._on_done(job_id, False, DOWNLOAD_CANCELLED if dl._cancel_event.is_set()
+                          else friendly_error(str(e)))
         finally:
             with self._state_lock:
                 self._active.pop(job_id, None)
@@ -5148,6 +5322,7 @@ class Api:
                        for job_id in self._history_order
                        if job_id in self._history_items]
             update_prefs = self._update_alert_prefs()
+        quality, fmt = cfg.get("quality"), cfg.get("format")      # 깨졌거나 예전 판의 값이면 기본값으로 돌아간다
         return {
             "app_title": APP_TITLE,
             "maximized": self._maxed,
@@ -5157,8 +5332,8 @@ class Api:
             "ffmpeg_status": list(self._ffmpeg_status),
             "tos_accepted": cfg.get("tos_accepted") == TOS_VERSION,
             "save_dir": self._save_dir_from(cfg),
-            "quality": cfg.get("quality", "1080p (FHD)"),
-            "format": cfg.get("format", FORMAT_TABLE[0][0]),
+            "quality": quality if self._valid_choice(quality, QUALITY_TABLE) else "1080p (FHD)",
+            "format": fmt if self._valid_choice(fmt, FORMAT_TABLE) else FORMAT_TABLE[0][0],
             "cookie_opt_in": cfg.get("cookie_opt_in") is True,
             "smart_mode": cfg.get("smart_mode") is True,
             "update_auto_check": update_prefs["auto_check_enabled"],
@@ -5656,6 +5831,9 @@ class Api:
             decision = self._pending_update
         if decision is None or not decision.latest_version:
             return {"ok": False, "error": "업데이트 정보를 찾지 못했습니다"}
+        if self._update.state == "ready":       # 이미 받아 두었으면 다시 받지 않고 설치 단계로 돌아간다
+            self._js_call("appUpdate", "ready", 100, "", False)
+            return {"ok": True}
         reason = self._update.start(decision.latest_version)
         if reason:
             return {"ok": False, "error": reason}
@@ -5935,7 +6113,7 @@ class Api:
                 dims_list = list(self._job_dims.get(jid) or [])
                 dims = dims_list[0] if dims_list else None
                 warn = any(
-                    isinstance(target, int) and target > 0 and min(pair) < target
+                    isinstance(target, int) and target > 0 and below_quality(pair, target)
                     for pair in dims_list
                 )
                 size_bytes = 0

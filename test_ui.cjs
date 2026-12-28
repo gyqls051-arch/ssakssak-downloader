@@ -789,3 +789,26 @@ test('report button sends the error kind, and says what to do when the browser f
  assert.match(broken.toast(),/열지 못했습니다/);
  assert.equal((html.match(/>문제 보내기</g)||[]).length,2);
 });
+// ---------------- 스마트 모드: 기본값과 취소 ----------------
+test('smart mode keeps the MP3 default',async()=>{
+ const q='음성만 (MP3)';
+ const ui=await open({analyze:async url=>({ok:true,url,title:'곡',qualities:['1080p (FHD)',q],quality:q})},{smart:true,quality:q});
+ ui.paste('https://e.com/1');await flush();
+ assert.equal(ui.calls.find(c=>c[0]==='start_download')[3],q);
+});
+test('smart mode can be cancelled while it analyses',async()=>{
+ const answer=deferred();const ui=await open({analyze:()=>answer.promise},{smart:true});
+ ui.paste('https://e.com/1');await flush();
+ assert.equal(ui.ids.smartStop.style.display,'');
+ const request=ui.calls.find(c=>c[0]==='analyze')[2];assert.ok(request);
+ vm.runInContext("stopSmart()",ui.ctx);await flush();
+ assert.deepEqual(ui.calls.filter(c=>c[0]==='cancel_analysis'),[['cancel_analysis',request]]);
+ assert.equal(ui.ctx.isStarting(),false);assert.equal(ui.ids.smartStop.style.display,'none');
+ answer.resolve({ok:true,url:'https://e.com/1',title:'늦은 영상',qualities:['1080p (FHD)'],quality:'1080p (FHD)'});await flush();
+ assert.equal(ui.count('start_download'),0);
+});
+test('a refused format offers the app update',async()=>{
+ const ui=await open({analyze:async()=>({ok:false,error:'Requested format is not available',error_kind:'quality'})});
+ ui.paste('https://e.com/1');await flush();
+ assert.notEqual(ui.ids.mErrUpdate.style.display,'none');
+});

@@ -751,6 +751,13 @@ def test_friendly_error_explains_real_cause():
     assert main.friendly_error("진짜 원인\n  -> 경로 조각") == "진짜 원인"
 
 
+def test_friendly_error_never_shows_a_bare_error_label():
+    """영상 조각을 받지 못한 오류는 'ERROR: ' 바로 뒤에서 줄이 바뀐다."""
+    raw = "ERROR: \r[download] Got error: HTTP Error 404: Not Found. Giving up after 10 retries"
+    assert main.friendly_error(raw).startswith("[download] Got error: HTTP Error 404")
+    assert main.friendly_error("ERROR: ") == "다운로드에 실패했습니다."
+
+
 # --------------- 작업 폴더 → 저장 폴더 옮기기 (_harvest) ---------------
 
 def test_free_path_uniquifies(tmp_path):
@@ -3528,6 +3535,7 @@ def _webm_job(monkeypatch, tmp_path, made, name="demo.webm", audio="opus", secon
     monkeypatch.setattr(main.sys, "platform", "win32")
     monkeypatch.setattr(Downloader, "_inspect_mp4_streams", staticmethod(lambda *a: ("vp9", audio, "", False)))
     monkeypatch.setattr(Downloader, "_media_seconds", staticmethod(lambda *a: seconds))
+    monkeypatch.setattr(Downloader, "_picture_size", staticmethod(lambda *a: None))
 
     class Proc:
         returncode, stderr = 0, None
@@ -3740,3 +3748,459 @@ def test_report_problem_opens_or_returns_copy_text(monkeypatch, opened):
     assert len(seen) == 1 and result["ok"] is opened
     if not opened:
         assert seen[0] in result["copy"]
+
+
+def test_a_soundless_fragment_left_before_a_retry_is_not_saved(tmp_path):
+    work, out = tmp_path / "work", tmp_path / "out"
+    work.mkdir(), out.mkdir()
+    dl = _dl()
+    dl._tmpdir = str(work)
+    for name, format_id in (("영상.f137.mp4", "137"), ("랩.f1.mp4", "18")):   # 뒤쪽은 제목이 조각처럼 생긴 완성본
+        (work / name).write_bytes(b"x")
+        dl._progress_hook({"status": "finished", "filename": str(work / name), "info_dict": {"format_id": format_id}})
+    (work / "영상.mp4").write_bytes(b"video")
+    assert sorted(main.Path(p).name for p in dl._harvest(str(out))) == ["랩.f1.mp4", "영상.mp4"]
+
+
+def test_a_title_that_ends_like_the_chosen_format_is_saved(tmp_path):
+    """합치지 않는 1번 포맷의 'Quali.f1.mp4' 는 완성본이고, 합치기 전의 'Quali.f1.f1.mp4' 는 조각이다."""
+    work, out = tmp_path / "work", tmp_path / "out"
+    work.mkdir(), out.mkdir()
+    dl = _dl()
+    dl._tmpdir = str(work)
+    for name in ("Quali.f1.mp4", "Quali.f1.f1.mp4"):
+        (work / name).write_bytes(b"x")
+        dl._progress_hook({"status": "finished", "filename": str(work / name),
+                           "info_dict": {"format_id": "1", "_filename": str(work / "Quali.f1.mp4")}})
+    assert [main.Path(p).name for p in dl._harvest(str(out))] == ["Quali.f1.mp4"]
+
+
+@pytest.mark.parametrize("err, kind", [
+    ("This video is no longer available because the YouTube account associated with this video has been terminated.",
+     "unavailable"),
+    ("The uploader has closed their YouTube account", "unavailable"),
+    ("This account is private", "login"),
+    ("Log in to your account to watch this video", "login"),
+    ("Login required: your session was closed, sign in to your account", "login"),
+    ("This account is private; log in. Cookies were deleted for this account", "login"),
+    ("This content is only visible to logged-in users, the account owner closed comments", "login"),
+    ("The blog in this account was deleted", "unavailable"),
+])
+def test_a_closed_account_does_not_ask_for_a_login(err, kind):
+    assert main.classify_error(err) == kind
+    assert main.looks_like_login_error(err) is (kind == "login")      # 쿠키로 다시 시도할지
+
+
+def test_an_unreadable_history_is_kept_before_it_is_replaced(monkeypatch, tmp_path):
+    path = tmp_path / "history.json"
+    path.write_text('{"items": [', encoding="utf-8")
+    history = main.DownloadHistory(path, tmp_path / "thumbs")
+    assert history.load() == ({}, [])
+    with monkeypatch.context() as patch:
+        patch.setattr(main.shutil, "copyfile", lambda *a: (_ for _ in ()).throw(PermissionError()))
+        assert history.save({}, []) is False                     # 아직 잠겨 있으면 원본을 건드리지 않는다
+    assert path.read_text(encoding="utf-8") == '{"items": ['
+    assert history.save({}, []) is True
+    assert (tmp_path / "history.json.bak").read_text(encoding="utf-8") == '{"items": ['
+
+
+def test_retry_after_a_refused_install_returns_to_the_install_step(api, monkeypatch):
+    calls = []
+    monkeypatch.setattr(api, "_js_call", lambda *a: calls.append(a))
+    api._pending_update = type("Decision", (), {"latest_version": "99.0.0"})()
+    api._update = type("Update", (), {"state": "ready", "start": lambda self, v: pytest.fail("다시 받으면 안 된다")})()
+    assert api.start_app_update() == {"ok": True}
+    assert calls == [("appUpdate", "ready", 100, "", False)]
+
+
+def test_warnings_are_logged_without_private_urls(caplog):
+    capture = main._YtdlpLogCapture()
+    capture.warning("n challenge failed https://e.com/v?token=secret")
+    with caplog.at_level("INFO"):
+        capture.log_warnings()
+    assert "n challenge failed" in caplog.text and "secret" not in caplog.text
+
+
+def test_reveal_selects_the_file(monkeypatch, tmp_path):
+    import ctypes
+    from unittest import mock
+    windll = mock.MagicMock()
+    windll.ole32.CoInitialize.return_value = 0
+    windll.shell32.SHOpenFolderAndSelectItems.return_value = 0
+    monkeypatch.setattr(ctypes, "windll", windll, raising=False)
+    monkeypatch.setattr(main.sys, "platform", "win32")
+    assert main._reveal_in_explorer(tmp_path / "a.mp4") is True
+
+
+def test_an_unreachable_saved_file_does_not_stop_the_window_from_loading(api, monkeypatch, tmp_path):
+    """저장 폴더였던 네트워크 드라이브가 끊기면 파일 확인이 '없음'이 아니라 오류로 끝난다."""
+    saved = tmp_path / "nas" / "영상.mp4"
+    api._history_items[_job(1)] = _entry(1, files=[str(saved)], path=str(saved), save_root=str(saved.parent))
+    api._history_order.insert(0, _job(1))
+    stat = main.Path.stat
+
+    def unreachable(self, **kwargs):
+        if self.name == saved.name:
+            raise OSError(22, "네트워크 위치에 연결할 수 없습니다")
+        return stat(self, **kwargs)
+    monkeypatch.setattr(main.Path, "stat", unreachable)
+    item = api.get_init()["history"][0]
+    assert (item["id"], item["fileExists"]) == (_job(1), False)
+
+
+def test_a_drive_removed_during_a_playlist_ends_the_job_with_an_error(api, monkeypatch):
+    """앞 영상을 저장한 뒤 작업 폴더가 사라져도 '받는 중'에 멈추지 않는다."""
+    class RemovedDrive(_OneFileYDL):
+        def download(self, urls):
+            super().download(urls)
+            home = main.Path(self.opts["paths"]["home"])
+            self._ssak_item_complete({"id": "1", "playlist_index": 1, "filepath": str(home / self.name)})
+            main.shutil.rmtree(home)
+            raise OSError("[WinError 3] 지정된 경로를 찾을 수 없습니다")
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", RemovedDrive)
+    monkeypatch.setattr(Downloader, "_ensure_mp4_compatible", lambda self, cfg: None)
+    job = _start(api, 1)
+    _wait(lambda: not api._active)
+    assert api._history_items[job]["status"] == "error"
+    assert [args[0] for name, args in api._window.calls if name == "dlError"] == [job]
+
+
+@pytest.mark.parametrize("ext", ["m4v", "flv", "3gp", "wmv"])
+def test_less_common_video_files_are_saved_too(monkeypatch, tmp_path, ext):
+    """직접 링크나 오래된 사이트가 주는 형식. 다 받아 놓고 '받을 항목이 없다'고 버리지 않는다."""
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", type("OldSite", (_OneFileYDL,), {"name": f"영상.{ext}"}))
+    monkeypatch.setattr(Downloader, "_try_stage2", lambda self, c, b: False)
+    done = []
+    dl = Downloader(on_progress=lambda d: None, on_done=lambda ok, e: done.append(ok))
+    dl.run(_cfg(url="https://s.com/v", out_dir=str(tmp_path / "out")))
+    assert done == [True]
+    assert [p.name for p in (tmp_path / "out").iterdir() if p.is_file()] == [f"영상.{ext}"]
+
+
+def _lock_for(monkeypatch, path, times):
+    """path 를 처음 times 번 열 때 다른 프로그램이 잡고 있는 것처럼 실패시킨다."""
+    import builtins
+    real, left = open, [times]
+
+    def locked(file, *args, **kwargs):
+        if str(file) == str(path) and left[0]:
+            left[0] -= 1
+            raise PermissionError(13, "Permission denied")
+        return real(file, *args, **kwargs)
+    monkeypatch.setattr(builtins, "open", locked)
+    monkeypatch.setattr(main.time, "sleep", lambda seconds: None)
+
+
+def test_a_briefly_locked_settings_or_history_file_is_read_again(monkeypatch, tmp_path):
+    config = tmp_path / "config.json"
+    config.write_text('{"save_dir": "D:/video"}', encoding="utf-8")
+    _lock_for(monkeypatch, config, 3)
+    assert Settings(config).load() == {"save_dir": "D:/video"}
+    history = tmp_path / "history.json"
+    history.write_text(json.dumps({"items": [_entry(1)]}), encoding="utf-8")
+    _lock_for(monkeypatch, history, 3)
+    assert main.DownloadHistory(history, tmp_path / "thumbs").load()[1] == [_job(1)]
+
+
+@pytest.mark.parametrize("raw", ['{"save_dir": "D:/vid', "[]", "[" * 200_000],
+                         ids=["truncated", "list", "nested"])
+def test_unreadable_settings_are_kept_before_they_are_replaced(tmp_path, raw):
+    config = tmp_path / "config.json"
+    config.write_text(raw, encoding="utf-8")
+    settings = Settings(config)
+    assert settings.load() == {}
+    assert settings.save({"quality": "1080p (FHD)"}) is True
+    assert (tmp_path / "config.json.bak").read_text(encoding="utf-8") == raw
+    assert Settings(config).load() == {"quality": "1080p (FHD)"}
+
+
+def test_cancelling_stops_the_converter_that_ytdlp_started(monkeypatch, tmp_path):
+    """취소하면 이 다운로드의 ffmpeg 만 끝내고, 동시에 받는 다른 다운로드의 것은 두어야 한다."""
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    popen = type("Popen", (subprocess.Popen,), {})
+    monkeypatch.setattr(main.yt_dlp.utils, "Popen", popen)
+    monkeypatch.setattr(main, "_YTDLP_EXECUTABLES", {sys.executable})
+    main._track_ytdlp_children()
+    command = [sys.executable, "-c", "import time; time.sleep(60)"]
+    other, mine, done = popen(command), [], []
+
+    class Converting(_OneFileYDL):
+        def download(self, urls):
+            mine.append(popen(command))
+            mine[0].wait()
+            raise RuntimeError("Postprocessing: audio conversion failed")
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", Converting)
+    dl = Downloader(on_progress=lambda d: None, on_done=lambda ok, e: done.append((ok, e)))
+    thread = threading.Thread(target=dl.run, args=(_cfg(url="https://s.com/v", out_dir=str(tmp_path / "out")),))
+    thread.start()
+    try:
+        _wait(lambda: mine)
+        assert dl.cancel() is True
+        thread.join(10)
+        assert not thread.is_alive() and done == [(False, DOWNLOAD_CANCELLED)]
+        assert len(mine) == 1 and other.poll() is None
+    finally:
+        for proc in (*mine, other):
+            proc.kill()
+            proc.wait()
+        thread.join(10)
+
+
+@pytest.mark.parametrize("name, safe", [
+    ("CON.mp4", "_CON.mp4"), ("aux.f137.mp4", "_aux.f137.mp4"), ("Nul .mp4", "_Nul .mp4"),
+    ("com1.live.mp4", "_com1.live.mp4"), ("Con Air.mp4", "Con Air.mp4"), ("com10.mp4", "com10.mp4"),
+    ("콘.mp4", "콘.mp4"), ("🎬.mp4", "🎬.mp4"),
+])
+def test_a_title_that_is_a_windows_device_name_gets_a_usable_file_name(tmp_path, name, safe):
+    assert main._avoid_device_name(os.path.join(str(tmp_path), name)) == os.path.join(str(tmp_path), safe)
+    assert main._avoid_device_name(name) == safe
+
+
+def test_ytdlp_uses_the_usable_file_name(tmp_path):
+    if not hasattr(main.yt_dlp, "__path__"):
+        pytest.skip("실제 yt-dlp 가 필요합니다")
+    dl = _dl()
+    dl._tmpdir = str(tmp_path)
+    base = dl._base_opts(_cfg(url="https://s.com/v", out_dir=str(tmp_path)))
+    with main._guarded_youtube_dl({key: base[key] for key in ("outtmpl", "paths", "quiet", "no_warnings")}) as ydl:
+        for title, name in (("AUX", "_AUX.mp4"), ("영상", "영상.mp4")):
+            info = {"id": "1", "title": title, "ext": "mp4"}
+            assert os.path.basename(ydl.prepare_filename(info)) == name
+            assert os.path.basename(ydl.prepare_filename(info, "temp")) == name
+
+
+@pytest.mark.parametrize("quality, fmt", [(5, ["MP4"]), ("999p", "WEBM"), (None, None)])
+def test_unknown_saved_choices_fall_back_to_the_defaults(api, quality, fmt):
+    """화면은 이 값을 글자로 다루고 그대로 다운로드에 쓴다. 모르는 값이면 화면이 멈추거나 매번 거절된다."""
+    api._cfg.update(quality=quality, format=fmt)
+    init = api.get_init()
+    assert (init["quality"], init["format"]) == ("1080p (FHD)", FORMAT_TABLE[0][0])
+    api._cfg.update(quality=init["qualities"][-1], format=init["formats"][-1])
+    kept = api.get_init()
+    assert (kept["quality"], kept["format"]) == (init["qualities"][-1], init["formats"][-1])
+
+
+def test_a_history_without_a_usable_list_is_kept_before_it_is_replaced(tmp_path):
+    path = tmp_path / "history.json"
+    path.write_text('{"items": {"0": "영상"}}', encoding="utf-8")
+    history = main.DownloadHistory(path, tmp_path / "thumbs")
+    assert history.load() == ({}, [])
+    assert history.save({}, []) is True
+    assert (tmp_path / "history.json.bak").read_text(encoding="utf-8") == '{"items": {"0": "영상"}}'
+
+
+def test_a_retry_in_another_format_does_not_continue_the_old_partial_file(monkeypatch, tmp_path):
+    """yt-dlp 는 '영상.mp4.part' 가 있으면 그 길이부터 이어받는다. 포맷이 바뀌었으면 처음부터 받아야 한다."""
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    resumed = []
+
+    class Resuming(_OneFileYDL):
+        def download(self, urls):
+            home, low = main.Path(self.opts["paths"]["home"]), self.opts["format"] == "worst"
+            part, other = home / "영상.mp4.part", home / "영상.f137.mp4.part"
+            start = part.stat().st_size if part.exists() else 0
+            resumed.append((self.opts["format"], start, other.exists()))
+            with open(part, "ab") as f:
+                f.write((b"low-quality" if low else b"HIGH")[start:])
+            other.write_bytes(b"x")
+            (home / "영상.mp4.ytdl").write_bytes(b"{}")
+            (home / "영상.mp4.part-Frag3.part").write_bytes(b"x")
+            if not low:
+                raise RuntimeError("HTTP Error 403: Forbidden")
+            part.rename(home / "영상.mp4")
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", Resuming)
+    monkeypatch.setattr(Downloader, "_ensure_mp4_compatible", lambda self, cfg: None)
+    done = []
+    dl = Downloader(on_progress=lambda d: None, on_done=lambda ok, e: done.append(ok))
+    cfg = _cfg(url="https://s.com/v", out_dir=str(tmp_path / "out"))
+    cfg.ffmpeg_dir = str(tmp_path)
+    dl.run(cfg)
+    assert done == [True]
+    assert (tmp_path / "out" / "영상.mp4").read_bytes() == b"low-quality"
+    assert [start for _format, start, _other in resumed] == [0, 4, 0, 0]      # 같은 포맷이면 이어받는다
+    assert resumed[-1][2] is True                                              # 포맷이 적힌 조각은 남긴다
+
+
+def test_no_partial_file_is_mistaken_for_a_title(tmp_path):
+    names = ["clip.part one.mp4", "clip.mp4", "a.mp4.part", "a.mp4.ytdl", "a.mp4.part-Frag12", "a.f137.mp4.part"]
+    for name in names:
+        (tmp_path / name).write_bytes(b"x")
+    dl = _dl()
+    dl._tmpdir = str(tmp_path)
+    dl._drop_partials()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["a.f137.mp4.part", "clip.mp4", "clip.part one.mp4"]
+
+
+def test_a_partial_file_whose_title_looks_like_a_fragment_is_dropped(tmp_path):
+    """'Lap.f1 race' 는 제목이고, 합치지 않는 18번 포맷의 'Quali.f1' 도 제목이다. 이어받으면 두 화질이 섞인다."""
+    names = ["Lap.f1 race.mp4.part", "Quali.f1.mp4.part", "Quali.f1.f18.mp4.part", "a.fhls-1080_drc.mp4.part"]
+    dl = _dl()
+    dl._tmpdir = str(tmp_path)
+    for name in names:
+        (tmp_path / name).write_bytes(b"x")
+    dl._progress_hook({"status": "downloading", "filename": str(tmp_path / "Quali.f1.mp4"),
+                       "info_dict": {"format_id": "18", "_filename": str(tmp_path / "Quali.f1.mp4")}})
+    dl._drop_partials()
+    assert sorted(p.name for p in tmp_path.iterdir()) == names[2:]
+
+
+def test_cancelling_reaches_a_download_that_is_still_reading_the_page(monkeypatch, tmp_path):
+    """받기 전 주소·재생목록을 읽는 동안에는 진행 알림이 없어, 네트워크 요청이 취소 신호를 봐야 한다."""
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    reading, done = [], []
+
+    class Reading(_OneFileYDL):
+        def download(self, urls):
+            reading.append(self)
+            for _ in range(250):                                # 재생목록의 다음 쪽들
+                if main._is_set(getattr(self, "_ssak_cancel", None)):
+                    raise main.yt_dlp.utils.DownloadCancelled()
+                main.time.sleep(0.02)
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", Reading)
+    monkeypatch.setattr(Downloader, "_try_stage2", lambda self, c, b: False)
+    dl = Downloader(on_progress=lambda d: None, on_done=lambda ok, e: done.append((ok, e)))
+    thread = threading.Thread(target=dl.run, args=(_cfg(url="https://s.com/v", out_dir=str(tmp_path / "out")),))
+    thread.start()
+    _wait(lambda: reading)
+    dl.cancel()
+    thread.join(2)
+    ended = not thread.is_alive()
+    thread.join(10)
+    assert ended and done == [(False, DOWNLOAD_CANCELLED)]
+
+
+def test_a_size_the_site_did_not_tell_is_read_from_the_saved_file(monkeypatch, tmp_path):
+    """해상도를 모르는 사이트에서 1080p 를 고르고 360p 를 받으면 '낮은 화질' 로 알려야 한다."""
+    asked, told = [], []
+    monkeypatch.setattr(main.sys, "platform", "win32")
+    monkeypatch.setattr(Downloader, "_ensure_mp4_compatible", lambda self, cfg: None)
+    monkeypatch.setattr(Downloader, "_picture_size",
+                        staticmethod(lambda exe, media: asked.append(media.name) or (640, 360)))
+    work = tmp_path / "work"
+    work.mkdir()
+    for name in ("unknown.mp4", "known.mp4", "sound.mp3"):
+        (work / name).write_bytes(b"x")
+    (tmp_path / "ffmpeg.exe").write_bytes(b"MZ")
+    dl = Downloader(on_progress=lambda d: None, on_done=lambda ok, e: None,
+                    on_item_done=lambda vid, path, dims=None: told.append((main.Path(path).name, dims)))
+    dl._tmpdir, dl._dims_by_name = str(work), {"known.mp4": (1920, 1080), "sound.mp3": None}
+    cfg = _cfg(out_dir=str(tmp_path / "out"))
+    dl._finish_files(cfg)
+    assert asked == []                                          # FFmpeg 가 없으면 읽지 않는다
+    cfg.ffmpeg_dir = str(tmp_path)
+    dl._finish_files(cfg)
+    dl._harvest(cfg.out_dir)
+    assert asked == ["unknown.mp4"]
+    assert dict(told)["unknown.mp4"] == (640, 360) and dict(told)["known.mp4"] == (1920, 1080)
+
+
+@pytest.mark.parametrize("text, size", [
+    ("  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(tv), 1080x1920 [SAR 1:1 DAR 9:16], 30 fps", (1080, 1920)),
+    ("  Stream #0:0: Video: vp9 (Profile 0), yuv420p(tv), 640x360, 30 fps", (640, 360)),
+    ("  Stream #0:1: Video: mjpeg, yuvj420p, 640x640 (attached pic)", None),
+    ("  Stream #0:0: Audio: aac, 44100 Hz", None),
+])
+def test_picture_size_ignores_the_cover(monkeypatch, tmp_path, text, size):
+    monkeypatch.setattr(main.subprocess, "run", lambda *a, **k: main.subprocess.CompletedProcess(a, 1, "", text))
+    assert Downloader._picture_size(tmp_path / "ffmpeg.exe", tmp_path / "a.mp4") == size
+
+
+@pytest.mark.parametrize("size, target, lower", [
+    ((1920, 800), 1080, False), ((800, 1920), 1080, False), ((1440, 1080), 1080, False), ((854, 356), 480, False),
+    ((1280, 720), 1080, True), ((1280, 534), 1080, True), ((640, 360), 1080, True),
+    ((1920, 800), 800, False), ((1440, 600), 800, True),        # 사이트가 알려 준 최고 화질이 1920×800
+])
+def test_a_wide_or_tall_film_of_the_chosen_quality_is_not_marked_lower(api, monkeypatch, size, target, lower):
+    def run(self, cfg):
+        path = main.Path(cfg.out_dir) / "v1.mp4"
+        path.write_bytes(b"video")
+        self._expected_height = target
+        self._on_item_done("", str(path), size)
+        self._on_done(True, None)
+
+    monkeypatch.setattr(Downloader, "run", run)
+    _start(api, 1)
+    _wait(lambda: not api._active)
+    assert [args[1]["warn"] for name, args in api._window.calls if name == "dlDone"] == [lower]
+
+
+def _engine_reads(monkeypatch, result):
+    """진짜 yt-dlp 가 페이지 대신 이 결과를 읽은 것으로 하고 받게 한다."""
+    if not hasattr(main.yt_dlp.YoutubeDL, "process_ie_result"):
+        pytest.skip("실제 yt-dlp 가 필요합니다")
+    page = {"extractor": "t", "extractor_key": "T", "webpage_url": "https://example.com/v"}
+    monkeypatch.setattr(main.yt_dlp.YoutubeDL, "extract_info", lambda self, url, download=True, **kw:
+                        self.process_ie_result({**page, **result(page)}, download=download))
+
+
+def test_real_ytdlp_saves_a_title_that_ends_like_the_chosen_format(monkeypatch, local_site, tmp_path):
+    files, base = local_site
+    files["/v.mp4"] = _mp4(), "video/mp4"
+    _engine_reads(monkeypatch, lambda page: {"id": "v", "title": "Quali.f1", "formats": [
+        {"format_id": "1", "url": base + "/v.mp4", "ext": "mp4", "vcodec": "h264", "acodec": "aac"}]})
+    _, done = _run("https://example.com/v", tmp_path / "out")
+    assert done == [(True, None)]
+    assert [p.name for p in (tmp_path / "out").iterdir()] == ["Quali.f1.mp4"]
+
+
+def test_playlist_items_whose_long_titles_start_alike_do_not_share_a_work_file(tmp_path):
+    if not hasattr(main.yt_dlp, "__path__"):
+        pytest.skip("실제 yt-dlp 가 필요합니다")
+    work, out, long = tmp_path / "work", tmp_path / "out", "k" * 100
+    work.mkdir()
+    dl = _dl()
+    dl._tmpdir, dl._out_dir = str(work), str(out)
+    base = dl._base_opts(_cfg(url="https://s.com/l", out_dir=str(out)))
+    items = [{"id": vid, "title": f"{long} lesson {n}", "ext": "mp4", "playlist_index": n}
+             for n, vid in ((1, "a"), (2, "b"), (3, "b"))]                  # 같은 id 를 쓰는 목록도 있다
+    with main._guarded_youtube_dl({key: base[key] for key in ("outtmpl", "paths", "quiet", "no_warnings")}) as ydl:
+        paths = [main.Path(ydl.prepare_filename(item)) for item in items]
+        assert paths[0] == main.Path(ydl.prepare_filename(items[0], "temp"))       # 다시 시도하면 이어받는다
+        assert main.Path(ydl.prepare_filename({**items[0], "playlist_index": None})).name == long + ".mp4"
+    assert len(set(paths)) == 3
+    for path, item in zip(paths, items):
+        path.write_bytes(item["title"].encode())
+        assert dl._final_path(str(path)) == str(out / f"{long}.mp4")
+        dl._playlist_item_complete({**item, "filepath": str(path)}, _cfg(out_dir=str(out)))
+    assert {p.name: p.read_bytes()[-1:] for p in out.iterdir()} == {
+        f"{long}.mp4": b"1", f"{long} (2).mp4": b"2", f"{long} (3).mp4": b"3"}
+
+
+def test_real_ytdlp_does_not_continue_the_previous_item_of_a_playlist(monkeypatch, local_site, tmp_path):
+    """앞 항목이 받다가 끊겨 '.part' 가 남아도, 이름이 같은 다음 항목은 처음부터 받는다."""
+    first, second = b"1" * 200_000, _mp4()
+    asked = []
+
+    class Cutting(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+
+        def do_GET(self):
+            asked.append((self.path, self.headers.get("Range")))
+            start = int(re.search(r"\d+", self.headers.get("Range") or "0")[0])
+            if self.path == "/1.mp4" and len([p for p, _ in asked if p == "/1.mp4"]) > 1:
+                return self.send_error(404)
+            body = first if self.path == "/1.mp4" else second
+            self.send_response(206 if self.headers.get("Range") else 200)
+            self.send_header("Content-Type", "video/mp4")
+            if self.headers.get("Range"):
+                self.send_header("Content-Range", f"bytes {start}-{len(body) - 1}/{len(body)}")
+            self.send_header("Content-Length", str(len(body) - start))
+            self.end_headers()
+            self.wfile.write(body[start:start + (100 if self.path == "/1.mp4" else len(body))])
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Cutting)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    _engine_reads(monkeypatch, lambda page: {"_type": "playlist", "id": "l", "title": "l", "entries": [
+        {**page, "id": f"v{n}", "title": "k" * 100 + f" lesson {n}", "formats": [
+            {"format_id": "1", "url": f"{base}/{n}.mp4", "ext": "mp4", "vcodec": "h264", "acodec": "aac"}]}
+        for n in (1, 2)]})
+    try:
+        _, done = _run("https://example.com/l", tmp_path / "out", download_playlist=True)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert done == [(True, "2개 중 1개 저장, 1개 실패")]
+    assert asked[0][0] == "/1.mp4" and asked[-1] in (("/2.mp4", None), ("/2.mp4", "bytes=0-"))
+    assert {p.name: p.read_bytes() for p in (tmp_path / "out").iterdir()} == {"k" * 100 + ".mp4": second}
