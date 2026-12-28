@@ -1095,6 +1095,9 @@ RECOVERY_LIST = "recovered.json"
 # yt-dlp 가 합치기 전의 조각에 붙이는 이름(.f137 · .fhls-1080). '.final' 같은 제목은 조각이 아니다.
 _FRAGMENT_RE = re.compile(r"(?i)\.f(\d|hls|dash|https?|mpd|m3u8|rtmp)[^.]*$")
 
+# yt-dlp 가 받는 중에 쓰는 이름(clip.mp4.part · clip.mp4.part-Frag3 · clip.mp4.ytdl).
+_PARTIAL_RE = re.compile(r"(?i)\.(part(-Frag\d+(\.part)?)?|ytdl)$")
+
 
 def read_recovery_list(folder: Path) -> dict:
     try:
@@ -2982,6 +2985,15 @@ class Downloader:
                 with contextlib.suppress(OSError):
                     tmp_conv.unlink(missing_ok=True)
 
+    def _drop_partials(self) -> None:
+        """다른 포맷으로 다시 받기 전에 받다 만 파일을 지운다. 이름이 같으면 yt-dlp 가 그 뒤에 이어 붙여
+        두 화질이 섞인 파일이 된다. 이름에 포맷이 적힌 조각(.f137)은 섞이지 않으므로 이어받게 둔다."""
+        for path in Path(self._tmpdir).iterdir():
+            partial = _PARTIAL_RE.search(path.name)
+            if partial and not _FRAGMENT_RE.search(Path(path.name[:partial.start()]).stem):
+                with contextlib.suppress(OSError):
+                    path.unlink()
+
     def _drop_failed_items(self) -> None:
         """재생목록에서 받기만 하고 후처리에 실패한 항목의 원본을 지운다. 끝난 항목은 이미 저장했다."""
         for path in Path(self._tmpdir).iterdir():
@@ -3127,6 +3139,9 @@ class Downloader:
             if i > 0:                       # 첫 시도는 조용히, 재시도부터 안내
                 self._on_status(f"{label}…")
             try:
+                if i > 0 and any(extra.get(key) != plan[i - 1][1].get(key)
+                                 for key in ("format", "format_sort", "extractor_args")):
+                    self._drop_partials()
                 log.info("download attempt %d: %s", i + 1, label)
                 log_capture = _YtdlpLogCapture()
                 # 재생목록에서는 한 항목의 로그인/삭제/네트워크 실패가 전체를
@@ -3202,6 +3217,7 @@ class Downloader:
         # ── 2단계: yt-dlp 가 전부 실패 → 직접 스트림 탐색 ──────
         if not self._cancel_event.is_set():
             try:
+                self._drop_partials()
                 if self._try_stage2(cfg, base):
                     self._finish_files(cfg)
                     self._harvest(cfg.out_dir)

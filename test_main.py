@@ -3961,3 +3961,45 @@ def test_a_history_without_a_usable_list_is_kept_before_it_is_replaced(tmp_path)
     assert history.load() == ({}, [])
     assert history.save({}, []) is True
     assert (tmp_path / "history.json.bak").read_text(encoding="utf-8") == '{"items": {"0": "영상"}}'
+
+
+def test_a_retry_in_another_format_does_not_continue_the_old_partial_file(monkeypatch, tmp_path):
+    """yt-dlp 는 '영상.mp4.part' 가 있으면 그 길이부터 이어받는다. 포맷이 바뀌었으면 처음부터 받아야 한다."""
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    resumed = []
+
+    class Resuming(_OneFileYDL):
+        def download(self, urls):
+            home, low = main.Path(self.opts["paths"]["home"]), self.opts["format"] == "worst"
+            part, other = home / "영상.mp4.part", home / "영상.f137.mp4.part"
+            start = part.stat().st_size if part.exists() else 0
+            resumed.append((self.opts["format"], start, other.exists()))
+            with open(part, "ab") as f:
+                f.write((b"low-quality" if low else b"HIGH")[start:])
+            other.write_bytes(b"x")
+            (home / "영상.mp4.ytdl").write_bytes(b"{}")
+            (home / "영상.mp4.part-Frag3.part").write_bytes(b"x")
+            if not low:
+                raise RuntimeError("HTTP Error 403: Forbidden")
+            part.rename(home / "영상.mp4")
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", Resuming)
+    monkeypatch.setattr(Downloader, "_ensure_mp4_compatible", lambda self, cfg: None)
+    done = []
+    dl = Downloader(on_progress=lambda d: None, on_done=lambda ok, e: done.append(ok))
+    cfg = _cfg(url="https://s.com/v", out_dir=str(tmp_path / "out"))
+    cfg.ffmpeg_dir = str(tmp_path)
+    dl.run(cfg)
+    assert done == [True]
+    assert (tmp_path / "out" / "영상.mp4").read_bytes() == b"low-quality"
+    assert [start for _format, start, _other in resumed] == [0, 4, 0, 0]      # 같은 포맷이면 이어받는다
+    assert resumed[-1][2] is True                                              # 포맷이 적힌 조각은 남긴다
+
+
+def test_no_partial_file_is_mistaken_for_a_title(tmp_path):
+    names = ["clip.part one.mp4", "clip.mp4", "a.mp4.part", "a.mp4.ytdl", "a.mp4.part-Frag12", "a.f137.mp4.part"]
+    for name in names:
+        (tmp_path / name).write_bytes(b"x")
+    dl = _dl()
+    dl._tmpdir = str(tmp_path)
+    dl._drop_partials()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["a.f137.mp4.part", "clip.mp4", "clip.part one.mp4"]
