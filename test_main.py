@@ -3887,3 +3887,35 @@ def test_unreadable_settings_are_kept_before_they_are_replaced(tmp_path, raw):
     assert settings.save({"quality": "1080p (FHD)"}) is True
     assert (tmp_path / "config.json.bak").read_text(encoding="utf-8") == raw
     assert Settings(config).load() == {"quality": "1080p (FHD)"}
+
+
+def test_cancelling_stops_the_converter_that_ytdlp_started(monkeypatch, tmp_path):
+    """취소하면 이 다운로드의 ffmpeg 만 끝내고, 동시에 받는 다른 다운로드의 것은 두어야 한다."""
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    popen = type("Popen", (subprocess.Popen,), {})
+    monkeypatch.setattr(main.yt_dlp.utils, "Popen", popen)
+    monkeypatch.setattr(main, "_YTDLP_EXECUTABLES", {sys.executable})
+    main._track_ytdlp_children()
+    command = [sys.executable, "-c", "import time; time.sleep(60)"]
+    other, mine, done = popen(command), [], []
+
+    class Converting(_OneFileYDL):
+        def download(self, urls):
+            mine.append(popen(command))
+            mine[0].wait()
+            raise RuntimeError("Postprocessing: audio conversion failed")
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", Converting)
+    dl = Downloader(on_progress=lambda d: None, on_done=lambda ok, e: done.append((ok, e)))
+    thread = threading.Thread(target=dl.run, args=(_cfg(url="https://s.com/v", out_dir=str(tmp_path / "out")),))
+    thread.start()
+    try:
+        _wait(lambda: mine)
+        assert dl.cancel() is True
+        thread.join(10)
+        assert not thread.is_alive() and done == [(False, DOWNLOAD_CANCELLED)]
+        assert len(mine) == 1 and other.poll() is None
+    finally:
+        for proc in (*mine, other):
+            proc.kill()
+            proc.wait()
+        thread.join(10)

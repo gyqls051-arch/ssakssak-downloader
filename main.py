@@ -1330,14 +1330,18 @@ def _track_ytdlp_children() -> None:
             # 그대로 물려준다. 서명된 solver 는 환경변수가 필요 없으므로 최소 환경만 준다.
             kwargs["env"] = PotProvider._environment()
         original(self, *args, **kwargs)
+        self._ssak_thread = threading.get_ident()
         _YTDLP_CHILDREN.add(self)
 
     popen.__init__ = tracked
     popen._ssak_tracked = True
 
 
-def _kill_ytdlp_children() -> None:
+def _kill_ytdlp_children(thread_id: int | None = None) -> None:
+    """thread_id 를 주면 그 다운로드 스레드가 띄운 것만 끝낸다."""
     for proc in list(_YTDLP_CHILDREN):
+        if thread_id is not None and getattr(proc, "_ssak_thread", None) != thread_id:
+            continue
         if proc.poll() is None:
             log.info("stopping leftover yt-dlp child (pid %s)", proc.pid)
             _kill_process_tree(proc)
@@ -2261,6 +2265,7 @@ class Downloader:
         self._terminal_lock = threading.Lock()
         self._terminal_state = "running"
         self._cancel_event = threading.Event()
+        self._thread_id: int | None = None      # run() 이 도는 스레드
         # 이번 다운로드 전용 임시 폴더 (run() 이 만들고, 성공/일반 실패 때 지운다).
         self._tmpdir: str | None = None
         self._ydl = None                # 지금 받는 yt-dlp. 손상 표시를 여기서 읽는다
@@ -2306,6 +2311,10 @@ class Downloader:
             if self._terminal_state == "running":
                 self._terminal_state = "cancelled"
                 self._cancel_event.set()
+                if self._thread_id is not None:
+                    # yt-dlp 는 ffmpeg 가 끝날 때까지 취소를 보지 않는다. 긴 MP3 변환이면 몇 분이 걸린다.
+                    threading.Thread(target=_kill_ytdlp_children, args=(self._thread_id,),
+                                     name="cancel-ffmpeg", daemon=True).start()
             return True
 
     def _raise_if_cancelled(self) -> None:
@@ -2680,6 +2689,7 @@ class Downloader:
                        yt-dlp 에 재투입. (옵트인 시) Playwright 로 네트워크 가로채기.
         DRM 감지 시: 우회하지 않고 즉시 안내 후 중단."""
         self._preserve_tmpdir = False
+        self._thread_id = threading.get_ident()
         self._out_dir = cfg.out_dir
         self._target_height = cfg.target_height
         self._expected_height = (
