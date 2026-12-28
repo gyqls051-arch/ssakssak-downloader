@@ -4878,7 +4878,8 @@ class Api:
         size_bytes = int(item.get("size_bytes") or 0)
         status = str(item.get("status") or "error")
         candidates = files or ([path] if path else [])
-        file_exists = any(Path(p).is_file() for p in candidates)
+        # Path.is_file 은 끊긴 네트워크 드라이브·접근 거부에서 예외를 내 화면 전체를 못 띄운다.
+        file_exists = any(os.path.isfile(p) for p in candidates)
         kept = recovery_folder(item.get("recovery_dir")) if status != "done" else None
         return {
             "id": item.get("id"),

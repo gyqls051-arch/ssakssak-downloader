@@ -3804,3 +3804,19 @@ def test_reveal_selects_the_file(monkeypatch, tmp_path):
     monkeypatch.setattr(ctypes, "windll", windll, raising=False)
     monkeypatch.setattr(main.sys, "platform", "win32")
     assert main._reveal_in_explorer(tmp_path / "a.mp4") is True
+
+
+def test_an_unreachable_saved_file_does_not_stop_the_window_from_loading(api, monkeypatch, tmp_path):
+    """저장 폴더였던 네트워크 드라이브가 끊기면 파일 확인이 '없음'이 아니라 오류로 끝난다."""
+    saved = tmp_path / "nas" / "영상.mp4"
+    api._history_items[_job(1)] = _entry(1, files=[str(saved)], path=str(saved), save_root=str(saved.parent))
+    api._history_order.insert(0, _job(1))
+    stat = main.Path.stat
+
+    def unreachable(self, **kwargs):
+        if self.name == saved.name:
+            raise OSError(22, "네트워크 위치에 연결할 수 없습니다")
+        return stat(self, **kwargs)
+    monkeypatch.setattr(main.Path, "stat", unreachable)
+    item = api.get_init()["history"][0]
+    assert (item["id"], item["fileExists"]) == (_job(1), False)
