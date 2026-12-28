@@ -1839,6 +1839,11 @@ class _YtdlpLogCapture:
     def error(self, message: str) -> None:
         self.errors.append(str(message))
 
+    def log_warnings(self) -> None:
+        """실패했을 때만 부른다. 원인이 경고에만 적혀 있는 경우가 많다."""
+        for message in self.warnings[-10:]:
+            log.info("yt-dlp warning: %s", redact_urls_in_text(message)[:300])
+
 
 @dataclass
 class AnalysisResult:
@@ -1892,13 +1897,18 @@ class VideoAnalyzer:
         try:
             info = extract_or_raise(opts, log_capture)
         except Exception as first_exc:
+            log_capture.log_warnings()
             if (_is_set(cancel) or is_youtube(url) or "http_headers" in opts
                     or looks_like_login_error(str(first_exc))):
                 raise
             retry_capture = _YtdlpLogCapture()
             retry_opts = {**opts, "http_headers": Downloader._headers_for(url),
                           "logger": retry_capture}
-            info = extract_or_raise(retry_opts, retry_capture)
+            try:
+                info = extract_or_raise(retry_opts, retry_capture)
+            except Exception:
+                retry_capture.log_warnings()
+                raise
 
         if _is_set(cancel):
             raise yt_dlp.utils.DownloadCancelled("분석을 취소했습니다")
@@ -3146,6 +3156,7 @@ class Downloader:
                 safe_msg = redact_urls_in_text(msg)
                 log.info("attempt failed (%s): %s", label,
                          (safe_msg.splitlines()[-1] if safe_msg else "")[:160])
+                log_capture.log_warnings()
                 # 디스크에 못 쓴 거라면 방식을 바꿔 받아봐야 똑같이 실패한다.
                 if looks_like_output_error(msg):
                     log.error("output write failed; stopping retries")
