@@ -3820,3 +3820,20 @@ def test_an_unreachable_saved_file_does_not_stop_the_window_from_loading(api, mo
     monkeypatch.setattr(main.Path, "stat", unreachable)
     item = api.get_init()["history"][0]
     assert (item["id"], item["fileExists"]) == (_job(1), False)
+
+
+def test_a_drive_removed_during_a_playlist_ends_the_job_with_an_error(api, monkeypatch):
+    """앞 영상을 저장한 뒤 작업 폴더가 사라져도 '받는 중'에 멈추지 않는다."""
+    class RemovedDrive(_OneFileYDL):
+        def download(self, urls):
+            super().download(urls)
+            home = main.Path(self.opts["paths"]["home"])
+            self._ssak_item_complete({"id": "1", "playlist_index": 1, "filepath": str(home / self.name)})
+            main.shutil.rmtree(home)
+            raise OSError("[WinError 3] 지정된 경로를 찾을 수 없습니다")
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", RemovedDrive)
+    monkeypatch.setattr(Downloader, "_ensure_mp4_compatible", lambda self, cfg: None)
+    job = _start(api, 1)
+    _wait(lambda: not api._active)
+    assert api._history_items[job]["status"] == "error"
+    assert [args[0] for name, args in api._window.calls if name == "dlError"] == [job]

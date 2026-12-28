@@ -5016,6 +5016,10 @@ class Api:
                              cfg: DownloadConfig) -> None:
         try:
             dl.run(cfg)
+        except Exception as e:      # 받는 중에 드라이브가 빠진 경우 등. 알리지 않으면 '받는 중'에 멈춰 있다
+            log.exception("download worker failed")
+            self._on_done(job_id, False, DOWNLOAD_CANCELLED if dl._cancel_event.is_set()
+                          else friendly_error(str(e)))
         finally:
             with self._state_lock:
                 self._active.pop(job_id, None)
