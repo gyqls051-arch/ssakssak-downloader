@@ -176,6 +176,9 @@ def ui_download(process, kind: str, ffmpeg: Path) -> None:
     shown = drive(process, "state").get("texts", "")
     check(f"window: paste, popup, save {kind}", bool(saved) and wanted and "완료" in shown,
           f"{[str(p) for p in saved]} {lines} {result} after: {shown[:500]}")
+    if kind == "video":         # the clip is 64x64 while the popup's choice says 1080p
+        check("window: the row tells the real picture size", "64×64" in shown and "요청 화질보다 낮음" in shown,
+              shown[shown.find("update-smoke"):][:200])
 
 
 def log_errors() -> list[str]:

@@ -31,6 +31,7 @@ DATA = ROOT / "data"
 for folder in (SAVE, MEDIA, DATA):
     folder.mkdir()
 os.environ["SSAK_DOWNLOADER_CONFIG_DIR"] = str(DATA)
+sys.argv[0] = str(Path(__file__).resolve())          # pywebview looks this folder up after the change of folder
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(APP))
 os.chdir(APP)
@@ -230,7 +231,7 @@ def prepare_media() -> None:
              "-map", "0:v", "-map", "1:v", "-map", "2:v", "-map", "2:a", "-c", "copy", "-f", "dash",
              "-adaptation_sets", "id=0,streams=0,1,2 id=1,streams=3", "-seg_duration", "1",
              "-init_seg_name", f"{kind}-i$RepresentationID$.m4s", "-media_seg_name",
-             f"{kind}-$RepresentationID$-$Number$.m4s", MEDIA / f"{kind}.mpd")
+             f"{kind}-$RepresentationID$-$Number$.m4s", (MEDIA / f"{kind}.mpd").as_posix())
     # HLS: one playlist per quality
     lines = ["#EXTM3U"]
     for height, width, rate in ((360, 640, 500000), (720, 1280, 1500000), (1080, 1920, 3000000)):
@@ -245,6 +246,15 @@ def page(name: str, title: str, body: str) -> None:
     (MEDIA / name).write_text(
         f'<!doctype html><html><head><meta charset="utf-8"><title>{title}</title>'
         f'<meta property="og:title" content="{title}"></head><body>{body}</body></html>', encoding="utf-8")
+
+
+def described(name: str, title: str, media: str) -> None:
+    """A page that describes its video the way search engines read it (JSON-LD): the title arrives unchanged."""
+    (MEDIA / name).write_text('<!doctype html><html><head><meta charset="utf-8"><title>-</title>'
+        '<script type="application/ld+json">' + json.dumps({
+            "@context": "https://schema.org", "@type": "VideoObject", "name": title, "duration": "PT4S",
+            "description": "-", "uploadDate": "2026-01-01", "contentUrl": url(media),
+            "thumbnailUrl": url("cover.jpg")}) + "</script></head><body></body></html>", encoding="utf-8")
 
 
 def feed(name: str, title: str, items: list[tuple[str, str]]) -> None:
@@ -337,11 +347,7 @@ def local_addresses_stay_refused(api):
 
 @test
 def analysis_popup(api):
-    (MEDIA / "info.html").write_text('<!doctype html><html><head><meta charset="utf-8"><title>-</title>'
-        '<script type="application/ld+json">' + json.dumps({
-            "@context": "https://schema.org", "@type": "VideoObject", "name": "한글 영상 제목", "duration": "PT4S",
-            "description": "-", "uploadDate": "2026-01-01", "contentUrl": url("wide.mpd"),
-            "thumbnailUrl": url("cover.jpg")}) + "</script></head><body></body></html>", encoding="utf-8")
+    described("info.html", "한글 영상 제목", "wide.mpd")
     found = api.analyze(url("info.html"), job())
     labels = found.get("qualities", [])
     check("popup shows the page's title", found.get("title") == "한글 영상 제목", found.get("title") or found)
@@ -383,8 +389,21 @@ def lower_quality_is_reported(api):
     out = get(api, url("low.html"), Q[1080])
     seen = look(out["files"][0]) if out["files"] else {}
     sent = [code for _, code in api._window.calls if "dlDone" in code and out["id"] in code]
-    check("360p only source, 1080p chosen: warned", seen.get("size") == (640, 360) and
-          (out["item"].get("warn") is True), f"{seen} {brief(out)} {sent}")
+    check("360p file of unknown size, 1080p chosen: shown as 360p with a notice", seen.get("size") == (640, 360) and
+          out["item"].get("warn") is True and "640\\u00d7360" in "".join(sent), f"{seen} {brief(out)} {sent}")
+    (MEDIA / "low.m3u8").write_text("\n".join((MEDIA / "master.m3u8").read_text("utf-8").splitlines()[:3]) + "\n", encoding="utf-8")
+    out = get(api, url("낮은 화질 목록@low.m3u8"), Q[1080])
+    check("360p only stream, 1080p chosen: notice", out["item"].get("warn") is True
+          and look(out["files"][0])["size"] == (640, 360), brief(out))
+
+
+@test
+def missing_parts(api):
+    (MEDIA / "gone.m3u8").write_text("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nno0.ts\n#EXTINF:1,\nno1.ts\n#EXT-X-ENDLIST\n",
+                                     encoding="utf-8")
+    out = get(api, url("조각이 없는 영상@gone.m3u8"), Q[None])
+    text = out["item"].get("status_text", "")
+    check("missing parts end with a cause", out["status"] == "error" and text.strip() not in ("", "ERROR:"), brief(out))
 
 
 @test
@@ -449,8 +468,7 @@ def names(api):
     cases = {"odd characters": '물음표? 별* "따옴표" <꺾쇠> 파이프| 콜론: 끝점.', "150 letters": "아주긴제목" * 30,
              "120 emoji": "😀" * 120, "device name CON": "CON", "device name com1.live": "com1.live"}
     for label, title in cases.items():
-        page("name.html", title.replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;"),
-             '<video><source src="/v360.mp4" type="video/mp4"></video>')
+        described("name.html", title, "v360.mp4")
         done = get(api, url("name.html"), Q[None])
         seen = look(done["files"][0]) if done["files"] and done["files"][0].is_file() else {}
         check(f"title with {label}", seen.get("size") == (640, 360) and seen["decodes"]
@@ -560,9 +578,15 @@ def cancel_while_reading(api):
 @test
 def manifest_in_page(api):
     page("player.html", "매니페스트 영상", '<script>var cfg = {"src": "http:\\/\\/%s\\/master.m3u8"};</script>' % HOST)
-    out = get(api, url("player.html"), Q[None])
+    address = url("player.html")
+    found = api.analyze(address, job())
+    print("   the popup's analysis of such a page:", found.get("ok"), found.get("error"))
+    jid = job()                                 # the second stage itself, which starts only after an analysis
+    api.start_download(jid, address, Q[None], MP4, api._remember_analysis(address, None, None), False, False, "", "")
+    state = finish(api, jid)[0]
+    out = {"status": state, "found": {}, "files": [Path(p) for p in api._job_files.get(jid, [])], "item": api._history_items[jid]}
     seen = look(out["files"][0]) if out["files"] else {}
-    check("stream address hidden in an unknown page", bool(seen) and seen["video"] == "h264" and seen["decodes"],
+    check("second stage finds a stream address in an unknown page", bool(seen) and seen["video"] == "h264" and seen["decodes"],
           seen or brief(out))
 
 
@@ -630,7 +654,7 @@ def drive_disappears(api):
     real = ROOT / "usb"
     real.mkdir()
     subprocess.run(["subst", "U:", str(real)], check=True)
-    feed("usb.xml", "이동식 드라이브", [("하나", "a1@v360.mp4"), ("둘", "slow/a2@big.mp4")])
+    feed("usb.xml", "이동식 드라이브", [("하나", "a1@v360.mp4"), ("둘", "slow/a2@small.mp4")])
     api._cfg["save_dir"] = "U:\\받기"
     try:
         jid, _, started = begin(api, url("usb.xml"), Q[None], playlist=True)
@@ -639,6 +663,7 @@ def drive_disappears(api):
             time.sleep(0.05)
         time.sleep(1)
         subprocess.run(["subst", "U:", "/d"], check=True)
+        print("   first item was saved before the drive went:", bool(api._job_files.get(jid)))
         state = finish(api, jid, timeout=60)[0]
         check("drive removed during a playlist ends with a message", state in ("done", "error")
               and jid not in api._active, f"{state} {brief({'item': api._history_items[jid], 'status': state, 'found': {}, 'files': []})} {started}")
@@ -676,7 +701,7 @@ def damaged_choices(api):
 
 @test
 def known_sites(api):
-    kinds = main.yt_dlp.extractor.list_extractor_classes()
+    kinds = list(main.yt_dlp.extractor.gen_extractor_classes())
     samples = {"YouTube": "https://www.youtube.com/watch?v=aaaaaaaaaaa", "Instagram": "https://www.instagram.com/reel/AAAAAAAAAAA/",
                "Vimeo": "https://vimeo.com/123456789", "TikTok": "https://www.tiktok.com/@name/video/7000000000000000000",
                "Twitter": "https://x.com/name/status/1234567890123456789", "Facebook": "https://www.facebook.com/watch/?v=1234567890",
