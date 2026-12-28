@@ -299,6 +299,7 @@
         <input id="linkInput" type="text" aria-label="영상 링크" placeholder="영상 링크를 입력하세요" autocomplete="off" spellcheck="false"
                oninput="renderPasteLabel()" onkeydown="if(event.key==='Enter' && !event.isComposing) pasteAnalyze()">
         <button class="main big js-start" id="pasteBtn" onclick="pasteAnalyze()"><svg class="ico"><use href="#i-paste"/></svg><span id="pasteLbl">링크 붙여넣기</span></button>
+        <button class="mid" id="smartStop" onclick="stopSmart()" style="display:none">취소</button>
       </div>
       <div class="tools">
         <button class="bare js-smart" id="smartBtn" role="switch" aria-checked="false" onclick="toggleSmart()" title="켜면 붙여넣기 즉시 기본 화질로 다운로드합니다"><svg class="ico"><use href="#i-bolt"/></svg>스마트 모드<span class="switch"></span></button>
@@ -854,9 +855,18 @@ async function analyzeUrl(url, requestId){
   catch(e) { return { ok:false, error:String((e && e.message) || e) }; }
 }
 
+let stopSmart = () => {};      // 스마트 모드 분석을 취소하는 버튼이 부른다
 async function smartDownload(url){
   const before = linkBox().value.trim();
-  const r = await analyzeUrl(url);
+  const id = newJobId();
+  $('smartStop').style.display = '';
+  const r = await Promise.race([analyzeUrl(url, id), new Promise(resolve => {
+    stopSmart = () => { resolve(null); Promise.resolve(api().cancel_analysis(id)).catch(() => {}); }; })]);
+  $('smartStop').style.display = 'none';
+  if(!r){                                       // 취소하면 링크를 칸에 남긴다
+    if(!linkBox().value.trim()){ linkBox().value = url; renderPasteLabel(); }
+    return;
+  }
   if(!r.ok){ openPaste(); showModalError('영상 정보를 가져오지 못했습니다', r, () => analyzeInModal(url), url); return; }
   const now = linkBox().value.trim();
   if(now && now !== before && now !== url){ toast('링크가 바뀌어 앞서 넣은 링크는 받지 않았습니다'); return; }
@@ -928,7 +938,6 @@ function smartQuality(r){
   let q = S.init.quality;
   const qs = r.qualities || [];
   if(!qs.includes(q)) q = r.quality;
-  if((q||'').includes('음성만')) q = qs.find(x => !x.includes('음성만')) || r.quality;
   return q;
 }
 
@@ -1464,8 +1473,8 @@ function renderStatus(){
   $('ffFill').style.width = ffPct === null ? '40%' : ffPct + '%';
   [$('folderName'), ...document.querySelectorAll('.js-folder')].forEach(el => {
     el.textContent = folderOf(S.saveDir); el.title = S.saveDir; });
-  const fmt = S.init.format, audio = (S.init.quality||'').includes('음성만');
-  $('fmtNow').textContent = !fmt ? '' : audio && S.smart ? subBadge('', fmt).trim() : subBadge(S.init.quality, fmt).replace(' ', ' · ');
+  const fmt = S.init.format;
+  $('fmtNow').textContent = !fmt ? '' : subBadge(S.init.quality, fmt).replace(' ', ' · ');
   $('stRetry').style.display = S.ffmpegRetry ? '' : 'none';
   const t = tally();
   const results = [['완료', t.done], ['실패', t.failed], ['취소', t.cancelled], ['중단', t.interrupted]]
