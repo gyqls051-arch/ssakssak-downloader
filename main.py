@@ -1684,10 +1684,16 @@ def looks_like_bot_check(err: str) -> bool:
     return "not a bot" in e or "unusual traffic" in e or "captcha" in e
 
 
+# '계정이 해지되어 볼 수 없는 영상'. 'account' 가 들어 있지만 로그인해도 볼 수 없다.
+_CLOSED_ACCOUNT_RE = re.compile(
+    r"account\b[^.]*\b(terminated|deleted|suspended|closed|no longer exists?)"
+    r"|\b(terminated|deleted|suspended|closed)\b[^.]*\baccount", re.IGNORECASE)
+
+
 def looks_like_login_error(err: str) -> bool:
     """yt-dlp 오류 메시지가 '로그인/인증 필요'로 보이면 True.
     이때만 쿠키를 자동으로 한 번 더 시도한다(평소엔 쿠키를 건드리지 않음)."""
-    if looks_like_bot_check(err):
+    if looks_like_bot_check(err) or _CLOSED_ACCOUNT_RE.search(err or ""):
         return False
     e = (err or "").lower()
     keys = (
@@ -1790,6 +1796,8 @@ def classify_error(err: str | None) -> str:
     for kind, pattern in _ERROR_KIND_PATTERNS:
         if pattern.search(err):
             return kind
+    if _CLOSED_ACCOUNT_RE.search(err):
+        return "unavailable"
     if looks_like_login_error(err):
         return "login"
     return next((kind for kind, pattern in _ERROR_KIND_FALLBACK if pattern.search(err)), "unknown")
