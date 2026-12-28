@@ -3919,3 +3919,25 @@ def test_cancelling_stops_the_converter_that_ytdlp_started(monkeypatch, tmp_path
             proc.kill()
             proc.wait()
         thread.join(10)
+
+
+@pytest.mark.parametrize("name, safe", [
+    ("CON.mp4", "_CON.mp4"), ("aux.f137.mp4", "_aux.f137.mp4"), ("Nul .mp4", "_Nul .mp4"),
+    ("com1.live.mp4", "_com1.live.mp4"), ("Con Air.mp4", "Con Air.mp4"), ("com10.mp4", "com10.mp4"),
+    ("콘.mp4", "콘.mp4"), ("🎬.mp4", "🎬.mp4"),
+])
+def test_a_title_that_is_a_windows_device_name_gets_a_usable_file_name(tmp_path, name, safe):
+    assert main._avoid_device_name(os.path.join(str(tmp_path), name)) == os.path.join(str(tmp_path), safe)
+    assert main._avoid_device_name(name) == safe
+
+
+def test_ytdlp_uses_the_usable_file_name(tmp_path):
+    if not hasattr(main.yt_dlp, "__path__"):
+        pytest.skip("실제 yt-dlp 가 필요합니다")
+    dl = _dl()
+    dl._tmpdir = str(tmp_path)
+    with main._guarded_youtube_dl(dl._base_opts(_cfg(url="https://s.com/v", out_dir=str(tmp_path)))) as ydl:
+        for title, name in (("AUX", "_AUX.mp4"), ("영상", "영상.mp4")):
+            info = {"id": "1", "title": title, "ext": "mp4"}
+            assert os.path.basename(ydl.prepare_filename(info)) == name
+            assert os.path.basename(ydl.prepare_filename(info, "temp")) == name

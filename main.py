@@ -629,6 +629,15 @@ def _open_public_url(request: urllib.request.Request, timeout: float):
     return response
 
 
+# 'CON.mp4' 처럼 첫 점 앞이 장치 이름이면 윈도우 10 은 파일이 아니라 장치를 연다.
+_DEVICE_NAME_RE = re.compile(r"(?i)(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[1-9¹²³]) *(\.|$)")
+
+
+def _avoid_device_name(path: str) -> str:
+    folder, name = os.path.split(path)
+    return os.path.join(folder, "_" + name) if _DEVICE_NAME_RE.match(name) else path
+
+
 _SECURE_YTDL_CLASS: type | None = None
 _SECURE_YTDL_BASE: object | None = None
 
@@ -730,6 +739,9 @@ def _secure_ytdl_class():
                 getattr(req, "url", None) or getattr(req, "full_url", None))
             _validate_ytdlp_request_url(url, allow_owned_pot=True)
             return super().urlopen(req)
+
+        def prepare_filename(self, *args, **kwargs):
+            return _avoid_device_name(super().prepare_filename(*args, **kwargs))
 
         def process_info(self, info_dict):
             candidates = info_dict.get("requested_formats") or [info_dict]
