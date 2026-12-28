@@ -4138,16 +4138,19 @@ class DownloadHistory:
         def __init__(self, path: Path, lock: threading.RLock):
             self.path = path
             self._write_lock = lock
+            self.unread = False          # 읽지 못한 목록 파일이 남아 있어, 덮어쓰기 전에 따로 보관해야 하는지
 
         def load(self) -> dict:
             with self._write_lock:
                 try:
                     with open(self.path, encoding="utf-8") as f:
                         data = json.load(f, parse_int=_json_int)
-                    return data if isinstance(data, dict) else {}
+                    self.unread = not isinstance(data, dict)
+                    return {} if self.unread else data
                 except FileNotFoundError:
                     return {}
                 except (OSError, ValueError, RecursionError):
+                    self.unread = True
                     log.warning("download history could not be read", exc_info=True)
                     return {}
 
@@ -4156,6 +4159,10 @@ class DownloadHistory:
             with self._write_lock:
                 try:
                     self.path.parent.mkdir(parents=True, exist_ok=True)
+                    if self.unread:      # 보관하지 못하면(아직 잠겨 있으면) 저장도 하지 않는다
+                        with contextlib.suppress(FileNotFoundError):
+                            shutil.copyfile(self.path, self.path.with_name(self.path.name + ".bak"))
+                        self.unread = False
                     fd, raw_tmp = tempfile.mkstemp(
                         prefix=self.path.name + ".", suffix=".tmp",
                         dir=str(self.path.parent), text=True,
